@@ -10,6 +10,8 @@ import { renderCheckoutQr } from "@/lib/retail-rewards/checkout-qr.mjs";
 import { ShopperHeader, ShopperNav } from "./ShopperChrome";
 import shopperStyles from "./shopper-discovery.module.css";
 
+const terminalAccessCodes = new Set(["UNAUTHENTICATED", "FORBIDDEN", "NOT_ENTITLED", "FEATURE_DISABLED"]);
+
 function CheckoutQr({ token }) {
   const canvas = useRef(null), [state, setState] = useState("PREPARING");
   useEffect(() => {
@@ -128,23 +130,47 @@ export function ClaimOfferAction({ shopSlug, offer, transport = checkoutTranspor
 
 export default function ShopperClaimsClient({ initialData, transport = checkoutTransport, previewOnly = false, onBrowse, onSavings, onAccount }) {
   const [data, setData] = useState({ claims: [], page: 1, hasMore: false, ...initialData }), [selected, setSelected] = useState(null), [busy, setBusy] = useState(false), [error, setError] = useState(initialData?.ok === false ? checkoutMessage(initialData.code) : "");
-  const active = useRef(null), sequence = useRef(0);
-  useEffect(() => () => { sequence.current++; active.current?.abort(); }, []);
+  const [accessUnavailable, setAccessUnavailable] = useState(false);
+  const active = useRef(null), sequence = useRef(0), accessLost = useRef(false), alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; sequence.current++; active.current?.abort(); }; }, []);
+  function clearDeniedAccess(code) {
+    if (!terminalAccessCodes.has(code) || !alive.current) return;
+    accessLost.current = true; sequence.current++; active.current?.abort();
+    setAccessUnavailable(true); setSelected(null); setData({ claims: [], page: 1, hasMore: false }); setBusy(false); setError(checkoutMessage(code));
+  }
+  async function guardedTransport(path, options) {
+    if (accessLost.current || !alive.current) throw new Error("Request cancelled");
+    const response = await transport(path, options);
+    // Middleware can reject before the JSON service envelope exists. The HTTP
+    // authority status remains decisive for empty, malformed or code-less bodies.
+    if (response?.status === 401 || response?.status === 403) {
+      clearDeniedAccess(response.status === 401 ? "UNAUTHENTICATED" : "FORBIDDEN");
+      throw new Error("Request cancelled");
+    }
+    const value = typeof response?.clone === "function" ? await response.clone().json().catch(() => null) : response;
+    if (value?.ok === false) clearDeniedAccess(value.code);
+    // A response that was already in flight cannot restore private claims after
+    // any other wallet/credential request has established loss of authority.
+    if (accessLost.current || !alive.current) throw new Error("Request cancelled");
+    return response;
+  }
   async function refresh(page = data.page) {
+    if (accessLost.current || !alive.current) return;
     active.current?.abort(); const request = ++sequence.current, controller = new AbortController(); active.current = controller;
     const timer = setTimeout(() => controller.abort(), 15_000); setBusy(true); setError(""); setSelected(null); setData({ claims: [], page, hasMore: false });
-    try { const result = await checkoutRequest(transport, `/api/rewards/claims?page=${page}`, { signal: controller.signal }); if (sequence.current === request) setData(result); }
+    try { const result = await checkoutRequest(guardedTransport, `/api/rewards/claims?page=${page}`, { signal: controller.signal }); if (sequence.current === request) setData(result); }
     catch (problem) { if (sequence.current === request) setError(checkoutMessage(problem.code)); }
     finally { clearTimeout(timer); if (sequence.current === request) { setBusy(false); active.current = null; } }
   }
-  function updateClaim(claim) { setSelected(claim); setData(current => ({ ...current, claims: current.claims.map(item => item.id === claim.id ? claim : item) })); }
+  function updateClaim(claim) { if (accessLost.current || !alive.current) return; setSelected(claim); setData(current => ({ ...current, claims: current.claims.map(item => item.id === claim.id ? claim : item) })); }
   return <main className={`${styles.page} ${shopperStyles.page}`}>
     {previewOnly && <p className={styles.preview}><strong>LOCAL PREVIEW</strong> · Sample vouchers only · No live checkout or accounts</p>}
     <ShopperHeader onHome={onBrowse} />
-    <div className={styles.container}><div className={styles.heading}><div><p className={styles.eyebrow}>YOUR REWARDS</p><h1>My vouchers</h1><p>Ready for your next visit. Open a voucher to show it at the shop.</p></div><button type="button" className={styles.secondary} disabled={busy} onClick={() => refresh()}>Refresh vouchers</button></div>
-      {selected ? <><button type="button" className={styles.textButton} onClick={() => setSelected(null)}>← Back to my vouchers</button><IssuedClaim key={selected.id} claim={selected} transport={transport} onUpdate={updateClaim} /></> : <section className={styles.cards} aria-label="Your coupons">{data.claims.map(claim => <WalletClaimCard key={claim.id} claim={claim} onOpen={setSelected} />)}</section>}
+    <div className={styles.container}><div className={styles.heading}><div><p className={styles.eyebrow}>YOUR REWARDS</p><h1>My vouchers</h1><p>Ready for your next visit. Open a voucher to show it at the shop.</p></div><button type="button" className={styles.secondary} disabled={busy || accessUnavailable} onClick={() => refresh()}>Refresh vouchers</button></div>
+      {selected ? <><button type="button" className={styles.textButton} onClick={() => setSelected(null)}>← Back to my vouchers</button><IssuedClaim key={selected.id} claim={selected} transport={guardedTransport} onUpdate={updateClaim} /></> : <section className={styles.cards} aria-label="Your coupons">{data.claims.map(claim => <WalletClaimCard key={claim.id} claim={claim} onOpen={setSelected} />)}</section>}
       {!selected && !busy && !error && data.claims.length === 0 && <p className={styles.notice}>No coupons on this page. Browse a shop’s offers to get one, or continue to the next page if available.</p>}
       {busy && <p role="status">Loading your coupons…</p>}{error && <p className={styles.error} role="alert">{error}</p>}
+      {accessUnavailable && <a href="/rewards/sign-in">Sign in to Rewards</a>}
       {!selected && !error && <div className={styles.pagination}><button type="button" className={styles.secondary} disabled={busy || data.page <= 1} onClick={() => refresh(data.page - 1)}>← Previous</button><span>Page {data.page}</span><button type="button" className={styles.secondary} disabled={busy || !data.hasMore} onClick={() => refresh(data.page + 1)}>Next →</button></div>}
       <footer className={styles.footer}>A checkout code is private and temporary. The shop must validate it before applying the offer. This is coupon confirmation, not payment processing.</footer>
     </div>

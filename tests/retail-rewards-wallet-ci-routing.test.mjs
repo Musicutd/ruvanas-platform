@@ -48,26 +48,30 @@ test("wallet CI verifies the connected database identity and disconnects on mism
   }
 });
 
-test("CI selects both actual PostgreSQL suites and fails closed before connection when ownership is absent", async () => {
+test("CI selects all three opt-in PostgreSQL suites and fails closed before connection when ownership is absent", async () => {
   const env = {};
   for (const key of ["SystemRoot", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "PATH", "Path", "PATHEXT"]) if (process.env[key] !== undefined) env[key] = process.env[key];
   Object.assign(env, { RUVANAS_REWARDS_CI_TEST: "1", RUN_DATABASE_TESTS: "0", NO_COLOR: "1" });
   let run;
-  try { await promisify(execFile)(process.execPath, ["--test", "--test-name-pattern", "^PostgreSQL16", "tests/retail-rewards-saved-wallet-database.test.mjs", "tests/retail-rewards-savings-database.test.mjs"], { cwd: repo, env, windowsHide: true, timeout: 30000 }); }
+  try { await promisify(execFile)(process.execPath, ["--test", "--test-name-pattern", "^PostgreSQL16", "tests/retail-rewards-saved-wallet-database.test.mjs", "tests/retail-rewards-savings-database.test.mjs", "tests/retail-rewards-boundaries-http-database.test.mjs"], { cwd: repo, env, windowsHide: true, timeout: 30000 }); }
   catch (error) { run = error; }
-  assert.equal(run?.code, 1, "Both actual DB cases must be selected, not silently skipped");
+  assert.equal(run?.code, 1, "All three actual DB cases must be selected, not silently skipped");
   assert.match(run.stdout, /not ok \d+ - PostgreSQL16 saved wallet/);
   assert.match(run.stdout, /not ok \d+ - PostgreSQL16 shopper savings/);
-  assert.match(run.stdout, /# fail 2/);
+  assert.match(run.stdout, /not ok \d+ - PostgreSQL16 HTTP boundaries/);
+  assert.match(run.stdout, /# fail 3/);
   assert.doesNotMatch(run.stdout, /# SKIP Requires the owned/);
 });
 
-test("existing wallet CI job runs saved favourites then savings without another PostgreSQL service", () => {
+test("existing wallet CI job runs usage, saved favourites, savings then HTTP boundaries in one owned PostgreSQL service", () => {
   const yaml = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
   const job = yaml.split("  rewards-wallet-database:")[1]?.split(/\r?\n  [A-Za-z0-9_-]+:\r?\n/)[0];
   assert.ok(job);
   const files = [...job.matchAll(/run: node --test --test-concurrency=1 (tests\/[^\s]+)/g)].map(match => match[1]);
-  assert.deepEqual(files, ["tests/retail-rewards-wallet-usage-database.test.mjs", "tests/retail-rewards-saved-wallet-database.test.mjs", "tests/retail-rewards-savings-database.test.mjs"]);
+  assert.deepEqual(files, ["tests/retail-rewards-wallet-usage-database.test.mjs", "tests/retail-rewards-saved-wallet-database.test.mjs", "tests/retail-rewards-savings-database.test.mjs", "tests/retail-rewards-boundaries-http-database.test.mjs"]);
   assert.equal((job.match(/image: postgres:16/g) || []).length, 1);
+  assert.match(job, /RUN_DATABASE_TESTS: "1"/);
+  assert.match(job, /RUVANAS_REWARDS_CI_TEST: "1"/);
   assert.match(job, /RUVANAS_RETAIL_REWARDS_ENABLED: "false"/);
+  assert.match(job, /RUVANAS_RETAIL_REWARDS_PUBLIC_CLAIMS_ENABLED: "false"/);
 });

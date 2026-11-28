@@ -320,6 +320,10 @@ jobs:
         # New synthetic shopper identities isolate the totals; all retained
         # tables are hashed before and after the read-only savings checks.
         run: node --test --test-concurrency=1 tests/retail-rewards-savings-database.test.mjs
+      - name: Verify HTTP shop, wallet and expired-session boundaries
+        # Keep this last: the initial wallet suite requires an empty database.
+        # Reuse the owned service and retain only synthetic boundary evidence.
+        run: node --test --test-concurrency=1 tests/retail-rewards-boundaries-http-database.test.mjs
 
   rewards-pilot-renewal-database:
     # Exact-identity renewal has its own disposable PostgreSQL database. Tests

@@ -35,7 +35,7 @@ export function checkoutDatabaseTarget(env, { platform = process.platform, realp
   assert.equal(typeof env.RUVANAS_REWARDS_CLUSTER_DIR, "string");
   const cluster = realpath(env.RUVANAS_REWARDS_CLUSTER_DIR);
   assert.ok(path.isAbsolute(cluster));
-  assert.match(cluster.replaceAll("\\", "/"), /\/retail-rewards-rr03c-20261114\/sessions\/postgres-[0-9]+-[a-f0-9]{10}\/postgres$/);
+  assert.match(cluster.replaceAll("\\", "/"), /\/(?:retail-rewards-rr03c-20261114\/sessions|retail-rewards-local-boundaries-20261128\/lifetime-sessions)\/postgres-[0-9]+-[a-f0-9]{10}\/postgres$/);
   return { mode: "LOCAL", url, cluster };
 }
 
@@ -489,6 +489,39 @@ test("RR-03c PostgreSQL checkout, atomic receipts, pinned limits and authority r
       assert.deepEqual(await Promise.all(models.map(name=>db[name].count())),before);
       assert.ok(await db.rewardClaim.findUnique({where:{id:a.claim.id}}));
     });
+  } finally { await db.$disconnect(); }
+});
+
+test("RR-03c lifetime-only next-day limit with fresh shopper access", {
+  skip: !requested && "Requires an owned disposable RR-03c cluster or dedicated checkout CI PostgreSQL."
+}, async () => {
+  const { db } = await openCheckoutDatabase(process.env);
+  try {
+    const nextDay = new Date("2026-11-14T23:30:00.000Z"); // 00:30 on 15 November in Europe/Malta.
+    const f = await fixture(db, { offerTerms: { usage: "REUSABLE", totalLimit: 10, perShopperLimit: 1, perShopperDailyLimit: 1 }, monthlyRedemptions: 10 });
+    const firstService = await serviceFor(db, f), first = await issued(firstService, f);
+    ok(await firstService.redeem(redeemInput(f, first.code)));
+
+    const { hashShopperSessionToken } = await import("../lib/retail-rewards/shopper-access.mjs");
+    const token = randomBytes(32).toString("hex");
+    const session = await db.rewardShopperSession.create({ data: { shopperId: f.shopper.shopper.id, authVersion: 1,
+      tokenHash: hashShopperSessionToken(token, ENV.SESSION_SECRET), createdAt: new Date(nextDay.getTime()-60_000),
+      expiresAt: new Date(nextDay.getTime()+hour) } });
+    const laterService = await serviceFor(db, f, { ...f.shopper, session, token }, () => nextDay);
+    const [usage] = await db.$queryRaw`
+      SELECT count(*)::int AS lifetime,
+        count(*) FILTER (WHERE ("occurredAt" AT TIME ZONE 'Europe/Malta')::date =
+          (${nextDay}::timestamptz AT TIME ZONE 'Europe/Malta')::date)::int AS daily
+      FROM "RewardRedemption" WHERE "offerId" = ${f.offer.id} AND "shopperId" = ${f.shopper.shopper.id}`;
+    assert.deepEqual(usage, { lifetime: 1, daily: 0 });
+    denied(await laterService.claim(claimInput(f)), "LIMIT_REACHED");
+    assert.equal(await db.rewardClaim.count({ where: { offerId: f.offer.id, shopperId: f.shopper.shopper.id } }), 1);
+
+    const differentShopper = await shopperFixture(db, nextDay);
+    const differentService = await serviceFor(db, f, differentShopper, () => nextDay);
+    const second = await issued(differentService, f);
+    ok(await differentService.redeem(redeemInput(f, second.code)));
+    assert.equal(await db.rewardRedemption.count({ where: { offerId: f.offer.id } }), 2);
   } finally { await db.$disconnect(); }
 });
 

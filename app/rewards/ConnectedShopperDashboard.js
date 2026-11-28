@@ -15,7 +15,7 @@ const emptyShops = { shops: [], page: 1, hasMore: false };
 const emptyWallet = { items: [], page: 1, hasMore: false, savedCount: 0 };
 const initialBrowse = () => ({ step: "locations", location: null, category: null, locationSearch: "", shopSearch: "", voucherSearch: "", shopSlug: "" });
 const unavailable = "We couldn’t load this right now. Please try again.";
-const accessDeniedCodes = new Set(["UNAUTHENTICATED", "FORBIDDEN", "FEATURE_DISABLED"]);
+const accessDeniedCodes = new Set(["UNAUTHENTICATED", "FORBIDDEN", "NOT_ENTITLED", "FEATURE_DISABLED"]);
 
 function CheckoutDialog({ checkout, enableClaims, transport, onClose }) {
   const panel = useRef(null), close = useRef(null);
@@ -82,6 +82,10 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
   async function guardedCheckoutTransport(path, options) {
     const epoch = generation.current;
     const response = await transport(path, options);
+    if (response?.status === 401 || response?.status === 403) {
+      if (alive.current && !accessLost.current && !signingOutRef.current && generation.current === epoch) clearDeniedAccess({ code: response.status === 401 ? "UNAUTHENTICATED" : "FORBIDDEN" });
+      return response;
+    }
     const value = typeof response?.clone === "function" ? await response.clone().json().catch(() => null) : response;
     if (alive.current && !accessLost.current && !signingOutRef.current && generation.current === epoch && value?.ok === false) clearDeniedAccess(value);
     // Preserve the original response for the existing claim/credential flow.

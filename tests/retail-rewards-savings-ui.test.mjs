@@ -202,10 +202,39 @@ test("a changed server snapshot cancels old refresh and never accepts its late r
 });
 
 test("auth and closed-feature errors expose only safe shopper guidance", async () => {
-  for (const [code, expected] of [["UNAUTHENTICATED", /Sign in with your shopper account/], ["FEATURE_DISABLED", /not available right now/], ["RATE_LIMITED", /wait a moment/]]) {
-    const h = mount({ handler: () => Response.json({ ok: false, code, error: "PRIVATE_DETAIL" }, { status: 403 }) });
+  // Native denials take precedence over a possibly missing or misleading body.
+  // A feature-off HTTP 403 deliberately receives the same safe access guidance.
+  for (const [status, code, expected] of [
+    [401, "UNAUTHENTICATED", /Sign in with your shopper account/],
+    [403, "FORBIDDEN", /Sign in again before checking your savings/],
+    [403, "FEATURE_DISABLED", /Sign in again before checking your savings/],
+    [429, "RATE_LIMITED", /wait a moment/]
+  ]) {
+    const h = mount({ handler: () => Response.json({ ok: false, code, error: "PRIVATE_DETAIL" }, { status }) });
     await h.refresh(); assert.match(text(h.tree), expected); assert.doesNotMatch(text(h.tree), /PRIVATE_DETAIL|€25|€15/);
   }
+});
+
+test("savings clears private totals on native denials without parsing the body", async () => {
+  for (const [status, body, expected] of [
+    [401, null, /Sign in with your shopper account/],
+    [403, "{PRIVATE_DETAIL", /Sign in again before checking your savings/],
+    [403, JSON.stringify(fixture()), /Sign in again before checking your savings/]
+  ]) {
+    const response = new Response(body, { status });
+    const h = mount({ handler: () => response });
+    await h.refresh();
+    assert.match(text(h.tree), expected);
+    assert.doesNotMatch(text(h.tree), /PRIVATE_DETAIL|€25|€15|extra .*in your pocket/);
+    assert.equal(response.bodyUsed, false);
+  }
+});
+
+test("a server-supplied feature-off snapshot retains its specific safe guidance", () => {
+  const h = mount({ initialData: { ok: false, code: "FEATURE_DISABLED", error: "PRIVATE_DETAIL" } });
+  assert.match(text(h.tree), /not available right now/);
+  assert.doesNotMatch(text(h.tree), /PRIVATE_DETAIL|€25|€15/);
+  assert.equal(h.requests.length, 0);
 });
 
 test("all synthetic savings scenarios satisfy the same strict production DTO", async () => {

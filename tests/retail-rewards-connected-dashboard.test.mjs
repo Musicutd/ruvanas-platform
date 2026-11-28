@@ -226,6 +226,53 @@ test("a terminal savings denial also clears private wallet and current offers", 
   assert.equal(h.tree.props.totalSavedMinor, null); assert.equal(h.tree.props.onRedeem, undefined); h.unmount();
 });
 
+for (const [label, status, code] of [["expired session", 401, "UNAUTHENTICATED"], ["revoked membership", 403, "FORBIDDEN"]]) {
+  test(`${label} credential denial clears private state and discards late wallet and offer successes`, async t => {
+    // This uses the real connected component with a hook harness and synthetic
+    // transport. It checks client handling of a denial, not server expiry policy.
+    const pending = []; let holdReads = false;
+    const h = mount({ handler: request => {
+      if (!holdReads) return undefined;
+      if (request.path === "/api/rewards/claims/issued-fixture/credential") return Response.json({ ok: false, code }, { status });
+      if (request.path.startsWith("/api/rewards/saved-wallet?page=") || request.path.endsWith("/offers/urban-edit-ten")) {
+        return new Promise(resolve => pending.push({ request, resolve }));
+      }
+      return undefined;
+    } });
+    t.after(() => h.unmount());
+    await h.openShop(); const card = h.tree.props.cards[0];
+    await h.tree.props.onToggleSave(card.id); h.render();
+    await h.tree.props.onRedeem(card); h.render();
+    const priorCheckout = h.tree.props.children.props.checkout;
+    const priorWallet = { ok: true, items: [...h.bookmarks.values()], savedCount: 1, page: 1, hasMore: false };
+    const checkoutTransport = h.tree.props.children.props.transport;
+    assert.equal(h.tree.props.walletCards.length, 1); assert.equal(h.tree.props.modalOpen, true);
+    holdReads = true;
+    h.tree.props.onViewChange("wallet");
+    const delayedOffer = h.tree.props.onRedeem(card); h.render();
+    assert.equal(pending.length, 2);
+    const denial = await checkoutTransport("/api/rewards/claims/issued-fixture/credential", { method: "POST", body: "{}" });
+    assert.equal(denial.status, status); assert.equal(denial.bodyUsed, false);
+    assert.deepEqual(await denial.json(), { ok: false, code }); h.render();
+    const assertCleared = () => {
+      assert.equal(h.tree.props.modalOpen, false); assert.equal(h.tree.props.children, null);
+      assert.equal(h.tree.props.cards.length, 0); assert.equal(h.tree.props.walletCards.length, 0);
+      assert.equal(h.tree.props.savedIds.length, 0); assert.equal(h.tree.props.totalSavedMinor, null);
+      assert.equal(h.tree.props.onRedeem, undefined); assert.equal(h.tree.props.onToggleSave, undefined);
+      assert.equal(h.tree.props.canSaveCard(card), false);
+    };
+    assertCleared();
+    assert.ok(pending.every(row => row.request.signal.aborted));
+    // Deliberately ignore AbortSignal, as an already-completed server response
+    // can still arrive after the UI has learned that authority was lost.
+    for (const row of pending) row.resolve(Response.json(row.request.path.includes("saved-wallet") ? priorWallet : { ok: true, shop: priorCheckout.shop, offer: priorCheckout.offer }));
+    await delayedOffer; await h.flush(); assertCleared();
+    const count = h.requests.length; h.tree.props.onViewChange("wallet"); await h.flush();
+    assert.equal(h.requests.length, count); assertCleared();
+    assert.equal(h.bookmarks.size, 1, "client clearing must not delete persisted synthetic history");
+  });
+}
+
 test("existing account navigation has a focusable account destination with sign-out", () => {
   const h = mount(), account = h.tree.props.accountActions;
   assert.equal(account.type, "section"); assert.equal(account.props.id, "account"); assert.equal(account.props.tabIndex, -1);
@@ -233,3 +280,25 @@ test("existing account navigation has a focusable account destination with sign-
   assert.ok(account.props.children.some(child => child?.type === "button" && child.props.children === "Sign out of Rewards"));
   h.unmount();
 });
+
+for (const [status, body] of [[401, JSON.stringify({ error: "Rewards pilot sign-in required." })], [403, null]]) {
+  for (const via of ["wallet", "credential"]) {
+    test(`connected ${via} HTTP ${status} without a service envelope clears all private state`, async t => {
+      let deny = false, deniedResponse;
+      const h = mount({ handler: request => {
+        const target = via === "wallet" ? request.path.startsWith("/api/rewards/saved-wallet?page=") : request.path.endsWith("/credential");
+        if (deny && target) return deniedResponse = new Response(body, { status });
+        return undefined;
+      } }); t.after(() => h.unmount());
+      await h.openShop(); const card = h.tree.props.cards[0];
+      await h.tree.props.onToggleSave(card.id); h.render(); await h.tree.props.onRedeem(card); h.render();
+      deny = true;
+      if (via === "wallet") { h.tree.props.onViewChange("wallet"); await h.flush(); }
+      else { await h.tree.props.children.props.transport("/api/rewards/claims/synthetic/credential", { method: "POST" }); h.render(); }
+      assert.equal(deniedResponse.bodyUsed, false);
+      assert.equal(h.tree.props.modalOpen, false); assert.equal(h.tree.props.cards.length, 0); assert.equal(h.tree.props.walletCards.length, 0);
+      assert.equal(h.tree.props.savedIds.length, 0); assert.equal(h.tree.props.totalSavedMinor, null); assert.equal(h.tree.props.onRedeem, undefined);
+      assert.equal(h.bookmarks.size, 1);
+    });
+  }
+}
