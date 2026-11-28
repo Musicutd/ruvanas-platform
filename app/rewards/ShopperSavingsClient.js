@@ -30,7 +30,7 @@ function Benefit({ row }) {
   </>;
 }
 
-export default function ShopperSavingsClient({ initialData = null, transport = checkoutTransport, previewOnly = false, onBrowse, onWallet, onAccount }) {
+export default function ShopperSavingsClient({ initialData = null, transport = checkoutTransport, previewOnly = false, enableClaims = false, onBrowse, onWallet, onAccount }) {
   const [snapshot, setSnapshot] = useState(() => safeShopperSavingsSnapshot(initialData));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(() => initialData && !safeShopperSavingsSnapshot(initialData) ? message(initialData.code) : "");
@@ -86,6 +86,6 @@ export default function ShopperSavingsClient({ initialData = null, transport = c
         <details className={styles.explanation}><summary>How your savings are counted</summary><p>Coupon savings come from confirmed redemptions with a recorded money value. Saved or unused vouchers do not count. Reversed redemptions are removed.</p><p>Net benefit is coupon savings minus your subscription payments after refunds. It appears only when both totals can be verified for the same currency and period.</p><p>Different currencies are shown separately. These totals record coupon savings; they do not process a payment or refund.</p></details>
       </>}
     </div>
-    <ShopperNav active="savings" onExplore={onBrowse} onWallet={onWallet} onAccount={onAccount} />
+    <ShopperNav active="savings" onExplore={onBrowse} onWallet={onWallet} onAccount={onAccount} enableWallet={enableClaims} />
   </main>;
 }

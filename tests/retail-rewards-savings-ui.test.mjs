@@ -6,17 +6,20 @@ import vm from "node:vm";
 import * as contracts from "../lib/retail-rewards/shopper-savings-contracts.mjs";
 import * as shopper from "../lib/retail-rewards/shopper-ui.mjs";
 import * as checkout from "../lib/retail-rewards/checkout-ui.mjs";
+import * as checkoutPolicy from "../lib/retail-rewards/checkout-contracts.mjs";
+import * as shopperPolicy from "../lib/retail-rewards/shopper-contracts.mjs";
 import { createShopperMobilePreview } from "./fixtures/shopper-mobile-preview.mjs";
 
 const require = createRequire(import.meta.url), React = require("react"), babel = require("next/dist/compiled/babel/core");
 const css = { __esModule: true, default: new Proxy({}, { get: (_, key) => String(key) }) };
-function compile(file) { return babel.transformSync(readFileSync(new URL(`../app/rewards/${file}`, import.meta.url), "utf8"), {
+function compile(file) { return babel.transformSync(readFileSync(new URL(`../app/rewards/${file}`, import.meta.url), "utf8")
+  .replace(/await import\(("[^"\n]+")\)/g, "require($1)"), {
   filename: file, babelrc: false, configFile: false, envName: "test", presets: [require.resolve("next/babel")]
 }).code; }
 const chromeCode = compile("ShopperChrome.js"), componentCode = compile("ShopperSavingsClient.js");
-function evaluate(code, mocks) {
+function evaluate(code, mocks, env = {}) {
   const module = { exports: {} };
-  vm.runInNewContext(code, { module, exports: module.exports, Intl, AbortController, setTimeout, clearTimeout,
+  vm.runInNewContext(code, { module, exports: module.exports, Intl, AbortController, setTimeout, clearTimeout, process: { env },
     require(name) { if (Object.hasOwn(mocks, name)) return mocks[name];
       if (name.startsWith("react/jsx-")) return require(name);
       if (name.startsWith("@babel/runtime/")) return require(`next/dist/compiled/${name}`);
@@ -59,6 +62,52 @@ test("savings renders the requested example and separate shopper navigation with
   assert.equal(h.requests.length, 0);
   assert.deepEqual(nodes(h.tree).filter(n => n.props["aria-current"] === "page").map(text), ["My savings"]);
   assert.equal(nodes(h.tree).filter(n => n.type === "form" || n.type === "input").length, 0);
+});
+
+test("savings has no issued-voucher link when checkout is off or unspecified", () => {
+  for (const enableClaims of [undefined, false]) {
+    const h = mount({ enableClaims });
+    const control = nodes(h.tree).find(n => ["a", "button"].includes(n.type) && text(n) === "My vouchers");
+    assert.equal(control.type, "button");
+    assert.equal(control.props.disabled, true);
+    assert.equal(nodes(h.tree).some(n => n.props.href === "/rewards/wallet"), false);
+    assert.ok(nodes(h.tree).some(n => n.props.href === "/rewards"));
+    assert.ok(nodes(h.tree).some(n => n.props.href === "/rewards#account"));
+    assert.match(text(h.tree), /Coupon savings€25\.00/);
+    assert.equal(h.requests.length, 0);
+  }
+});
+
+test("savings retains issued-voucher navigation only when checkout is explicitly enabled", () => {
+  const live = mount({ enableClaims: true });
+  assert.ok(nodes(live.tree).some(n => n.type === "a" && n.props.href === "/rewards/wallet" && text(n) === "My vouchers"));
+  let opened = 0;
+  const preview = mount({ enableClaims: true, onWallet: () => opened++ });
+  const control = nodes(preview.tree).find(n => n.type === "button" && text(n) === "My vouchers");
+  assert.equal(control.props.disabled, false); control.props.onClick(); assert.equal(opened, 1);
+});
+
+test("savings page uses the same effective checkout policy as the issued-voucher route", async () => {
+  const code = compile("savings/page.js"), closed = new Error("NOT_FOUND");
+  for (const flag of [undefined, "false", "TRUE", "true"]) {
+    let loads = 0;
+    const env = { RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true",
+      RUVANAS_RETAIL_REWARDS_CHECKOUT_ENABLED: flag };
+    const Page = evaluate(code, {
+      react: React,
+      "next/navigation": { notFound() { throw closed; } },
+      "@/lib/retail-rewards/shopper-contracts.mjs": shopperPolicy,
+      "@/lib/retail-rewards/checkout-contracts.mjs": checkoutPolicy,
+      "@/lib/retail-rewards/shopper-savings-server": { loadShopperSavingsPage: async () => { loads++; return fixture(); } },
+      "../ShopperSavingsClient": () => null
+    }, env).default;
+    const element = await Page(), ui = mount(element.props);
+    assert.equal(nodes(ui.tree).some(n => n.props.href === "/rewards/wallet"), flag === "true");
+    assert.equal(loads, 1);
+    env.RUVANAS_RETAIL_REWARDS_ENABLED = "false";
+    await assert.rejects(Page(), error => error === closed);
+    assert.equal(loads, 1, "closed Rewards must not load shopper data");
+  }
 });
 
 test("zero and negative benefits use honest copy rather than a positive savings message", () => {
