@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 
 // These are release gates, not a network advisory scan. A deliberate future
 // Next upgrade should update this pin and keep the coordinated packages aligned.
-const NEXT_PATCH = "15.5.28";
+const NEXT_PATCH = "15.5.29";
 const SHARP_MINIMUM = "0.35.5";
 const SWC_PACKAGES = [
   "@next/swc-darwin-arm64", "@next/swc-darwin-x64",

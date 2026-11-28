@@ -5,15 +5,16 @@ import { fileURLToPath } from "node:url";
 
 // Temporary, exact-version correction for Next's Node-middleware handoff.
 // Never silently apply this to a different release or an otherwise edited file.
-// Re-reviewed for the 15.5.28 security backport: next-server.js and
-// body-streams.js are byte-identical to 15.5.27; the upload race remains.
-export const NEXT_MIDDLEWARE_PATCH_VERSION = "15.5.28";
-export const NEXT_SERVER_ORIGINAL_SHA256 = "7c97c35f81d4171ef0d5f16e18e3fe1a8e5c0bcaabf6810abdc2e92ce814a104";
+// Re-reviewed for the 15.5.29 security backport: the middleware handoff and
+// body-streams.js are unchanged from 15.5.28; the upload race remains.
+// This preserves the new response framing and middleware cookie protections.
+export const NEXT_MIDDLEWARE_PATCH_VERSION = "15.5.29";
+export const NEXT_SERVER_ORIGINAL_SHA256 = "c93f1493c9addcacaf2a9930334e09a81a127f4818da35e11ab5bda30e504130";
 const STRICT_PREFIX = '"use strict";\n';
 const ORIGINAL_CALL = "                    requestData.body.finalize();";
 const PATCHED_CALL = "                    await ruvanasFinalizeMiddlewareBody(requestData.body, requestData.signal, params.request.originalRequest);";
-const HELPER_BEGIN = "// BEGIN RUVANAS NEXT 15.5.28 BOUNDED MIDDLEWARE FINALIZE\n";
-const HELPER_END = "\n// END RUVANAS NEXT 15.5.28 BOUNDED MIDDLEWARE FINALIZE\n";
+const HELPER_BEGIN = "// BEGIN RUVANAS NEXT 15.5.29 BOUNDED MIDDLEWARE FINALIZE\n";
+const HELPER_END = "\n// END RUVANAS NEXT 15.5.29 BOUNDED MIDDLEWARE FINALIZE\n";
 const sha256 = (source) => crypto.createHash("sha256").update(source).digest("hex");
 
 // Kept self-contained because its exact source is injected into Next's CJS
