@@ -29,6 +29,12 @@ The initial 12-file implementation is unchanged and matches its saved SHA256 man
 
 Final scope: 16 files (five production client/helper files, nine tests, one existing workflow and this document). No schema, migration, dependency, server route, deployment manifest or production environment change is included. The exact source and evidence hashes are recorded in workspace `output/retail-rewards-access-release-review-20261128/release-review.json`.
 
+### Publication follow-up
+
+The first published candidate, `b499595`, ran in draft PR #237. Eight of nine GitHub CI jobs passed, including every database job. The full validation suite found one further downstream fixture mismatch in `tests/retail-rewards-pilot-preparation-ui.test.mjs`: it forced authentication and preparation errors to HTTP403 despite the real contract using 401/403/409/429. The initial unit result was 3,208 passed, one failed and 18 deliberately skipped opt-in cases.
+
+A test-only follow-up corrects those statuses, preserves the preparation-specific HTTP409 guidance and verifies that native denial bodies cannot restore private workspace details. No production code changed. This adds one test file to the release scope (17 files total) and updates this review; the original local review manifest remains preserved. A new commit must pass the complete workflow before deployment. The failed run and follow-up evidence are retained in workspace `output/retail-rewards-access-release-commit-20261128/`.
+
 ## Verification
 
 | Check | Result and scope |
@@ -59,7 +65,7 @@ No data migration or environment change is required. Application rollback to `a0
 
 ## Remaining release steps
 
-1. Prepare a commit containing exactly the reviewed 16 files when requested. Exclude local logs, generated builds, synthetic databases and private configuration.
+1. Preserve the reviewed release and its test-only follow-up (17 files in total). Exclude local logs, generated builds, synthetic databases and private configuration.
 2. Run clean-install GitHub CI on that exact commit under `docs/runbooks/release-verification.md`, including the dedicated Node20/PostgreSQL16 boundary, checkout and renewal jobs. Local routing checks are not a successful GitHub database run.
 3. Deploy the website only after successful CI and a later deployment instruction. No migration, Rewards activation, registration change or encoder deployment is required.
 4. In a separately authorised private test, verify access loss on the connected and issued wallets and cashier checkout, successful sign-in recovery, and safe temporary-error retry. Close the temporary Rewards access afterward.
