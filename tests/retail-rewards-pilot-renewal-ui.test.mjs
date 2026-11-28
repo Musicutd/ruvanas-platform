@@ -17,14 +17,14 @@ const NOW = "2026-11-19T12:00:00.000Z", EXPIRED = "2026-11-18T18:20:00.000Z", EN
 const REQUEST_ID = "11111111-1111-4111-8111-111111111111";
 class TestDate extends Date { constructor(...args) { super(...(args.length ? args : [NOW])); } }
 const limits = { activeOffers: 3, locations: 1, staffSeats: 1, monthlyRedemptions: 10, analyticsRetentionDays: 30, exportEnabled: false, brandingEnabled: false };
-function review() { return { ok: true, organisationId: "org-one", shopperId: "shopper-one", email: "shopper@example.invalid", displayName: "Test shopper", programId: "program-one",
+function review(accepted = false) { return { ok: true, organisationId: "org-one", shopperId: "shopper-one", email: "shopper@example.invalid", displayName: "Test shopper", programId: "program-one",
   grant: { id: "grant-one", tier: "REWARDS_STARTER", expiresAt: EXPIRED, limits: { ...limits } },
-  membership: { id: "membership-one", expiresAt: EXPIRED, version: 4 }, invitation: { id: "invite-one", status: "REVOKED" }, expectedState: "a".repeat(64), checkedAt: NOW }; }
+  membership: { id: "membership-one", expiresAt: EXPIRED, version: 4 }, invitation: { id: "invite-one", status: accepted ? "ACCEPTED" : "REVOKED" }, expectedState: "a".repeat(64), checkedAt: NOW }; }
 function result(body) { return { ok: true, shopperId: body.shopperId, programId: "program-one", grantId: "grant-one", membershipId: "membership-one", expiresAt: body.expiresAt, membershipVersion: 5, requestId: body.requestId }; }
 function nodes(tree) { return Array.isArray(tree) ? tree.flatMap(nodes) : tree && typeof tree === "object" && tree.props ? [tree, ...nodes(tree.props.children)] : []; }
 function text(tree) { return Array.isArray(tree) ? tree.map(text).join("") : tree && typeof tree === "object" ? text(tree.props?.children) : typeof tree === "string" || typeof tree === "number" ? String(tree) : ""; }
 
-function mount(handler) {
+function mount(handler, { accepted = false, extraShoppers = [] } = {}) {
   const cells = [], effects = [], requests = []; let cursor = 0, tree, refreshed = 0, writesAfterUnmount = 0, unmounted = false, madeIds = 0;
   const hookReact = { ...React,
     useState(initial) { const slot = cursor++; if (!(slot in cells)) cells[slot] = typeof initial === "function" ? initial() : initial;
@@ -46,10 +46,10 @@ function mount(handler) {
   const transport = async (path, options) => {
     const request = { path, method: options.method, encoded: options.body, body: options.body ? JSON.parse(options.body) : null, signal: options.signal };
     requests.push(request);
-    return handler ? handler(request, requests) : Response.json(options.method === "GET" ? review() : result(request.body));
+    return handler ? handler(request, requests) : Response.json(options.method === "GET" ? review(accepted) : result(request.body));
   };
-  const props = { organisationId: "org-one", shoppers: [{ shopperId: "shopper-one", displayName: "Test shopper", status: "DISABLED", invitationStatus: "REVOKED", membershipExpiresAt: EXPIRED },
-    { shopperId: "active-shopper", displayName: "Active shopper", status: "ACTIVE", invitationStatus: "ACCEPTED", membershipExpiresAt: END }], transport, onRefresh: () => refreshed++ };
+  const props = { organisationId: "org-one", shoppers: [{ shopperId: "shopper-one", displayName: "Test shopper", status: accepted ? "ACTIVE" : "DISABLED", invitationStatus: accepted ? "ACCEPTED" : "REVOKED", membershipExpiresAt: EXPIRED },
+    { shopperId: "active-shopper", displayName: "Active shopper", status: "ACTIVE", invitationStatus: "ACCEPTED", membershipExpiresAt: END }, ...extraShoppers], transport, onRefresh: () => refreshed++ };
   const Component = module.exports.default;
   const render = () => { cursor = 0; tree = Component(props); while (effects.length) effects.shift()(); return tree; };
   const find = predicate => { const found = nodes(tree).find(predicate); assert.ok(found, "Expected UI control"); return found; };
@@ -65,6 +65,7 @@ function mount(handler) {
 
 test("renewal review rejects wrong tenant, stale eligibility and unreviewed fields", () => {
   assert.ok(pilotUi.pilotRenewalReview(review(), "org-one", "shopper-one"));
+  assert.ok(pilotUi.pilotRenewalReview(review(true), "org-one", "shopper-one"));
   assert.equal(pilotUi.pilotRenewalReview(review(), "other-org", "shopper-one"), null);
   assert.equal(pilotUi.pilotRenewalReview(review(), "org-one", "other-shopper"), null);
   for (const mutate of [v => v.secret = "private", v => v.grant.expiresAt = END, v => v.membership.expiresAt = END,
@@ -72,6 +73,55 @@ test("renewal review rejects wrong tenant, stale eligibility and unreviewed fiel
     v => v.expectedState = "bad", v => v.grant.limits.monthlyRedemptions = -1, v => v.grant.limits.unlimited = true]) {
     const value = review(); mutate(value); assert.equal(pilotUi.pilotRenewalReview(value, "org-one", "shopper-one"), null, String(mutate));
   }
+});
+
+test("accepted shopper renewal keeps existing-password guidance and requires explicit confirmation", async () => {
+  const h = mount(null, { accepted: true, extraShoppers: [
+    { shopperId: "suspended", displayName: "Suspended", status: "SUSPENDED", invitationStatus: "ACCEPTED", membershipExpiresAt: EXPIRED },
+    { shopperId: "pending", displayName: "Pending", status: "ACTIVE", invitationStatus: "PENDING", membershipExpiresAt: EXPIRED },
+    { shopperId: "revoked-active", displayName: "Revoked", status: "ACTIVE", invitationStatus: "REVOKED", membershipExpiresAt: EXPIRED },
+    { shopperId: "disabled-accepted", displayName: "Disabled", status: "DISABLED", invitationStatus: "ACCEPTED", membershipExpiresAt: EXPIRED }
+  ] });
+  assert.deepEqual(nodes(h.tree).filter(n => n.type === "option").map(n => n.props.value), ["", "shopper-one"]);
+  await h.open();
+  assert.match(text(h.tree), /Accepted — stays accepted/);
+  assert.match(text(h.tree), /Previous sessions and checkout codes are not renewed/);
+  assert.match(text(h.tree), /Keep the existing shopper, password and accepted invitation unchanged/);
+  await h.submit(); assert.equal(h.requests.length, 1);
+  h.fill(); await h.submit();
+  assert.equal(h.requests.length, 2);
+  assert.deepEqual(h.requests[1].body, { organisationId: "org-one", shopperId: "shopper-one", expectedState: "a".repeat(64), expiresAt: END, confirm: true, requestId: REQUEST_ID });
+  assert.match(text(h.tree), /can sign in with their existing password/);
+  assert.match(text(h.tree), /No new invitation is needed/);
+  assert.doesNotMatch(text(h.tree), /still disabled|Replace invitation/);
+  assert.equal(h.refreshed, 0);
+  h.button("Refresh saved pilot").props.onClick(); assert.equal(h.refreshed, 1);
+});
+
+test("review rejects an invitation mode that differs from the selected saved shopper", async () => {
+  for (const accepted of [false, true]) {
+    const h = mount(() => Response.json(review(!accepted)), { accepted });
+    await h.open();
+    assert.equal(nodes(h.tree).some(n => n.type === "form"), false);
+    assert.equal(h.requests.length, 1);
+    assert.match(text(h.tree), /could not be reviewed/);
+  }
+});
+
+test("accepted renewal retries the same request after an uncertain response without inviting or signing in", async () => {
+  let writes = 0;
+  const h = mount(request => {
+    if (request.method === "GET") return Response.json(review(true));
+    if (++writes === 1) throw new Error("Response lost after commit");
+    return Response.json(result(request.body));
+  }, { accepted: true });
+  await h.open(); h.fill(); await h.submit();
+  assert.equal(h.label("Existing test shopper").props.disabled, true);
+  await h.button("Retry same renewal").props.onClick({ preventDefault() {} }); h.render();
+  assert.equal(h.requests[1].encoded, h.requests[2].encoded);
+  assert.equal(h.madeIds, 1);
+  assert.equal(h.requests.every(r => r.path.includes("/renew")), true);
+  assert.match(text(h.tree), /No new invitation is needed/);
 });
 
 test("Malta renewal end is explicit, future and at most two hours away", () => {

@@ -109,6 +109,7 @@ function fixture({ prepared = true } = {}) {
       if (sql.includes('FROM "User"')) return data.context.user.id === values[0] ? [{ id: values[0] }] : [];
       if (sql.includes('FROM "Session"')) return data.context.session.id === values[0] && data.context.session.userId === values[1] ? [{ id: values[0] }] : [];
       if (sql.includes('FROM "PrivatePreviewAccess"')) return data.context.user.privatePreviewAccess?.userId === values[0] ? [{ userId: values[0] }] : [];
+      if (sql.includes('FROM "RewardShopperCredential"')) return data.rewardShopperCredential.filter(c => c.shopperId === values[0]).map(c => ({ shopperId: c.shopperId }));
       if (sql.includes('FROM "RewardShopperSetup"')) return data.rewardShopperSetup.filter(s => s.shopperId === values[0] && s.organisationId === values[1]).map(s => ({ shopperId: s.shopperId }));
       if (sql.includes('FROM "Subscription"')) { const sub = data.organisation.find(o => o.id === values[0])?.subscription; return sub ? [{ id: sub.id }] : []; }
       if (sql.includes('FROM "RewardProgram"')) return data.rewardProgram.filter(p => p.organisationId === values[0]).map(p => ({ id: p.id }));
@@ -508,6 +509,107 @@ async function renewalInput(f) {
   assert.equal(review.ok, true, JSON.stringify(review));
   return { ...RENEWAL_REVIEW, expectedState: review.expectedState, expiresAt: RENEWAL_END, requestId: RENEWAL_ID, confirm: true };
 }
+
+async function acceptedRenewalFixture() {
+  const f = await expiredRenewalFixture(), acceptedAt = new Date(+NOW + 600000), shopperId = PREPARED_INVITE.shopperId;
+  Object.assign(f.data.rewardShopper[0], { status: "ACTIVE", updatedAt: acceptedAt });
+  Object.assign(f.data.rewardShopperInvitation[0], { acceptedAt, revokedAt: null });
+  f.data.rewardShopperCredential.push({ shopperId, emailCanonical: PREPARED_INVITE.email,
+    passwordHash: `$2b$12$${"a".repeat(53)}`, createdAt: acceptedAt, updatedAt: acceptedAt });
+  f.data.rewardShopperSession.push({ id: "past-session", shopperId, revokedAt: null, createdAt: acceptedAt, expiresAt: new Date(+NOW + 3600000) },
+    { id: "revoked-session", shopperId, revokedAt: NOW, createdAt: NOW, expiresAt: END });
+  f.data.rewardClaim.push({ id: "past-claim", shopperId, expiresAt: new Date(+NOW + 3600000), redemption: null });
+  f.data.rewardRedemption.push({ id: "past-receipt", shopperId, organisationId: "org-one", savingsMinor: 1000 });
+  f.data.rewardSavedVoucher = [{ id: "saved-voucher", shopperId, organisationId: "org-one", offerId: "old-offer", shopProfileId: "old-shop-profile" }];
+  f.data.rewardOfferUsagePolicy = [{ offerId: "old-offer", organisationId: "org-one", timezone: "Europe/Malta", createdAt: NOW }];
+  return f;
+}
+
+test("accepted shopper review stays read only and exposes accepted identity without credentials or tokens", async () => {
+  const f = await acceptedRenewalFixture(), before = copy(f.data);
+  const review = await f.service.renewalReview(RENEWAL_REVIEW);
+  assert.equal(review.ok, true, JSON.stringify(review)); assert.equal(review.invitation.status, "ACCEPTED");
+  assert.equal(review.shopperId, PREPARED_INVITE.shopperId); assert.equal(review.email, PREPARED_INVITE.email);
+  assert.deepEqual(review.grant.limits, LIMITS); assert.deepEqual(f.data, before);
+  for (const secret of ["passwordHash", "tokenHash", before.rewardShopperCredential[0].passwordHash, before.rewardShopperInvitation[0].tokenHash]) {
+    assert.equal(JSON.stringify(review).includes(secret), false);
+  }
+});
+
+test("accepted renewal preserves password, accepted invitation, saved wallet, used capacity and history", async () => {
+  const f = await acceptedRenewalFixture(), input = await renewalInput(f), before = copy(f.data);
+  const result = await f.service.renew(input); assert.equal(result.ok, true, JSON.stringify(result));
+  for (const model of Object.keys(before).filter(k => !["rewardEntitlementGrant", "rewardShopperMembership", "rewardPilotAuditEvent"].includes(k))) {
+    assert.deepEqual(f.data[model], before[model], model);
+  }
+  for (const model of ["rewardEntitlementGrant", "rewardShopperMembership"]) {
+    assert.equal(f.data[model].length, before[model].length);
+    for (const key of Object.keys(before[model][0]).filter(k => !["expiresAt", "version", "updatedAt"].includes(k))) {
+      assert.deepEqual(f.data[model][0][key], before[model][0][key], `${model}.${key}`);
+    }
+  }
+  assert.equal(result.membershipVersion, before.rewardShopperMembership[0].version + 1);
+  assert.equal(f.data.rewardPilotAuditEvent.length, before.rewardPilotAuditEvent.length + 1);
+  assert.equal(f.data.rewardPilotAuditEvent.at(-1).action, "PILOT_ACCESS_RENEWED");
+  assert.equal(JSON.stringify(f.data.rewardPilotAuditEvent).includes(before.rewardShopperCredential[0].passwordHash), false);
+  const locks = f.calls.filter(c => c.model === "lock").map(c => c.sql);
+  const credentialLock = locks.findIndex(sql => sql.includes('FROM "RewardShopperCredential"'));
+  assert.ok(credentialLock >= 0); assert.match(locks[credentialLock], /FOR SHARE/);
+  assert.ok(locks.findIndex(sql => sql.includes('FROM "RewardShopper"')) < credentialLock);
+  assert.ok(locks.findIndex(sql => sql.includes('FROM "RewardShopperMembership"')) < credentialLock);
+  assert.ok(locks.findIndex(sql => sql.includes('FROM "RewardShopperInvitation"')) < credentialLock);
+  const after = copy(f.data); assert.deepEqual(await f.service.renew(input), result); assert.deepEqual(f.data, after);
+  // A shopper can sign in normally after successful renewal. That new session
+  // cannot turn an identical network retry into a second renewal or a failure.
+  f.data.rewardShopperSession.push({ id: "new-session", shopperId: PREPARED_INVITE.shopperId, revokedAt: null,
+    createdAt: RENEWAL_NOW, expiresAt: new Date(RENEWAL_END) });
+  const loggedIn = copy(f.data); assert.deepEqual(await f.service.renew(input), result); assert.deepEqual(f.data, loggedIn);
+});
+
+test("accepted renewal rejects credential drift and does not expose its private fingerprint inputs", async () => {
+  for (const change of [d => d.rewardShopperCredential[0].passwordHash = `$2a$12$${"b".repeat(53)}`,
+    d => d.rewardShopperCredential[0].updatedAt = new Date(+NOW + 600001),
+    d => d.rewardShopperCredential[0].createdAt = new Date(+NOW + 1),
+    d => d.rewardShopperInvitation[0].acceptedAt = new Date(+NOW + 600001)]) {
+    const f = await acceptedRenewalFixture(), input = await renewalInput(f); change(f.data); const before = copy(f.data);
+    assert.equal((await f.service.renew(input)).code, "CONFLICT", String(change)); assert.deepEqual(f.data, before);
+  }
+});
+
+test("accepted renewal refuses revoked, suspended, malformed, colliding or unrelated identity and live access", async () => {
+  for (const change of [d => d.rewardShopper[0].status = "SUSPENDED", d => d.rewardShopper[0].status = "DISABLED",
+    d => d.rewardShopperMembership[0].revokedAt = NOW, d => d.rewardShopperMembership[0].status = "DISABLED",
+    d => d.rewardShopperMembership[0].source = "BILLING", d => d.rewardShopperMembership[0].expiresAt = END,
+    d => d.rewardEntitlementGrant[0].expiresAt = END, d => d.rewardEntitlementGrant[0].revokedAt = NOW,
+    d => d.rewardShopperSetup[0].organisationId = "other-org", d => d.rewardPilotShopperEnrollment[0].organisationId = "other-org",
+    d => d.rewardShopperInvitation[0].revokedAt = NOW, d => d.rewardShopperInvitation[0].acceptedAt = null,
+    d => d.rewardShopperInvitation[0].acceptedAt = new Date(+START - 1), d => d.rewardShopperInvitation[0].acceptedAt = END,
+    d => d.rewardShopperInvitation[0].authVersion++, d => d.rewardShopper[0].authVersion++,
+    d => d.rewardShopperCredential.splice(0), d => d.rewardShopperCredential[0].shopperId = "other-shopper",
+    d => d.rewardShopperCredential[0].emailCanonical = "other@example.test", d => d.rewardShopperCredential[0].passwordHash = "invalid",
+    d => d.rewardShopperCredential[0].updatedAt = END, d => d.rewardShopperCredential[0].createdAt = END,
+    d => d.rewardShopperCredential.push({ ...d.rewardShopperCredential[0], shopperId: "other-shopper", emailCanonical: PREPARED_INVITE.email.toUpperCase() }),
+    d => d.rewardPilotShopperEnrollment.push({ organisationId: "org-one", shopperId: "other-shopper" }),
+    d => d.rewardStaffGrant.push({ organisationId: "org-one" }),
+    d => d.rewardOffer.push({ organisationId: "org-one", state: "PUBLISHED", publishedEndsAt: END }),
+    d => d.rewardShopperSession.push({ shopperId: PREPARED_INVITE.shopperId, revokedAt: null, expiresAt: END }),
+    d => d.rewardClaim.push({ shopperId: PREPARED_INVITE.shopperId, expiresAt: END, redemption: null })]) {
+    const f = await acceptedRenewalFixture(), input = await renewalInput(f); change(f.data); const before = copy(f.data);
+    assert.equal((await f.service.renewalReview(RENEWAL_REVIEW)).ok, false, String(change));
+    assert.equal((await f.service.renew(input)).ok, false, String(change)); assert.deepEqual(f.data, before);
+  }
+});
+
+test("accepted renewal rolls back credential or authority changes between review and commit", async () => {
+  for (const change of [d => d.rewardShopper[0].status = "SUSPENDED", d => d.rewardShopperMembership[0].revokedAt = NOW,
+    d => d.rewardShopperCredential[0].emailCanonical = "other@example.test", d => d.rewardShopperInvitation[0].revokedAt = NOW]) {
+    const f = await acceptedRenewalFixture(), input = await renewalInput(f), before = copy(f.data);
+    f.afterWrite = (d, model) => { if (model === "rewardEntitlementGrant") change(d); };
+    assert.equal((await f.service.renew(input)).ok, false, String(change)); assert.deepEqual(f.data, before);
+  }
+  const f = await acceptedRenewalFixture(), input = await renewalInput(f), before = copy(f.data); f.failAudit = true;
+  assert.equal((await f.service.renew(input)).code, "UNAVAILABLE"); assert.deepEqual(f.data, before);
+});
 
 test("expired renewal review is read only, typed, private and pins current state", async () => {
   const f = await expiredRenewalFixture(), before = copy(f.data), writeCount = f.calls.filter(c => ["create", "update"].includes(c.method)).length;
