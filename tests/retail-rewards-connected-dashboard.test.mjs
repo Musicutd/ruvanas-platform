@@ -7,13 +7,24 @@ import * as adapter from "../lib/retail-rewards/connected-voucher-ui.mjs";
 import * as shopper from "../lib/retail-rewards/shopper-ui.mjs";
 import * as offers from "../lib/retail-rewards/offer-contracts.mjs";
 import { createShopperMobilePreview } from "./fixtures/shopper-mobile-preview.mjs";
+import { createShopperSavedWalletHttp } from "../lib/retail-rewards/shopper-saved-wallet-http.mjs";
+import { savedWalletNextRequest, SAVED_WALLET_TEST_ORIGIN } from "./fixtures/saved-wallet-next-request.mjs";
 
 const require = createRequire(import.meta.url), React = require("react"), babel = require("next/dist/compiled/babel/core");
 const code = babel.transformSync(readFileSync(new URL("../app/rewards/ConnectedShopperDashboard.js", import.meta.url), "utf8"), { filename: "ConnectedShopperDashboard.js", babelrc: false, configFile: false, envName: "test", presets: [require.resolve("next/babel")] }).code;
 const NOW = "2026-11-22T12:00:00.000Z";
-function mount({ handler, initialWallet, failWallet = false } = {}) {
+function mount({ handler, initialWallet, failWallet = false, bookmarks = new Map() } = {}) {
   const preview = createShopperMobilePreview({ clock: () => new Date(NOW), delayMs: 0 }); preview.state.savingsMode = "unavailable";
-  const cells = [], effects = [], requests = [], bookmarks = new Map(); let cursor = 0, tree, unmounted = false, afterUnmount = 0, failedWallet = failWallet;
+  const cells = [], effects = [], requests = []; let cursor = 0, tree, unmounted = false, afterUnmount = 0, failedWallet = failWallet;
+  const walletHttp = createShopperSavedWalletHttp({
+    env: { RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true", RUVANAS_PUBLIC_URL: SAVED_WALLET_TEST_ORIGIN },
+    authorize: async () => ({ ok: true, shopperId: "shopper-fixture" }),
+    rateLimit: async () => ({ allowed: true }),
+    loadService: async () => ({ remove: async id => {
+      for (const [key, item] of bookmarks) if (item.id === id) bookmarks.delete(key);
+      return { ok: true, removed: true };
+    } })
+  });
   const hooks = { ...React,
     useState(initial) { const i = cursor++; if (!(i in cells)) cells[i] = typeof initial === "function" ? initial() : initial; return [cells[i], value => { if (unmounted) afterUnmount++; cells[i] = typeof value === "function" ? value(cells[i]) : value; }]; },
     useRef(value) { const i = cursor++; if (!(i in cells)) cells[i] = { current: value }; return cells[i]; },
@@ -32,7 +43,9 @@ function mount({ handler, initialWallet, failWallet = false } = {}) {
       const item = { id: `saved-${ref.offerSlug}`, status: "AVAILABLE", savedAt: NOW, shop: existing.shop, offer: existing.offer };
       bookmarks.set(`${ref.shopSlug}/${ref.offerSlug}`, item); return { ok: true, item };
     }
-    if (path.startsWith("/api/rewards/saved-wallet/") && options.method === "DELETE") { for (const [key, item] of bookmarks) if (item.id === path.split("/").at(-1)) bookmarks.delete(key); return { ok: true, removed: true }; }
+    if (path.startsWith("/api/rewards/saved-wallet/") && options.method === "DELETE") {
+      return walletHttp.remove(savedWalletNextRequest(path, options), path.split("/").at(-1));
+    }
     if (path === "/api/rewards/auth/logout") return { ok: true };
     return preview.transport(path, options);
   }
@@ -71,6 +84,56 @@ test("save and remove use persistent owned wallet endpoints without claims or ch
   assert.deepEqual(JSON.parse(save.body), { shopSlug: "urban-edit", offerSlug: "urban-edit-ten" });
   assert.ok(!h.requests.some(row => row.path.includes("/claims") || row.path.includes("/redeem")));
   await h.tree.props.onToggleSave(card.id); h.render(); assert.equal(h.bookmarks.size, 0); assert.equal(h.tree.props.walletCards.length, 0); assert.ok(!h.tree.props.savedIds.includes(card.id)); h.unmount();
+});
+
+test("saved cards remove through Next, refresh to two and re-save to three without changing uses or savings", async t => {
+  const bookmarks = new Map(), h = mount({ bookmarks }); t.after(() => h.unmount());
+  await h.openShop(); const [first, second] = h.tree.props.cards;
+  for (const card of [first, second]) { await h.tree.props.onToggleSave(card.id); h.render(); }
+  await h.pane().actions.shop("table-and-co"); h.render(); await h.flush();
+  await h.tree.props.onToggleSave(h.tree.props.cards[0].id); h.render();
+  assert.equal(h.tree.props.savedCount, 3);
+  const original = JSON.stringify([...bookmarks.values()]), savings = h.tree.props.totalSavedMinor;
+  await h.tree.props.onToggleSave(second.id); h.render();
+  assert.equal(h.bookmarks.size, 2); assert.equal(h.tree.props.savedCount, 2);
+  assert.ok(!h.tree.props.savedIds.includes(second.id));
+  const remove = h.requests.find(row => row.method === "DELETE");
+  assert.equal(remove.path, "/api/rewards/saved-wallet/saved-urban-edit-fifteen");
+  assert.deepEqual(JSON.parse(remove.body), {}); assert.equal(remove.headers["Content-Type"], "application/json");
+  assert.equal(remove.credentials, "same-origin"); assert.equal(remove.cache, "no-store");
+  h.tree.props.onViewChange("wallet"); await h.flush();
+  assert.equal(h.tree.props.walletCards.length, 2); assert.equal(h.tree.props.savedCount, 2);
+  h.unmount();
+  const reload = mount({ bookmarks }); t.after(() => reload.unmount());
+  reload.tree.props.onViewChange("wallet"); await reload.flush();
+  assert.equal(reload.tree.props.savedCount, 2);
+  await reload.openShop();
+  assert.ok(!reload.tree.props.savedIds.includes(second.id));
+  await reload.tree.props.onToggleSave(second.id); reload.render();
+  reload.tree.props.onViewChange("wallet"); await reload.flush();
+  assert.equal(reload.tree.props.savedCount, 3); assert.equal(reload.tree.props.walletCards.length, 3);
+  assert.equal(new Set(reload.tree.props.savedIds).size, 3);
+  assert.equal(reload.tree.props.totalSavedMinor, savings);
+  assert.deepEqual([...bookmarks.values()].sort((a, b) => a.id.localeCompare(b.id)), JSON.parse(original).sort((a, b) => a.id.localeCompare(b.id)));
+  assert.ok(![...h.requests, ...reload.requests].some(row => /\/(claims|redeem|redemption)/.test(row.path)));
+});
+
+test("unavailable saved vouchers remove through Next and stay absent after refresh", async t => {
+  const unavailable = { id: "saved-unavailable", status: "UNAVAILABLE", savedAt: NOW };
+  const bookmarks = new Map([["unavailable", unavailable]]);
+  const h = mount({ bookmarks, initialWallet: { ok: true, items: [unavailable], page: 1, hasMore: false, savedCount: 1 } });
+  t.after(() => h.unmount());
+  const savings = h.tree.props.totalSavedMinor;
+  const sections = () => h.tree.props.walletFooter.props.children[1];
+  assert.equal(sections().length, 1);
+  await sections()[0].props.children.find(child => child?.type === "button").props.onClick(); h.render();
+  assert.equal(h.bookmarks.size, 0); assert.equal(h.tree.props.savedCount, 0); assert.equal(sections().length, 0);
+  const remove = h.requests.find(row => row.method === "DELETE");
+  assert.deepEqual(JSON.parse(remove.body), {}); assert.equal(remove.headers["Content-Type"], "application/json");
+  h.tree.props.onViewChange("wallet"); await h.flush();
+  assert.equal(h.tree.props.savedCount, 0); assert.equal(sections().length, 0);
+  assert.equal(h.tree.props.totalSavedMinor, savings);
+  assert.ok(!h.requests.some(row => /\/(claims|redeem|redemption)/.test(row.path)));
 });
 
 test("redeem opens freshly checked published terms; browsing cannot confirm merchant redemption", async () => {

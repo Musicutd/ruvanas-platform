@@ -177,7 +177,7 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
     if (!savedId && !statusReady) return false;
     saving.current = true; cancel("wallet"); cancel("status"); setWalletBusy(false); setStatusReady(false); const job = begin("save");
     try {
-      const body = await connectedRequest(transport, savedId ? `/api/rewards/saved-wallet/${encodeURIComponent(savedId)}` : "/api/rewards/saved-wallet", { method: savedId ? "DELETE" : "POST", ...(savedId ? {} : { body: { shopSlug: card.shopSlug, offerSlug: card.offerSlug } }), signal: job.signal });
+      const body = await connectedRequest(transport, savedId ? `/api/rewards/saved-wallet/${encodeURIComponent(savedId)}` : "/api/rewards/saved-wallet", { method: savedId ? "DELETE" : "POST", body: savedId ? {} : { shopSlug: card.shopSlug, offerSlug: card.offerSlug }, signal: job.signal });
       if (!job.current()) return false;
       if (!savedId && !body.item?.id) throw new Error("Save unavailable");
       setSavedStatus(current => ({ ...current, [id]: savedId ? null : body.item.id }));
@@ -191,7 +191,7 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
   async function removeUnavailable(id) {
     if (accessLost.current || saving.current || signingOutRef.current) return;
     saving.current = true; cancel("wallet"); cancel("status"); setWalletBusy(false); setStatusReady(false); const job = begin("save");
-    try { await connectedRequest(transport, `/api/rewards/saved-wallet/${encodeURIComponent(id)}`, { method: "DELETE", signal: job.signal }); if (job.current()) { await refreshWallet(walletRef.current.page > 1 && walletRef.current.items.length === 1 ? walletRef.current.page - 1 : walletRef.current.page, true); if (shopRef.current) await refreshStatus(shopRef.current.shop, shopRef.current.offers, true); } }
+    try { await connectedRequest(transport, `/api/rewards/saved-wallet/${encodeURIComponent(id)}`, { method: "DELETE", body: {}, signal: job.signal }); if (job.current()) { await refreshWallet(walletRef.current.page > 1 && walletRef.current.items.length === 1 ? walletRef.current.page - 1 : walletRef.current.page, true); if (shopRef.current) await refreshStatus(shopRef.current.shop, shopRef.current.offers, true); } }
     catch (problem) { if (job.current() && !clearDeniedAccess(problem)) setWalletError("That removal could not be confirmed. Refresh and try again."); }
     finally { job.finish(); saving.current = false; }
   }
