@@ -19,7 +19,7 @@ function App() {
   const browse = () => { window.history.replaceState(null, "", window.location.pathname); setScreen("explore"); setRevision(value => value + 1); };
   const account = () => { window.history.replaceState(null, "", `${window.location.pathname}#account`); setScreen("explore"); setRevision(value => value + 1); };
   return <>
-    {screen === "savings" ? <ShopperSavingsClient key={`savings-${revision}`} initialData={fixture.initialSavings()} transport={fixture.transport} previewOnly onBrowse={browse} onWallet={() => setScreen("wallet")} onAccount={account} />
+    {screen === "savings" ? <ShopperSavingsClient key={`savings-${revision}`} initialData={fixture.initialSavings()} transport={fixture.transport} previewOnly enableClaims onBrowse={browse} onWallet={() => setScreen("wallet")} onAccount={account} />
       : screen === "wallet"
       ? <ShopperClaimsClient key={`wallet-${revision}`} initialData={fixture.initialWallet()} transport={fixture.transport} previewOnly onBrowse={browse} onSavings={() => setScreen("savings")} onAccount={account} />
       : <ShopperDiscoveryClient key={`explore-${revision}`} initialData={fixture.initialData} transport={fixture.transport} previewOnly enableClaims onOpenWallet={() => setScreen("wallet")} onOpenSavings={() => setScreen("savings")} />}
