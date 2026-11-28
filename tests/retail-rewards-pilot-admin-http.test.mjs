@@ -129,6 +129,20 @@ test('renewal POST requires explicit unchanged pins and refuses method, origin a
   assert.equal(safePilotAdminResult('renew',{...renewed,invitationToken:'a'.repeat(64)}),null);
   assert.equal(safePilotAdminResult('renew',{...renewed,membershipVersion:0}),null);
 });
+
+test('accepted renewal review exposes only the existing typed status and never credentials or sessions',async()=>{
+  const accepted={...renewalReview,invitation:{...renewalReview.invitation,status:'ACCEPTED'}};
+  const {http}=setup({loadService:async()=>({renewalReview:async()=>accepted})});
+  const response=await http.run(req(null,{method:'GET',query:'?organisationId=org-one&shopperId=shopper-one'}),'renewalReview');
+  assert.equal(response.status,200);assert.deepEqual(await response.json(),accepted);
+  for(const bad of [{...accepted,passwordHash:'private'},{...accepted,credential:{shopperId:'shopper-one'}},
+    {...accepted,sessionToken:'private'},{...accepted,invitation:{...accepted.invitation,tokenHash:'private'}},
+    {...accepted,invitation:{...accepted.invitation,status:'EXPIRED'}}])assert.equal(safePilotAdminResult('renewalReview',bad),null);
+  for(const field of ['accepted','shopperStatus','password','authVersion','invitationStatus']){
+    const blocked=setup();const denied=await blocked.http.run(req({...renewalBody,[field]:'forged'}),'renew');
+    assert.equal(denied.status,400);assert.ok(!blocked.seen.includes('load'));
+  }
+});
 test('renewal routes never reach authority or service when Rewards is disabled',async()=>{
   for(const operation of ['renewalReview','renew']){
     const {http,seen}=setup({env:{...env,RUVANAS_RETAIL_REWARDS_ENABLED:'false'}});

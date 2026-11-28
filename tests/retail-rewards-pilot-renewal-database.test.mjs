@@ -36,7 +36,7 @@ export function pilotRenewalDatabaseTarget(env, { platform = process.platform, r
   assert.equal(url.search, "?schema=public&connection_limit=6&pool_timeout=10"); assert.equal(env.DATABASE_URL, url.href);
   assert.equal(typeof env.RUVANAS_REWARDS_CLUSTER_DIR, "string");
   const cluster = realpath(env.RUVANAS_REWARDS_CLUSTER_DIR); assert.ok(path.isAbsolute(cluster));
-  assert.match(cluster.replaceAll("\\", "/"), /\/retail-rewards-pilot-renewal-20261119\/pg-[0-9]+-[a-f0-9]{6}\/cluster$/);
+  assert.match(cluster.replaceAll("\\", "/"), /\/(?:retail-rewards-pilot-renewal-20261119|retail-rewards-accepted-shopper-renewal-20261128)\/pg-[0-9]+-[a-f0-9]{6}\/cluster$/);
   return { mode: "LOCAL", url, cluster };
 }
 export async function openPilotRenewalDatabase(env, { createClient = async url => {
@@ -78,6 +78,8 @@ test("pilot-renewal database guard rejects unrelated targets before constructing
   const local = { RUN_DATABASE_TESTS: "1", RUVANAS_REWARDS_PILOT_RENEWAL_LOCAL_TEST: "1", DATABASE_URL: url,
     RUVANAS_REWARDS_DATABASE_URL: url, RUVANAS_REWARDS_CLUSTER_DIR: cluster };
   assert.equal(pilotRenewalDatabaseTarget(local, { realpath: v => v }).mode, "LOCAL");
+  assert.equal(pilotRenewalDatabaseTarget({ ...local, RUVANAS_REWARDS_CLUSTER_DIR:
+    path.resolve("output/retail-rewards-accepted-shopper-renewal-20261128/pg-123-abcdef/cluster") }, { realpath: v => v }).mode, "LOCAL");
   for (const patch of [{ RUVANAS_REWARDS_PILOT_RENEWAL_LOCAL_TEST: "true" }, { RUVANAS_REWARDS_CLUSTER_DIR: path.resolve("output/unrelated/cluster") },
     ...[url.replace("127.0.0.1", "localhost"), url.replace("local_fixture@", "local_fixture:secret@"), url.replace("55432", "5432").replace("renewal_fixture", "production"),
       `${url}&application_name=anything`, url.replace("connection_limit=6", "connection_limit=9")].map(value => ({ DATABASE_URL: value, RUVANAS_REWARDS_DATABASE_URL: value }))]) {
@@ -101,7 +103,7 @@ async function service(db, f, overrides = {}) {
   const { createRewardPilotAdminService } = await import("../lib/retail-rewards/pilot-admin-service.mjs");
   return createRewardPilotAdminService({ db, env: f.env, loadContext: f.loadContext, clock: () => NOW, ...overrides });
 }
-async function fixture(db) {
+async function fixture(db, { accepted = false } = {}) {
   const prefix = `pilotrenew-${randomUUID().replaceAll("-", "")}`;
   const organisation = await db.organisation.create({ data: { name: "Synthetic renewal shop", slug: prefix } });
   const otherOrganisation = await db.organisation.create({ data: { name: "Unrelated synthetic shop", slug: `${prefix}-other` } });
@@ -139,9 +141,22 @@ async function fixture(db) {
   const invited = await beforeApi.invitePrepared({ organisationId: organisation.id, shopperId, email, authVersion: 1,
     preparedAt: setup.createdAt.toISOString(), expiresAt: EXPIRED.toISOString(), confirm: true });
   assert.equal(invited.ok, true, invited.code);
-  assert.equal((await beforeApi.revoke({ organisationId: organisation.id, shopperId, confirm: true })).ok, true);
+  let acceptedSessionToken, password;
+  if (accepted) {
+    const { createShopperAuthService } = await import("../lib/retail-rewards/shopper-auth-service.mjs");
+    password = "Only a synthetic local passphrase!";
+    const result = await createShopperAuthService({ db, env, clock: () => BEFORE })
+      .acceptInvite({ token: invited.invitationToken, password });
+    assert.equal(result.ok, true, result.code);
+    acceptedSessionToken = result.rawSessionToken;
+    // The service uses the database clock for credential timestamps. Pin only
+    // this disposable fixture to the historical clock used by this suite.
+    await db.rewardShopperCredential.update({ where: { shopperId }, data: { createdAt: BEFORE, updatedAt: BEFORE } });
+  } else {
+    assert.equal((await beforeApi.revoke({ organisationId: organisation.id, shopperId, confirm: true })).ok, true);
+  }
   await db.session.update({ where: { id: session.id }, data: { lastSeenAt: NOW } });
-  return { ...f, shopperId, email, setup, oldInvitationToken: invited.invitationToken };
+  return { ...f, shopperId, email, setup, oldInvitationToken: invited.invitationToken, acceptedSessionToken, password };
 }
 const ids = f => ({ organisationId: f.organisation.id, shopperId: f.shopperId });
 async function inputFor(api, f, patch = {}) {
@@ -191,7 +206,27 @@ async function history(db, f, shopperId) {
 const historicalRows = (db, f) => Promise.all([db.rewardClaim.findMany({ where: { organisationId: f.organisation.id }, orderBy: { id: "asc" } }),
   db.rewardRedemption.findMany({ where: { organisationId: f.organisation.id }, orderBy: { id: "asc" } }),
   db.rewardOffer.findMany({ where: { organisationId: f.organisation.id }, orderBy: { id: "asc" } }),
-  db.rewardOfferRevision.findMany({ where: { organisationId: f.organisation.id }, orderBy: { id: "asc" } })]);
+  db.rewardOfferRevision.findMany({ where: { organisationId: f.organisation.id }, orderBy: { id: "asc" } }),
+  db.rewardSavedVoucher.findMany({ where: { organisationId: f.organisation.id }, orderBy: { id: "asc" } }),
+  db.rewardClaimRequest.findMany({ where: { shopperId: f.shopperId }, orderBy: { id: "asc" } }),
+  db.rewardClaimToken.findMany({ where: { claim: { organisationId: f.organisation.id } }, orderBy: { claimId: "asc" } }),
+  db.rewardOfferUsagePolicy.findMany({ where: { organisationId: f.organisation.id }, orderBy: { offerId: "asc" } })]);
+async function savedHistory(db, f) {
+  const row = await history(db, f, f.shopperId);
+  const profile = await db.rewardPublicShopProfile.create({ data: { organisationId: f.organisation.id, locationId: f.location.id,
+    publicSlug: f.prefix, displayName: "Synthetic saved shop", description: "Local renewal fixture", locality: "Hamrun",
+    countryCode: "MT", status: "PUBLISHED", networkOptIn: true, publishedAt: BEFORE } });
+  await db.rewardSavedVoucher.create({ data: { shopperId: f.shopperId, shopProfileId: profile.id, offerId: row.id,
+    organisationId: f.organisation.id, createdAt: BEFORE } });
+  const claims = await db.rewardClaim.findMany({ where: { offerId: row.id, shopperId: f.shopperId } });
+  for (const claim of claims) {
+    await db.rewardClaimToken.create({ data: { claimId: claim.id, tokenHash: randomBytes(32).toString("hex"),
+      createdAt: BEFORE, expiresAt: new Date(+BEFORE + 300000) } });
+    await db.rewardClaimRequest.create({ data: { shopperId: f.shopperId, claimId: claim.id,
+      idempotencyKeyHash: randomBytes(32).toString("hex"), requestHash: randomBytes(32).toString("hex"), createdAt: BEFORE } });
+  }
+  return row;
+}
 async function assertDeniedUnchanged(db, f, operation) {
   const before = await state(db, f), result = await operation(); assert.equal(result.ok, false);
   assert.deepEqual(await state(db, f), before); return result;
@@ -203,7 +238,11 @@ async function revokeWhileWaiting(db, f, api, input, model) {
   const held = new Promise(resolve => { acquired = resolve; }), gate = new Promise(resolve => { release = resolve; });
   const writer = db.$transaction(async tx => {
     if (model === "grant") await tx.rewardEntitlementGrant.update({ where: { id: f.grant.id }, data: { status: "SUSPENDED" } });
-    else await tx.session.update({ where: { id: f.session.id }, data: { revokedAt: NOW } });
+    else if (model === "session") await tx.session.update({ where: { id: f.session.id }, data: { revokedAt: NOW } });
+    else if (model === "membership") await tx.rewardShopperMembership.update({ where: { shopperId: f.shopperId }, data: { revokedAt: NOW } });
+    else if (model === "invitation") await tx.rewardShopperInvitation.update({ where: { shopperId: f.shopperId }, data: { revokedAt: NOW } });
+    else if (model === "credential") await tx.rewardShopperCredential.update({ where: { shopperId: f.shopperId }, data: { passwordHash: HASH, updatedAt: NOW } });
+    else throw new Error("Unknown owned fixture revocation.");
     acquired(); await gate;
   }, { isolationLevel: "ReadCommitted", timeout: 30000 });
   let operation, result;
@@ -214,7 +253,8 @@ async function revokeWhileWaiting(db, f, api, input, model) {
     while (Date.now() < deadline) {
       const rows = await db.$queryRaw`SELECT count(*)::int AS count FROM pg_stat_activity
         WHERE datname=current_database() AND pid<>pg_backend_pid() AND state='active' AND wait_event_type='Lock'
-          AND (query LIKE '%"RewardEntitlementGrant"%' OR query LIKE '%"Session"%') AND query LIKE '%FOR %'`;
+          AND (query LIKE '%"RewardEntitlementGrant"%' OR query LIKE '%"Session"%' OR query LIKE '%"RewardShopperMembership"%'
+            OR query LIKE '%"RewardShopperInvitation"%' OR query LIKE '%"RewardShopperCredential"%') AND query LIKE '%FOR %'`;
       if (rows[0].count > 0) { waiting = true; break; }
       await new Promise(resolve => setTimeout(resolve, 20));
     }
@@ -303,6 +343,105 @@ test("PostgreSQL 16 expired private pilot renewal preserves identities and autho
       assert.equal((await api.renewalReview(ids(f))).ok, false);
       assert.equal((await createShopperAuthService({ db, env: { ...f.env, RUVANAS_RETAIL_REWARDS_ENABLED: "false" }, clock: () => NOW })
         .login({ email: f.email, password })).code, "FEATURE_DISABLED");
+    });
+    await t.test("accepted shopper renews expired access with the same password and preserves wallet, receipts and consumed invitation", async () => {
+      const f = await fixture(db, { accepted: true }), api = await service(db, f);
+      await savedHistory(db, f);
+      const { createShopperAuthService } = await import("../lib/retail-rewards/shopper-auth-service.mjs");
+      const { requireRewardShopperAccess } = await import("../lib/retail-rewards/shopper-access.mjs");
+      const auth = createShopperAuthService({ db, env: f.env, clock: () => NOW });
+      assert.equal((await auth.login({ email: f.email, password: f.password })).ok, false, "Expired membership must deny normal login.");
+      const before = await state(db, f), past = await historicalRows(db, f), untouched = await counts(db);
+      const review = await api.renewalReview(ids(f)); assert.equal(review.ok, true, review.code);
+      assert.equal(review.invitation.status, "ACCEPTED"); assert.deepEqual(await state(db, f), before);
+      const input = await inputFor(api, f), result = await api.renew(input);
+      assert.equal(result.ok, true, result.code);
+      const after = await state(db, f);
+      assert.equal(after.shopper.status, "ACTIVE"); assert.equal(after.membership.version, before.membership.version + 1);
+      assert.equal(after.grant.expiresAt.toISOString(), END.toISOString()); assert.equal(after.membership.expiresAt.toISOString(), END.toISOString());
+      assert.deepEqual(without(after.grant, "expiresAt", "updatedAt"), without(before.grant, "expiresAt", "updatedAt"));
+      assert.deepEqual(without(after.membership, "expiresAt", "updatedAt", "version"), without(before.membership, "expiresAt", "updatedAt", "version"));
+      for (const key of ["shopper", "credential", "sessions", "invitation", "setup", "enrollment"]) assert.deepEqual(after[key], before[key], key);
+      assert.deepEqual(await historicalRows(db, f), past); assert.deepEqual(await counts(db), untouched);
+      assert.equal(past[0].length, 2); assert.equal(past[1].length, 2); assert.equal(past[4].length, 1);
+      assert.equal(past[1].reduce((total, row) => total + row.discountMinor, 0), 1200);
+      assert.equal(past[1].length, past[3][0].terms.perShopperLimit, "Exhausted repeat-use history must remain consumed.");
+      assert.equal((await requireRewardShopperAccess({ db, env: f.env, token: f.acceptedSessionToken, clock: () => NOW })).ok, false,
+        "Renewal must not revive the session issued before expiry.");
+      assert.equal((await auth.acceptInvite({ token: f.oldInvitationToken, password: f.password })).ok, false, "An accepted invitation stays consumed.");
+      const login = await auth.login({ email: f.email, password: f.password }); assert.equal(login.ok, true, login.code);
+      assert.equal(login.expiresAt.toISOString(), END.toISOString());
+      const access = await requireRewardShopperAccess({ db, env: f.env, token: login.rawSessionToken, clock: () => NOW });
+      assert.equal(access.ok, true, access.code); assert.equal(access.shopperId, f.shopperId);
+      assert.equal((await db.rewardShopperSession.count({ where: { shopperId: f.shopperId } })), before.sessions.length + 1);
+      assert.deepEqual(await db.rewardShopperCredential.findUnique({ where: { shopperId: f.shopperId } }), before.credential);
+      const { createShopperSavingsService } = await import("../lib/retail-rewards/shopper-savings-service.mjs");
+      const savings = await createShopperSavingsService({ db, env: f.env, clock: () => NOW,
+        loadShopper: client => requireRewardShopperAccess({ db: client, env: f.env, token: login.rawSessionToken, clock: () => NOW }) }).inspect();
+      assert.equal(savings.ok, true, savings.code); assert.equal(savings.currencies[0].couponSavingsMinor, 1200);
+      const loggedIn = await state(db, f);
+      assert.deepEqual(await api.renew(input), result, "An exact idempotent retry still succeeds after a new normal login.");
+      assert.deepEqual(await state(db, f), loggedIn); assert.deepEqual(await historicalRows(db, f), past);
+      const renewalAudits = after.audits.filter(row => row.action === "PILOT_ACCESS_RENEWED"); assert.equal(renewalAudits.length, 1);
+      const exposed = JSON.stringify([review, result, renewalAudits]);
+      for (const secret of [f.password, f.oldInvitationToken, f.acceptedSessionToken, before.credential.passwordHash, before.invitation.tokenHash]) {
+        assert.equal(exposed.includes(secret), false, "Review, result and audit must not expose authentication material.");
+      }
+      assert.equal((await createShopperAuthService({ db, env: { ...f.env, RUVANAS_RETAIL_REWARDS_ENABLED: "false" }, clock: () => NOW })
+        .login({ email: f.email, password: f.password })).code, "FEATURE_DISABLED");
+    });
+    await t.test("accepted renewal is exactly once for concurrent retries and competing request IDs", async () => {
+      for (const competing of [false, true]) {
+        const f = await fixture(db, { accepted: true }), api = await service(db, f), input = await inputFor(api, f), before = await state(db, f);
+        const results = await Promise.all([api.renew(input), api.renew(competing ? { ...input, requestId: randomUUID() } : input)]);
+        assert.equal(results.filter(row => row.ok).length, competing ? 1 : 2);
+        if (!competing) assert.deepEqual(results[0], results[1]);
+        const after = await state(db, f); assert.equal(after.membership.version, before.membership.version + 1);
+        assert.equal(after.audits.filter(row => row.action === "PILOT_ACCESS_RENEWED").length, 1);
+        for (const key of ["credential", "shopper", "invitation", "sessions"]) assert.deepEqual(after[key], before[key]);
+      }
+    });
+    await t.test("accepted credential changes invalidate a prepared review without replacing credentials", async () => {
+      for (const patch of [{ passwordHash: HASH, updatedAt: BEFORE }, { updatedAt: new Date(+BEFORE + 1000) }]) {
+        const f = await fixture(db, { accepted: true }), api = await service(db, f), input = await inputFor(api, f);
+        await db.rewardShopperCredential.update({ where: { shopperId: f.shopperId }, data: patch });
+        const next = await api.renewalReview(ids(f)); assert.equal(next.ok, true, next.code); assert.notEqual(next.expectedState, input.expectedState);
+        assert.equal((await assertDeniedUnchanged(db, f, () => api.renew(input))).code, "CONFLICT");
+      }
+    });
+    await t.test("accepted renewal denies revoked, inconsistent, still-live and foreign-email identities", async () => {
+      const changes = [
+        f => db.rewardShopper.update({ where: { id: f.shopperId }, data: { status: "SUSPENDED" } }),
+        f => db.rewardShopper.update({ where: { id: f.shopperId }, data: { authVersion: 2 } }),
+        f => db.rewardShopperInvitation.update({ where: { shopperId: f.shopperId }, data: { revokedAt: NOW } }),
+        f => db.rewardShopperInvitation.update({ where: { shopperId: f.shopperId }, data: { acceptedAt: null } }),
+        f => db.rewardShopperMembership.update({ where: { shopperId: f.shopperId }, data: { revokedAt: NOW } }),
+        f => db.rewardShopperCredential.update({ where: { shopperId: f.shopperId }, data: { emailCanonical: `foreign-${f.email}`, updatedAt: BEFORE } }),
+        f => db.rewardShopperCredential.update({ where: { shopperId: f.shopperId }, data: { updatedAt: END } }),
+        f => db.rewardShopperSession.create({ data: { shopperId: f.shopperId, authVersion: 1, tokenHash: randomBytes(32).toString("hex"),
+          createdAt: NOW, expiresAt: END } }),
+        async f => {
+          const row = await offer(db, f);
+          await db.rewardOfferUsagePolicy.create({ data: { organisationId: f.organisation.id, offerId: row.id, timezone: "Europe/Malta" } });
+          await db.rewardClaim.create({ data: { organisationId: f.organisation.id, offerId: row.id, revision: 1, shopperId: f.shopperId,
+            shopperAuthVersion: 1, locationId: f.location.id, publicShopName: "Synthetic shop", publicShopSlug: "synthetic-shop", createdAt: NOW, expiresAt: END } });
+        }
+      ];
+      for (const change of changes) {
+        const f = await fixture(db, { accepted: true }), api = await service(db, f), input = await inputFor(api, f);
+        await change(f); assert.equal((await api.renewalReview(ids(f))).ok, false);
+        await assertDeniedUnchanged(db, f, () => api.renew(input));
+      }
+    });
+    await t.test("accepted renewal observes committed credential and membership/invitation revocation while waiting", async () => {
+      for (const model of ["credential", "membership", "invitation"]) {
+        const f = await fixture(db, { accepted: true }), api = await service(db, f), input = await inputFor(api, f), before = await state(db, f);
+        assert.equal((await revokeWhileWaiting(db, f, api, input, model)).ok, false, model);
+        const after = await state(db, f);
+        assert.equal(after.membership.expiresAt.toISOString(), EXPIRED.toISOString());
+        assert.equal(after.membership.version, before.membership.version);
+        assert.deepEqual(after.grant, before.grant); assert.deepEqual(after.audits, before.audits); assert.deepEqual(after.sessions, before.sessions);
+      }
     });
     await t.test("malformed confirmation, stale pins and outside-window expiry never write", async () => {
       const f = await fixture(db), api = await service(db, f), input = await inputFor(api, f);
