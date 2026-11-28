@@ -36,7 +36,7 @@ export function pilotRenewalDatabaseTarget(env, { platform = process.platform, r
   assert.equal(url.search, "?schema=public&connection_limit=6&pool_timeout=10"); assert.equal(env.DATABASE_URL, url.href);
   assert.equal(typeof env.RUVANAS_REWARDS_CLUSTER_DIR, "string");
   const cluster = realpath(env.RUVANAS_REWARDS_CLUSTER_DIR); assert.ok(path.isAbsolute(cluster));
-  assert.match(cluster.replaceAll("\\", "/"), /\/(?:retail-rewards-pilot-renewal-20261119|retail-rewards-accepted-shopper-renewal-20261128)\/pg-[0-9]+-[a-f0-9]{6}\/cluster$/);
+  assert.match(cluster.replaceAll("\\", "/"), /\/(?:(?:retail-rewards-pilot-renewal-20261119|retail-rewards-accepted-shopper-renewal-20261128)\/pg-|retail-rewards-local-boundaries-20261128\/renewal-pg-)[0-9]+-[a-f0-9]{6}\/cluster$/);
   return { mode: "LOCAL", url, cluster };
 }
 export async function openPilotRenewalDatabase(env, { createClient = async url => {
@@ -80,7 +80,11 @@ test("pilot-renewal database guard rejects unrelated targets before constructing
   assert.equal(pilotRenewalDatabaseTarget(local, { realpath: v => v }).mode, "LOCAL");
   assert.equal(pilotRenewalDatabaseTarget({ ...local, RUVANAS_REWARDS_CLUSTER_DIR:
     path.resolve("output/retail-rewards-accepted-shopper-renewal-20261128/pg-123-abcdef/cluster") }, { realpath: v => v }).mode, "LOCAL");
+  assert.equal(pilotRenewalDatabaseTarget({ ...local, RUVANAS_REWARDS_CLUSTER_DIR:
+    path.resolve("output/retail-rewards-local-boundaries-20261128/renewal-pg-123-abcdef/cluster") }, { realpath: v => v }).mode, "LOCAL");
   for (const patch of [{ RUVANAS_REWARDS_PILOT_RENEWAL_LOCAL_TEST: "true" }, { RUVANAS_REWARDS_CLUSTER_DIR: path.resolve("output/unrelated/cluster") },
+    { RUVANAS_REWARDS_CLUSTER_DIR: path.resolve("output/retail-rewards-local-boundaries-20261128/pg-123-abcdef/cluster") },
+    { RUVANAS_REWARDS_CLUSTER_DIR: path.resolve("output/retail-rewards-local-boundaries-20261128/checkout-pg-123-abcdef/cluster") },
     ...[url.replace("127.0.0.1", "localhost"), url.replace("local_fixture@", "local_fixture:secret@"), url.replace("55432", "5432").replace("renewal_fixture", "production"),
       `${url}&application_name=anything`, url.replace("connection_limit=6", "connection_limit=9")].map(value => ({ DATABASE_URL: value, RUVANAS_REWARDS_DATABASE_URL: value }))]) {
     let clients = 0;
@@ -226,6 +230,54 @@ async function savedHistory(db, f) {
       idempotencyKeyHash: randomBytes(32).toString("hex"), requestHash: randomBytes(32).toString("hex"), createdAt: BEFORE } });
   }
   return row;
+}
+// These helpers prepare only the owned synthetic database. Checkout itself uses
+// real current shopper authentication and a separately loaded ordinary owner.
+async function checkoutOwner(db, f) {
+  const user = await db.user.create({ data: { email: `${f.prefix}-checkout@example.invalid`, passwordHash: HASH, role: "OWNER" } });
+  await db.organisationMember.create({ data: { organisationId: f.organisation.id, userId: user.id, role: "OWNER" } });
+  const session = await db.session.create({ data: { userId: user.id, activeOrganisationId: f.organisation.id,
+    tokenHash: randomBytes(32).toString("hex"), authMethod: "PASSWORD", createdAt: BEFORE, expiresAt: END } });
+  return async client => {
+    const current = await client.session.findUnique({ where: { id: session.id } });
+    const currentUser = await client.user.findUnique({ where: { id: user.id }, include: { privatePreviewAccess: true } });
+    const memberships = await client.organisationMember.findMany({ where: { userId: user.id },
+      include: { organisation: { include: { subscription: { include: { plan: true, billingContract: true } } } } } });
+    return { session: current, user: currentUser, memberships,
+      membership: memberships.find(member => member.organisationId === current?.activeOrganisationId) || null };
+  };
+}
+async function discoverable(db, f, row) {
+  const profile = await db.rewardPublicShopProfile.findFirst({ where: {
+    organisationId: f.organisation.id, locationId: f.location.id } }) ||
+    await db.rewardPublicShopProfile.create({ data: { organisationId: f.organisation.id, locationId: f.location.id,
+      publicSlug: f.prefix, displayName: "Synthetic checkout shop", description: "Local renewal fixture", locality: "Hamrun",
+      countryCode: "MT", status: "PUBLISHED", networkOptIn: true, publishedAt: BEFORE } });
+  await db.rewardOfferLocation.createMany({ data: ["DRAFT", "PUBLISHED"].map(scope => ({ organisationId: f.organisation.id,
+    offerId: row.id, locationId: f.location.id, scope })) });
+  const listing = await db.rewardOfferDiscovery.create({ data: { organisationId: f.organisation.id, offerId: row.id,
+    revision: row.publishedRevision, publicSlug: `offer-${randomUUID()}`, discoverable: true, approvedAt: BEFORE } });
+  return { profile, listing };
+}
+async function nextCurrentRevision(db, f, row) {
+  const terms = { ...row.draft, endsAt: END.toISOString() }, revision = row.lastRevision + 1;
+  await db.rewardOfferRevision.create({ data: { organisationId: f.organisation.id, offerId: row.id, revision, terms, actorUserId: f.user.id } });
+  return db.rewardOffer.update({ where: { id: row.id }, data: { draft: terms, version: { increment: 1 }, lastRevision: revision,
+    publishedRevision: revision, publishedEndsAt: END } });
+}
+async function checkout(db, f, token, loadContext, now = NOW) {
+  const { createRewardCheckoutService } = await import("../lib/retail-rewards/checkout-service.mjs");
+  const { requireRewardShopperAccess } = await import("../lib/retail-rewards/shopper-access.mjs");
+  const env = { ...f.env, RUVANAS_RETAIL_REWARDS_CHECKOUT_ENABLED: "true" }, clock = () => now;
+  return createRewardCheckoutService({ db, env, clock, loadContext,
+    loadShopper: client => requireRewardShopperAccess({ db: client, env, token, clock }) });
+}
+const checkoutClaim = (scope, revision) => ({ shopSlug: scope.profile.publicSlug, offerSlug: scope.listing.publicSlug,
+  expectedRevision: revision, idempotencyKey: randomUUID() });
+async function freshLogin(db, f) {
+  const { createShopperAuthService } = await import("../lib/retail-rewards/shopper-auth-service.mjs");
+  const login = await createShopperAuthService({ db, env: f.env, clock: () => NOW }).login({ email: f.email, password: f.password });
+  assert.equal(login.ok, true, login.code); return login.rawSessionToken;
 }
 async function assertDeniedUnchanged(db, f, operation) {
   const before = await state(db, f), result = await operation(); assert.equal(result.ok, false);
@@ -389,6 +441,64 @@ test("PostgreSQL 16 expired private pilot renewal preserves identities and autho
       }
       assert.equal((await createShopperAuthService({ db, env: { ...f.env, RUVANAS_RETAIL_REWARDS_ENABLED: "false" }, clock: () => NOW })
         .login({ email: f.email, password: f.password })).code, "FEATURE_DISABLED");
+    });
+    await t.test("accepted renewal cannot revive an actually issued expired checkout credential", async () => {
+      const f = await fixture(db, { accepted: true }), api = await service(db, f), owner = await checkoutOwner(db, f);
+      const row = await offer(db, f), scope = await discoverable(db, f, row);
+      const original = await checkout(db, f, f.acceptedSessionToken, owner, BEFORE);
+      const issued = await original.claim(checkoutClaim(scope, 1)); assert.equal(issued.ok, true, issued.code);
+      const code = await original.credential(issued.claim.id); assert.equal(code.ok, true, code.code);
+      assert.equal((await original.validate({ token: code.token, locationId: f.location.id })).ok, true,
+        "The old credential must be valid before expiry, not merely a fabricated invalid token.");
+      const past = await historicalRows(db, f), storedToken = past[6][0];
+      assert.ok(storedToken.expiresAt <= NOW); assert.ok(past[0][0].expiresAt <= NOW);
+      assert.equal(past[1].length, 0, "The expired credential belongs to an unconsumed claim.");
+      const renewed = await api.renew(await inputFor(api, f)); assert.equal(renewed.ok, true, renewed.code);
+      assert.deepEqual(await historicalRows(db, f), past, "Renewal must not rewrite issued claims or token expiry.");
+      const current = await checkout(db, f, await freshLogin(db, f), owner);
+      // Explicit synthetic publication after renewal proves current checkout is
+      // eligible while the original claim keeps its immutable expired terms.
+      await nextCurrentRevision(db, f, row);
+      await db.rewardOfferDiscovery.update({ where: { id: scope.listing.id }, data: { revision: 2 } });
+      const fresh = await current.claim(checkoutClaim(scope, 2)); assert.equal(fresh.ok, true, fresh.code);
+      const freshCode = await current.credential(fresh.claim.id); assert.equal(freshCode.ok, true, freshCode.code);
+      assert.equal((await current.validate({ token: freshCode.token, locationId: f.location.id })).ok, true,
+        "A fresh credential must pass with the same current merchant and shopper access.");
+      const beforeDenied = await historicalRows(db, f);
+      assert.equal((await current.validate({ token: code.token, locationId: f.location.id })).code, "CLAIM_EXPIRED");
+      assert.equal((await current.redeem({ token: code.token, locationId: f.location.id, idempotencyKey: randomUUID(),
+        eligibleSpendMinor: 6000, currency: "EUR", termsConfirmed: true })).code, "CLAIM_EXPIRED");
+      assert.equal((await current.credential(issued.claim.id)).code, "CLAIM_EXPIRED");
+      assert.deepEqual(await historicalRows(db, f), beforeDenied);
+      assert.equal(await db.rewardRedemption.count({ where: { organisationId: f.organisation.id } }), 0);
+    });
+    await t.test("accepted renewal and a new published revision cannot reset exhausted lifetime use on a later day", async () => {
+      const f = await fixture(db, { accepted: true }), api = await service(db, f), row = await savedHistory(db, f);
+      const past = await historicalRows(db, f);
+      const renewed = await api.renew(await inputFor(api, f)); assert.equal(renewed.ok, true, renewed.code);
+      assert.deepEqual(await historicalRows(db, f), past, "Renewal preserves the saved voucher and two original receipts.");
+      const owner = await checkoutOwner(db, f), current = await checkout(db, f, await freshLogin(db, f), owner);
+      const republished = await nextCurrentRevision(db, f, row), scope = await discoverable(db, f, republished);
+      const [usage] = await db.$queryRaw`SELECT count(*)::int AS lifetime,
+        count(*) FILTER (WHERE ("occurredAt" AT TIME ZONE 'Europe/Malta')::date =
+          (${NOW}::timestamptz AT TIME ZONE 'Europe/Malta')::date)::int AS today
+        FROM "RewardRedemption" WHERE "organisationId"=${f.organisation.id} AND "offerId"=${row.id} AND "shopperId"=${f.shopperId}`;
+      assert.equal(usage.lifetime, 2); assert.equal(usage.today, 0, "The daily window has changed; its cap cannot explain refusal.");
+      assert.equal(republished.draft.perShopperLimit, 2); assert.ok(usage.lifetime < republished.draft.totalLimit);
+      assert.ok(await db.rewardRedemption.count({ where: { organisationId: f.organisation.id } }) < f.grant.monthlyRedemptions,
+        "The shared and monthly caps must still have capacity.");
+      // A different offer succeeds with the same fresh session and merchant,
+      // distinguishing lifetime enforcement from a disabled or inaccessible flow.
+      const other = await offer(db, f, END), otherScope = await discoverable(db, f, other);
+      const allowed = await current.claim(checkoutClaim(otherScope, 1)); assert.equal(allowed.ok, true, allowed.code);
+      const allowedCode = await current.credential(allowed.claim.id); assert.equal(allowedCode.ok, true, allowedCode.code);
+      assert.equal((await current.validate({ token: allowedCode.token, locationId: f.location.id })).ok, true);
+      const beforeDenied = await historicalRows(db, f);
+      assert.equal((await current.claim(checkoutClaim(scope, 2))).code, "LIMIT_REACHED");
+      assert.deepEqual(await historicalRows(db, f), beforeDenied);
+      assert.deepEqual(await db.rewardClaim.findMany({ where: { offerId: row.id }, orderBy: { id: "asc" } }), past[0]);
+      assert.deepEqual(await db.rewardRedemption.findMany({ where: { offerId: row.id }, orderBy: { id: "asc" } }), past[1]);
+      assert.deepEqual(await db.rewardSavedVoucher.findMany({ where: { offerId: row.id }, orderBy: { id: "asc" } }), past[4]);
     });
     await t.test("accepted renewal is exactly once for concurrent retries and competing request IDs", async () => {
       for (const competing of [false, true]) {

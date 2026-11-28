@@ -156,9 +156,33 @@ test("unmount cancels a refresh and never updates the retired component", async 
 });
 
 test("an auth or closed-preparation denial replaces the snapshot with safe guidance", async () => {
-  for (const [code, expected] of [["AUTH_REQUIRED", /session could not be confirmed/], ["PREPARATION_UNAVAILABLE", /unavailable for the current workspace/], ["REVIEW_TOO_LARGE", /No partial snapshot/]]) {
-    const h = mount({ handler: () => Response.json({ ok: false, code, error: "PRIVATE_DETAIL" }, { status: 403 }) });
+  // Match the preparation HTTP contract. Native 401/403 take precedence over
+  // the body; 409/429 retain their specific safe review and retry guidance.
+  for (const [status, code, expected] of [
+    [401, "AUTH_REQUIRED", /session could not be confirmed/],
+    [403, "FORBIDDEN", /not available to your session/],
+    [409, "PREPARATION_UNAVAILABLE", /unavailable for the current workspace/],
+    [409, "REVIEW_TOO_LARGE", /No partial snapshot/],
+    [429, "RATE_LIMITED", /wait a moment/]
+  ]) {
+    const h = mount({ handler: () => Response.json({ ok: false, code, error: "PRIVATE_DETAIL" }, { status }) });
     await h.refresh(); assert.match(text(h.tree), expected); assert.doesNotMatch(text(h.tree), /PRIVATE_DETAIL|Example Test Shop/);
+    assert.equal(nodes(h.tree).some(node => node.type === "a" && node.props.href.includes("logout")), false);
+  }
+});
+
+test("native preparation denials clear the private snapshot without reading their bodies", async () => {
+  for (const [status, body, expected] of [
+    [401, null, /session could not be confirmed/],
+    [403, "{PRIVATE_DETAIL", /not available to your session/],
+    [403, JSON.stringify(fixture()), /not available to your session/]
+  ]) {
+    const response = new Response(body, { status });
+    const h = mount({ handler: () => response });
+    await h.refresh();
+    assert.match(text(h.tree), expected);
+    assert.doesNotMatch(text(h.tree), /PRIVATE_DETAIL|Example Test Shop|Prepared shopper accounts/);
+    assert.equal(response.bodyUsed, false);
     assert.equal(nodes(h.tree).some(node => node.type === "a" && node.props.href.includes("logout")), false);
   }
 });

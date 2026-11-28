@@ -54,3 +54,17 @@ test("requests keep shopper credentials same-origin, disable caching and propaga
   assert.deepEqual(JSON.parse(call.options.body), { shopSlug: "urban-edit", offerSlug: "urban-edit-ten" });
   await assert.rejects(connectedRequest(async () => Response.json({ ok: false, code: "UNAUTHENTICATED", error: "private error" }, { status: 401 }), "/api/rewards/saved-wallet"), error => error.code === "UNAUTHENTICATED" && !error.message.includes("private"));
 });
+
+for (const [status, body] of [[401, JSON.stringify({ error: "Rewards pilot sign-in required." })], [401, null], [403, null], [403, "{invalid-json"]]) {
+  test(`connected requests normalize HTTP ${status} denial without parsing its ${body === null ? "empty" : "non-envelope"} body`, async () => {
+    const response = new Response(body, { status });
+    await assert.rejects(connectedRequest(async () => response, "/api/rewards/saved-wallet"), error => error.code === (status === 401 ? "UNAUTHENTICATED" : "FORBIDDEN"));
+    assert.equal(response.bodyUsed, false);
+  });
+}
+
+test("connected native denial does not await a stalled response body", async () => {
+  let bodyRead = false;
+  await assert.rejects(connectedRequest(async () => ({ status: 401, json() { bodyRead = true; throw new Error("Body must not be read"); } }), "/api/rewards/saved-wallet"), error => error.code === "UNAUTHENTICATED");
+  assert.equal(bodyRead, false);
+});
