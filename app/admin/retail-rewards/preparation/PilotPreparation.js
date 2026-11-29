@@ -95,6 +95,7 @@ export default function PilotPreparation({ organisationId, initialSnapshot = nul
             <Count label="Checkout access configured" value={checks.cashiers.configuredCount} />
           </dl>
           <p className={styles.caution}><strong>Client Admin sign-in: not verified.</strong> A configured account does not prove its owner has signed in or completed a checkout.</p>
+          <p><a href={`/admin/retail-rewards/preparation/cashier?organisationId=${encodeURIComponent(organisationId)}`}>Prepare a separate pilot cashier →</a></p>
         </section>
         <section className={shared.card} aria-labelledby="preparation-access-heading">
           <h2 id="preparation-access-heading">2 · Saved access window</h2>
