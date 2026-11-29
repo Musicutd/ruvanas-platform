@@ -8935,6 +8935,74 @@ model RewardShopper {
   pilotEnrollment RewardPilotShopperEnrollment?
   claims     RewardClaim[]
   savedVouchers RewardSavedVoucher[]
+  billingBinding RewardShopperBillingBinding?
+}
+
+// Shopper membership money has its own immutable provider binding. It never
+// adopts the organisation Subscription/BillingAccount or changes access.
+model RewardShopperBillingBinding {
+  id                 String   @id @default(cuid())
+  shopperId          String   @unique
+  source             String   @db.VarChar(32)
+  externalAccountRef String   @db.VarChar(191)
+  historyStartsAt    DateTime @db.Timestamptz(3)
+  ledgerVersion      Int      @default(0)
+  recordedByUserId   String   @db.VarChar(191)
+  createdAt          DateTime @default(now()) @db.Timestamptz(3)
+
+  shopper        RewardShopper                      @relation(fields: [shopperId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  events         RewardShopperPaymentEvent[]
+  reconciliations RewardShopperPaymentReconciliation[]
+
+  @@unique([id, shopperId])
+  @@unique([source, externalAccountRef], map: "RewardShopperBillingBinding_source_account_key")
+}
+
+// Settled evidence only, not a command to charge or refund money. SQL preserves
+// every event and serializes refunds against the original same-shopper payment.
+model RewardShopperPaymentEvent {
+  id                     String   @id @default(cuid())
+  bindingId              String
+  shopperId              String
+  externalEventId        String   @db.VarChar(191)
+  paymentRef             String   @db.VarChar(191)
+  kind                   String   @db.VarChar(16)
+  currency               String   @db.VarChar(3)
+  amountMinor            Int
+  settledAt              DateTime @db.Timestamptz(3)
+  originalPaymentEventId String?
+  payloadDigest          String   @db.VarChar(64)
+  recordedByUserId        String   @db.VarChar(191)
+  createdAt              DateTime @default(now()) @db.Timestamptz(3)
+
+  binding         RewardShopperBillingBinding @relation(fields: [bindingId, shopperId], references: [id, shopperId], onDelete: Restrict, onUpdate: Restrict, map: "RewardShopperPaymentEvent_binding_shopper_fkey")
+  originalPayment RewardShopperPaymentEvent?  @relation("RewardShopperPaymentRefunds", fields: [originalPaymentEventId, bindingId, shopperId], references: [id, bindingId, shopperId], onDelete: Restrict, onUpdate: Restrict, map: "RewardShopperPaymentEvent_original_scope_fkey")
+  refunds         RewardShopperPaymentEvent[] @relation("RewardShopperPaymentRefunds")
+
+  @@unique([id, bindingId, shopperId], map: "RewardShopperPaymentEvent_id_binding_shopper_key")
+  @@unique([bindingId, externalEventId], map: "RewardShopperPaymentEvent_binding_external_key")
+  @@index([bindingId, settledAt, id], map: "RewardShopperPaymentEvent_binding_time_idx")
+  @@index([originalPaymentEventId, bindingId, shopperId], map: "RewardShopperPaymentEvent_original_idx")
+}
+
+// A reconciled cutoff records an exact version/count/digest. Any later append
+// invalidates it for current reads. No VERIFIED marker can substitute for a
+// future trusted adapter establishing complete shopper-payment provenance.
+model RewardShopperPaymentReconciliation {
+  id                String   @id @default(cuid())
+  bindingId         String
+  shopperId         String
+  ledgerVersion     Int
+  through           DateTime @db.Timestamptz(3)
+  sourceEventCount   Int
+  sourceDigest      String   @db.VarChar(64)
+  recordedByUserId   String   @db.VarChar(191)
+  createdAt         DateTime @default(now()) @db.Timestamptz(3)
+
+  binding RewardShopperBillingBinding @relation(fields: [bindingId, shopperId], references: [id, shopperId], onDelete: Restrict, onUpdate: Restrict, map: "RewardShopperReconciliation_binding_shopper_fkey")
+
+  @@unique([bindingId, ledgerVersion, through], map: "RewardShopperReconciliation_version_cutoff_key")
+  @@index([bindingId, createdAt, id], map: "RewardShopperReconciliation_binding_time_idx")
 }
 
 // Inactive account preparation only. This immutable identity/provenance record

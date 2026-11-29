@@ -3,8 +3,11 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
+import { createShopperPaymentLedgerService } from "../lib/retail-rewards/shopper-payment-ledger-service.mjs";
+import { paymentEventDigest, paymentHistoryDigest } from "../lib/retail-rewards/shopper-payment-ledger-contracts.mjs";
+import { projectShopperSavings } from "../lib/retail-rewards/shopper-savings-contracts.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const FIX = "20261219000000_retail_rewards_restore_validation";
@@ -26,9 +29,10 @@ export function restoreDatabaseTarget(env, { platform = process.platform, realpa
   const url = new URL(env.RUVANAS_REWARDS_DATABASE_URL);
   assert.equal(url.protocol, "postgresql:"); assert.equal(url.hostname, "127.0.0.1");
   assert.equal(url.pathname, `/${SOURCE_DB}`); assert.equal(url.hash, ""); assert.equal(env.DATABASE_URL, url.href);
-  let cluster, artifacts, binaries;
+  let cluster, artifacts, binaries, clientPath, releaseReview = false;
   if (env.RUVANAS_REWARDS_CI_TEST !== undefined) {
     assert.equal(env.RUVANAS_REWARDS_CI_TEST, "1"); assert.equal(env.RUVANAS_REWARDS_RESTORE_LOCAL_TEST, undefined);
+    assert.equal(env.RUVANAS_REWARDS_GENERATED_CLIENT, undefined);
     assert.equal(env.RUVANAS_REWARDS_CLUSTER_DIR, undefined); assert.equal(platform, "linux");
     for (const [key, value] of Object.entries({ GITHUB_ACTIONS: "true", CI: "true", GITHUB_WORKFLOW: "CI", GITHUB_JOB: "rewards-restore-database", RUNNER_ENVIRONMENT: "github-hosted", RUNNER_OS: "Linux" })) assert.equal(env[key], value);
     assert.match(env.GITHUB_REPOSITORY || "", /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/);
@@ -38,22 +42,39 @@ export function restoreDatabaseTarget(env, { platform = process.platform, realpa
     const runnerTemp = realpath(env.RUNNER_TEMP); assert.ok(path.isAbsolute(runnerTemp)); assert.match(runnerTemp, /\/work\/_temp$/);
     artifacts = path.join(runnerTemp, "ruvanas-rewards-restore"); binaries = env.PG_BINDIR;
   } else {
-    assert.equal(env.RUVANAS_REWARDS_RESTORE_LOCAL_TEST, "1"); assert.equal(url.username, "rr07k_restore"); assert.equal(url.password, "");
+    assert.equal(env.RUVANAS_REWARDS_RESTORE_LOCAL_TEST, "1"); assert.equal(url.password, "");
     assert.ok(Number(url.port) > 1024 && Number(url.port) <= 65535); assert.equal(url.search, "?connection_limit=4");
     cluster = realpath(env.RUVANAS_REWARDS_CLUSTER_DIR); assert.ok(path.isAbsolute(cluster));
-    assert.match(cluster.replaceAll("\\", "/"), /\/retail-rewards-rr07k-restore-20261115\/sessions\/postgres-[0-9]+-[a-f0-9]{10}\/postgres$/);
     artifacts = realpath(env.RUVANAS_REWARDS_RESTORE_ARTIFACT_DIR);
-    assert.ok(samePath(artifacts, path.join(path.dirname(cluster), "artifacts")));
     binaries = realpath(env.PG_BINDIR); assert.ok(path.isAbsolute(binaries));
-    assert.match(binaries.replaceAll("\\", "/"), /\/PostgreSQL\/(16|18)\/bin$/);
+    releaseReview = /\/retail-rewards-shopper-payments-release-review-20261129\/pg-[0-9]+-[a-f0-9]{6}\/cluster$/.test(cluster.replaceAll("\\", "/"));
+    if (releaseReview) {
+      const workspace = path.resolve(ROOT, "../..");
+      assert.equal(url.username, "local_fixture");
+      assert.ok(samePath(path.dirname(path.dirname(cluster)), path.join(workspace, "output/retail-rewards-shopper-payments-release-review-20261129")));
+      assert.ok(samePath(artifacts, path.join(path.dirname(cluster), "restore-artifacts")));
+      assert.ok(samePath(binaries, path.join(workspace, "output/retail-rewards-rr07u-pilot-admin-20261117/toolchain/postgresql-16.16/pgsql/bin")));
+      if (env.RUVANAS_REWARDS_GENERATED_CLIENT !== undefined) {
+        clientPath = realpath(env.RUVANAS_REWARDS_GENERATED_CLIENT);
+        assert.ok(samePath(clientPath, path.join(path.dirname(cluster), "generated-client/index.js")));
+      }
+    } else {
+      assert.equal(url.username, "rr07k_restore");
+      assert.match(cluster.replaceAll("\\", "/"), /\/retail-rewards-rr07k-restore-20261115\/sessions\/postgres-[0-9]+-[a-f0-9]{10}\/postgres$/);
+      assert.ok(samePath(artifacts, path.join(path.dirname(cluster), "artifacts")));
+      assert.match(binaries.replaceAll("\\", "/"), /\/PostgreSQL\/(16|18)\/bin$/);
+      assert.equal(env.RUVANAS_REWARDS_GENERATED_CLIENT, undefined);
+    }
   }
-  return { mode: env.RUVANAS_REWARDS_CI_TEST ? "CI" : "LOCAL", url, cluster, artifacts, binaries, platform };
+  return { mode: env.RUVANAS_REWARDS_CI_TEST ? "CI" : "LOCAL", url, cluster, artifacts, binaries, platform, clientPath, releaseReview };
 }
 
-export async function openRestoreDatabase(env, { createClient = async url => {
-  const { PrismaClient } = await import("@prisma/client"); return new PrismaClient({ datasourceUrl: url });
-}, ...options } = {}) {
-  const target = restoreDatabaseTarget(env, options), db = await createClient(target.url.href);
+async function restoreClient(url, clientPath) {
+  const { PrismaClient } = await import(clientPath ? pathToFileURL(clientPath).href : "@prisma/client");
+  return new PrismaClient({ datasourceUrl: url });
+}
+export async function openRestoreDatabase(env, { createClient = restoreClient, ...options } = {}) {
+  const target = restoreDatabaseTarget(env, options), db = await createClient(target.url.href, target.clientPath);
   try { await identity(db, target, SOURCE_DB); return { db, target }; }
   catch (error) { await db.$disconnect(); throw error; }
 }
@@ -62,7 +83,7 @@ async function identity(db, target, database) {
   const [row] = await db.$queryRawUnsafe("SELECT current_setting('data_directory') AS directory,current_database() AS database,current_user AS role,host(inet_server_addr()) AS host,inet_server_port() AS port,current_setting('server_version_num')::integer AS version");
   assert.equal(row.database, database); assert.equal(row.role, target.url.username); assert.equal(row.port, Number(target.url.port));
   if (target.mode === "CI") { assert.equal(row.directory, "/var/lib/postgresql/data"); assert.ok(row.version >= 160000 && row.version < 170000); }
-  else { assert.ok(samePath(row.directory, target.cluster)); assert.equal(row.host, "127.0.0.1"); assert.ok(row.version >= 160000 && row.version < 190000); }
+  else { assert.ok(samePath(row.directory, target.cluster)); assert.equal(row.host, "127.0.0.1"); assert.ok(row.version >= 160000 && row.version < (target.releaseReview ? 170000 : 190000)); }
   return row;
 }
 const ciEnv = () => ({ RUN_DATABASE_TESTS: "1", RUVANAS_REWARDS_CI_TEST: "1", DATABASE_URL: CI_URL, RUVANAS_REWARDS_DATABASE_URL: CI_URL,
@@ -73,13 +94,47 @@ test("Rewards restore rejects unowned targets before opening a database", async 
   assert.equal(restoreDatabaseTarget(ciEnv(), options).mode, "CI");
   for (const patch of [{ RUN_DATABASE_TESTS: "0" }, { RUVANAS_REWARDS_CI_TEST: "true" }, { RUVANAS_REWARDS_RESTORE_LOCAL_TEST: "1" },
     { RUVANAS_REWARDS_CLUSTER_DIR: "/tmp/unknown" }, { GITHUB_JOB: "validate" }, { RUNNER_ENVIRONMENT: "self-hosted" },
-    { RUVANAS_RETAIL_REWARDS_ENABLED: "true" }, { RUVANAS_RETAIL_REWARDS_CHECKOUT_ENABLED: "true" }, { PG_BINDIR: "/tmp/bin" },
+    { RUVANAS_RETAIL_REWARDS_ENABLED: "true" }, { RUVANAS_RETAIL_REWARDS_CHECKOUT_ENABLED: "true" }, { PG_BINDIR: "/tmp/bin" }, { RUVANAS_REWARDS_GENERATED_CLIENT: "/tmp/client/index.js" },
     { DATABASE_URL: CI_URL.replace("127.0.0.1", "production.invalid") }, { RUVANAS_REWARDS_DATABASE_URL: `${CI_URL}?schema=public` }, { GITHUB_RUN_ID: "0" }]) {
     let clients = 0; await assert.rejects(openRestoreDatabase({ ...ciEnv(), ...patch }, { ...options, createClient: () => { clients++; } })); assert.equal(clients, 0);
   }
   let disconnected = 0;
   await assert.rejects(openRestoreDatabase(ciEnv(), { ...options, createClient: () => ({ $queryRawUnsafe: async () => [{ database: "production" }], $disconnect: async () => { disconnected++; } }) }));
   assert.equal(disconnected, 1);
+});
+
+test("Payment release restore permits only its exact owned local cluster, toolchain and generated client", async () => {
+  const workspace = path.resolve(ROOT, "../.."), session = path.join(workspace, "output/retail-rewards-shopper-payments-release-review-20261129/pg-1795967293607-abcdef");
+  const url = `postgresql://local_fixture@127.0.0.1:65432/${SOURCE_DB}?connection_limit=4`;
+  const env = { RUN_DATABASE_TESTS: "1", RUVANAS_REWARDS_RESTORE_LOCAL_TEST: "1", DATABASE_URL: url, RUVANAS_REWARDS_DATABASE_URL: url,
+    RUVANAS_RETAIL_REWARDS_ENABLED: "false", RUVANAS_REWARDS_CLUSTER_DIR: path.join(session, "cluster"),
+    RUVANAS_REWARDS_RESTORE_ARTIFACT_DIR: path.join(session, "restore-artifacts"), RUVANAS_REWARDS_GENERATED_CLIENT: path.join(session, "generated-client/index.js"),
+    PG_BINDIR: path.join(workspace, "output/retail-rewards-rr07u-pilot-admin-20261117/toolchain/postgresql-16.16/pgsql/bin") };
+  const options = { realpath: value => value }, valid = restoreDatabaseTarget(env, options);
+  assert.equal(valid.releaseReview, true); assert.equal(valid.clientPath, env.RUVANAS_REWARDS_GENERATED_CLIENT);
+  assert.equal(restoreDatabaseTarget({ ...env, RUVANAS_REWARDS_GENERATED_CLIENT: undefined }, options).clientPath, undefined);
+  for (const patch of [{ RUVANAS_REWARDS_CLUSTER_DIR: path.join(session, "other-cluster") },
+    { RUVANAS_REWARDS_CLUSTER_DIR: path.join(workspace, "elsewhere/retail-rewards-shopper-payments-release-review-20261129/pg-1795967293607-abcdef/cluster") },
+    { RUVANAS_REWARDS_RESTORE_ARTIFACT_DIR: path.join(session, "other-artifacts") },
+    { RUVANAS_REWARDS_GENERATED_CLIENT: path.join(session, "other-client/index.js") },
+    { PG_BINDIR: path.join(workspace, "other-bin") }, { RUVANAS_REWARDS_CI_TEST: "1" },
+    { DATABASE_URL: url.replace("local_fixture", "postgres"), RUVANAS_REWARDS_DATABASE_URL: url.replace("local_fixture", "postgres") }]) {
+    let opened = 0;
+    await assert.rejects(openRestoreDatabase({ ...env, ...patch }, { ...options, createClient: () => { opened++; } }));
+    assert.equal(opened, 0);
+  }
+  const sourceIdentity = { database: SOURCE_DB, role: "local_fixture", host: "127.0.0.1", port: 65432, version: 160016, directory: env.RUVANAS_REWARDS_CLUSTER_DIR };
+  let disconnected = 0;
+  const opened = await openRestoreDatabase(env, { ...options, createClient: (connection, generatedClient) => {
+    assert.equal(connection, url); assert.equal(generatedClient, env.RUVANAS_REWARDS_GENERATED_CLIENT);
+    return { $queryRawUnsafe: async () => [sourceIdentity], $disconnect: async () => { disconnected++; } };
+  } });
+  await opened.db.$disconnect(); assert.equal(disconnected, 1);
+  for (const patch of [{ database: "production" }, { role: "postgres" }, { host: "production.invalid" }, { port: 5432 }, { version: 180000 }, { directory: path.join(session, "foreign") }]) {
+    const before = disconnected;
+    await assert.rejects(openRestoreDatabase(env, { ...options, createClient: () => ({ $queryRawUnsafe: async () => [{ ...sourceIdentity, ...patch }], $disconnect: async () => { disconnected++; } }) }));
+    assert.equal(disconnected, before + 1);
+  }
 });
 
 function commandEnv(target, privateDirectory) {
@@ -222,6 +277,85 @@ async function immutableChecks(db) {
   }
 }
 
+const PAYMENT_THROUGH = new Date(NOW.getTime() + 3 * 60 * 60 * 1000).toISOString();
+function paymentService(db, shopperId) {
+  // Explicit synthetic dependency injection only; process-wide flags stay off,
+  // the shopper stays DISABLED and no session/membership is created.
+  return createShopperPaymentLedgerService({ db, clock: () => new Date(PAYMENT_THROUGH),
+    env: { RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_PAYMENT_LEDGER_ENABLED: "true" },
+    loadOperator: async () => ({ ok: true, userId: "restore-payment-operator", sessionId: "restore-payment-session", role: "SUPER_ADMIN" }),
+    loadShopper: async () => ({ ok: true, shopperId, sessionId: "restore-shopper-session", membershipId: "restore-shopper-membership" }) });
+}
+async function paymentFixture(db) {
+  const shopper = await db.rewardShopper.create({ data: { displayName: "Synthetic payment restore shopper", status: "DISABLED", createdAt: NOW } });
+  const api = paymentService(db, shopper.id), source = "SYNTHETIC", externalAccountRef = `restore-account-${randomUUID()}`;
+  const bindingInput = { shopperId: shopper.id, source, externalAccountRef, historyStartsAt: NOW.toISOString() };
+  const bound = await api.bind(bindingInput); assert.equal(bound.ok, true, JSON.stringify(bound));
+  const payment = { externalEventId: "restore-payment", paymentRef: "restore-membership-payment", kind: "PAYMENT", currency: "EUR",
+    amountMinor: 1500, settledAt: new Date(NOW.getTime() + 60 * 60 * 1000).toISOString(), originalPaymentEventId: null };
+  const paid = await api.append({ bindingId: bound.bindingId, event: payment }); assert.equal(paid.ok, true, JSON.stringify(paid));
+  const refund = { ...payment, externalEventId: "restore-partial-refund", kind: "REFUND", amountMinor: 500,
+    settledAt: new Date(NOW.getTime() + 2 * 60 * 60 * 1000).toISOString(), originalPaymentEventId: paid.eventId };
+  const refunded = await api.append({ bindingId: bound.bindingId, event: refund }); assert.equal(refunded.ok, true, JSON.stringify(refunded));
+  const manifest = { source, externalAccountRef, historyStartsAt: NOW.toISOString(), through: PAYMENT_THROUGH,
+    sourceEventCount: 2, sourceDigest: paymentHistoryDigest([payment, refund]) };
+  const reconciled = await api.reconcile({ bindingId: bound.bindingId, manifest }); assert.equal(reconciled.ok, true, JSON.stringify(reconciled));
+  assert.equal(reconciled.ledgerVersion, 2);
+  const observed = await api.inspect({ through: PAYMENT_THROUGH }); assert.equal(observed.ok, true);
+  assert.equal(observed.payments?.status, "VERIFIED_COMPLETE");
+  return { shopperId: shopper.id, bindingInput, bindingId: bound.bindingId, payment, refund, paymentId: paid.eventId,
+    refundId: refunded.eventId, manifest, reconciliationId: reconciled.reconciliationId, observed };
+}
+async function restoredPaymentChecks(db, f) {
+  const api = paymentService(db, f.shopperId), before = await rows(db, ["RewardShopperBillingBinding", "RewardShopperPaymentEvent", "RewardShopperPaymentReconciliation"]);
+  const observed = await api.inspect({ through: PAYMENT_THROUGH }); assert.deepEqual(observed, f.observed);
+  assert.deepEqual(observed.payments.events.map(({ kind, amountMinor }) => ({ kind, amountMinor })), [
+    { kind: "PAYMENT", amountMinor: 1500 }, { kind: "REFUND", amountMinor: 500 }
+  ]);
+  const projected = projectShopperSavings({ shopperId: f.shopperId, checkedAt: PAYMENT_THROUGH, payments: observed.payments,
+    receipts: [{ id: "restore-savings-receipt", shopperId: f.shopperId, currency: "EUR", discountMinor: 2500, occurredAt: f.payment.settledAt, reversedAt: null }] });
+  assert.equal(projected.currencies[0].subscriptionPaidMinor, 1000); assert.equal(projected.currencies[0].netBenefitMinor, 1500);
+  const bindingReplay = await api.bind(f.bindingInput); assert.equal(bindingReplay.ok, true); assert.equal(bindingReplay.replayed, true); assert.equal(bindingReplay.bindingId, f.bindingId);
+  for (const [event, expectedId] of [[f.payment, f.paymentId], [f.refund, f.refundId]]) {
+    const replay = await api.append({ bindingId: f.bindingId, event });
+    assert.equal(replay.ok, true); assert.equal(replay.replayed, true); assert.equal(replay.eventId, expectedId); assert.equal(replay.ledgerVersion, 2);
+  }
+  const marker = await api.reconcile({ bindingId: f.bindingId, manifest: f.manifest });
+  assert.equal(marker.ok, true); assert.equal(marker.replayed, true); assert.equal(marker.reconciliationId, f.reconciliationId);
+  const overRefund = { ...f.refund, externalEventId: "restore-over-refund", amountMinor: 1001 };
+  assert.equal((await api.append({ bindingId: f.bindingId, event: overRefund })).code, "CONFLICT");
+  const rawRefund = (tx, event, id) => tx.rewardShopperPaymentEvent.create({ data: { ...event, id, bindingId: f.bindingId, shopperId: f.shopperId,
+    settledAt: new Date(event.settledAt), payloadDigest: paymentEventDigest(event), recordedByUserId: "restore-payment-operator", createdAt: new Date(PAYMENT_THROUGH) } });
+  // A valid remaining refund still advances the guarded projection after
+  // restore. Roll it back so the original source and restored row digests agree.
+  await transactionRolledBack(db, async tx => {
+    await rawRefund(tx, { ...f.refund, externalEventId: "restore-remaining-refund", amountMinor: 1000 }, "restore-remaining-refund");
+    assert.equal((await tx.rewardShopperBillingBinding.findUnique({ where: { id: f.bindingId } })).ledgerVersion, 3);
+    const refunds = await tx.rewardShopperPaymentEvent.aggregate({ where: { bindingId: f.bindingId, kind: "REFUND" }, _sum: { amountMinor: true } });
+    assert.equal(refunds._sum.amountMinor, 1500);
+  });
+  await transactionRolledBack(db, async tx => {
+    await tx.$executeRawUnsafe("SAVEPOINT refund_limit"); let failure;
+    try { await rawRefund(tx, overRefund, "restore-over-refund"); } catch (error) { failure = error; }
+    await tx.$executeRawUnsafe("ROLLBACK TO SAVEPOINT refund_limit"); assert.ok(failure, "SQL refund cap must survive restore");
+  });
+  for (const [table, id] of [["RewardShopperBillingBinding", f.bindingId], ["RewardShopperPaymentEvent", f.paymentId], ["RewardShopperPaymentReconciliation", f.reconciliationId]]) {
+    for (const statement of [`UPDATE public.${identifier(table)} SET "id"="id" WHERE "id"=$1`, `DELETE FROM public.${identifier(table)} WHERE "id"=$1`, `TRUNCATE TABLE public.${identifier(table)} CASCADE`]) {
+      await transactionRolledBack(db, async tx => {
+        await tx.$executeRawUnsafe("SAVEPOINT payment_immutable"); let failure;
+        try { await tx.$executeRawUnsafe(statement, ...(statement.startsWith("TRUNCATE") ? [] : [id])); } catch (error) { failure = error; }
+        await tx.$executeRawUnsafe("ROLLBACK TO SAVEPOINT payment_immutable");
+        assert.equal(failure?.meta?.code, "55000", `${table} lost immutable protection after restore`);
+      });
+    }
+  }
+  assert.equal((await db.rewardShopper.findUnique({ where: { id: f.shopperId } })).status, "DISABLED");
+  assert.deepEqual(await rows(db, ["RewardShopperBillingBinding", "RewardShopperPaymentEvent", "RewardShopperPaymentReconciliation"]), before);
+  return { events: 2, reconciliationVersion: 2, paymentMinor: 1500, refundMinor: 500, subscriptionPaidMinor: 1000,
+    syntheticSavingsMinor: 2500, netBenefitMinor: 1500, currency: "EUR", exactHistoryPreserved: true, replayIdempotent: true,
+    refundLimitPreserved: true, remainingRefundRollsBack: true, immutable: true, shopperStillDisabled: true };
+}
+
 test("Rewards populated upgrade survives an unmodified logical backup and restore", { skip: !requested, timeout: 600000 }, async t => {
   const { db, target } = await openRestoreDatabase(process.env); let restored, privateDirectory, complete = false;
   const report = { candidateFix: FIX, localOnly: target.mode === "LOCAL", rewardsEnabled: false, publicRegistrationChanged: false, encodersStarted: 0, standardRestore: true, checks: [], complete: false };
@@ -278,12 +412,13 @@ test("Rewards populated upgrade survives an unmodified logical backup and restor
       shopperId: dormantShopper.id, emailCanonical: `restore-dormant-${randomUUID()}@example.invalid`,
       organisationId: f.org, createdByUserId: f.user, createdAt: NOW
     } });
+    const paymentHistory = await paymentFixture(db);
     const sourceRows = await rows(db, names), sourceSchema = await schema(db), sourceSequences = await sequences(db);
     const archive = path.join(privateDirectory, "synthetic.dump"), connection = ["-h", "127.0.0.1", "-p", target.url.port, "-U", target.url.username];
     await run(executable("pg_dump"), [...connection, "-d", SOURCE_DB, "--format=custom", "--no-owner", "--no-privileges", "--file", archive], env, path.join(target.artifacts, "pg-dump.log"));
     await run(executable("createdb"), [...connection, RESTORED_DB], env, path.join(target.artifacts, "createdb.log"));
-    const { PrismaClient } = await import("@prisma/client"), restoreUrl = new URL(target.url); restoreUrl.pathname = `/${RESTORED_DB}`;
-    restored = new PrismaClient({ datasourceUrl: restoreUrl.href }); await identity(restored, target, RESTORED_DB); assert.equal((await tables(restored)).length, 0);
+    const restoreUrl = new URL(target.url); restoreUrl.pathname = `/${RESTORED_DB}`;
+    restored = await restoreClient(restoreUrl.href, target.clientPath); await identity(restored, target, RESTORED_DB); assert.equal((await tables(restored)).length, 0);
     // The archive is passed directly to pg_restore: no SQL/header rewrite,
     // search_path override, disabled triggers or weakened constraints.
     await run(executable("pg_restore"), [...connection, "-d", RESTORED_DB, "--no-owner", "--no-privileges", "--exit-on-error", "--single-transaction", archive], env, path.join(target.artifacts, "pg-restore.log"));
@@ -302,6 +437,8 @@ test("Rewards populated upgrade survives an unmodified logical backup and restor
     report.dormantShopper = { status: restoredDormant.status, authVersion: restoredDormant.authVersion,
       setupPreserved: true, provenancePreserved: true, credentials: 0, invitations: 0, memberships: 0, sessions: 0, pilotEnrollments: 0, claims: 0, businessIdentities: 0 };
     passed("populated dormant shopper and immutable setup provenance restore without granting any access");
+    report.shopperPaymentLedger = await restoredPaymentChecks(restored, paymentHistory);
+    passed("populated payment/refund reconciliation restores with exact totals, idempotency, refund limits and immutable history");
     assert.deepEqual(await rows(db, names), sourceRows); assert.deepEqual(await rows(restored, names), sourceRows);
     report.tables = names.length; report.migrations = afterMigrations.length; report.rowsDigest = hash(sourceRows); report.migrationDigest = hash(afterMigrations); report.sequences = sourceSequences;
     report.preservedHistory = { audit: await restored.rewardAuditEvent.count(), campaignRevisions: await restored.rewardOfferCampaignRevision.count(), claims: await restored.rewardClaim.count(), receipts: await restored.rewardRedemption.count() };
