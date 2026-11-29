@@ -320,6 +320,10 @@ jobs:
         # New synthetic shopper identities isolate the totals; all retained
         # tables are hashed before and after the read-only savings checks.
         run: node --test --test-concurrency=1 tests/retail-rewards-savings-database.test.mjs
+      - name: Verify shopper payment history, refunds and reconciliation
+        # Reuse only this exact disposable service. The suite preserves earlier
+        # wallet/receipt history and creates no provider connection or charge.
+        run: node --test --test-concurrency=1 tests/retail-rewards-shopper-payment-database.test.mjs
       - name: Verify HTTP shop, wallet and expired-session boundaries
         # Keep this last: the initial wallet suite requires an empty database.
         # Reuse the owned service and retain only synthetic boundary evidence.
