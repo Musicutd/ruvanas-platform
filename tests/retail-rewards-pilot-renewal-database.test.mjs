@@ -36,7 +36,7 @@ export function pilotRenewalDatabaseTarget(env, { platform = process.platform, r
   assert.equal(url.search, "?schema=public&connection_limit=6&pool_timeout=10"); assert.equal(env.DATABASE_URL, url.href);
   assert.equal(typeof env.RUVANAS_REWARDS_CLUSTER_DIR, "string");
   const cluster = realpath(env.RUVANAS_REWARDS_CLUSTER_DIR); assert.ok(path.isAbsolute(cluster));
-  assert.match(cluster.replaceAll("\\", "/"), /\/(?:(?:retail-rewards-pilot-renewal-20261119|retail-rewards-accepted-shopper-renewal-20261128)\/pg-|retail-rewards-local-boundaries-20261128\/renewal-pg-)[0-9]+-[a-f0-9]{6}\/cluster$/);
+  assert.match(cluster.replaceAll("\\", "/"), /\/(?:(?:retail-rewards-pilot-renewal-20261119|retail-rewards-accepted-shopper-renewal-20261128|retail-rewards-staff-grant-renewal-local-20261129)\/pg-|retail-rewards-local-boundaries-20261128\/renewal-pg-)[0-9]+-[a-f0-9]{6}\/cluster$/);
   return { mode: "LOCAL", url, cluster };
 }
 export async function openPilotRenewalDatabase(env, { createClient = async url => {
@@ -82,7 +82,10 @@ test("pilot-renewal database guard rejects unrelated targets before constructing
     path.resolve("output/retail-rewards-accepted-shopper-renewal-20261128/pg-123-abcdef/cluster") }, { realpath: v => v }).mode, "LOCAL");
   assert.equal(pilotRenewalDatabaseTarget({ ...local, RUVANAS_REWARDS_CLUSTER_DIR:
     path.resolve("output/retail-rewards-local-boundaries-20261128/renewal-pg-123-abcdef/cluster") }, { realpath: v => v }).mode, "LOCAL");
+  assert.equal(pilotRenewalDatabaseTarget({ ...local, RUVANAS_REWARDS_CLUSTER_DIR:
+    path.resolve("output/retail-rewards-staff-grant-renewal-local-20261129/pg-123-abcdef/cluster") }, { realpath: v => v }).mode, "LOCAL");
   for (const patch of [{ RUVANAS_REWARDS_PILOT_RENEWAL_LOCAL_TEST: "true" }, { RUVANAS_REWARDS_CLUSTER_DIR: path.resolve("output/unrelated/cluster") },
+    { RUVANAS_REWARDS_CLUSTER_DIR: path.resolve("output/retail-rewards-staff-grant-renewal-local-20261129/pg-123-abcdef/other-cluster") },
     { RUVANAS_REWARDS_CLUSTER_DIR: path.resolve("output/retail-rewards-local-boundaries-20261128/pg-123-abcdef/cluster") },
     { RUVANAS_REWARDS_CLUSTER_DIR: path.resolve("output/retail-rewards-local-boundaries-20261128/checkout-pg-123-abcdef/cluster") },
     ...[url.replace("127.0.0.1", "localhost"), url.replace("local_fixture@", "local_fixture:secret@"), url.replace("55432", "5432").replace("renewal_fixture", "production"),
@@ -174,11 +177,39 @@ async function state(db, f) {
     db.rewardShopper.findUnique({ where: { id: shopperId } }), db.rewardShopperSetup.findUnique({ where: { shopperId } }),
     db.rewardPilotShopperEnrollment.findUnique({ where: { shopperId } }), db.rewardShopperInvitation.findUnique({ where: { shopperId } }),
     db.rewardShopperCredential.findUnique({ where: { shopperId } }), db.rewardShopperSession.findMany({ where: { shopperId }, orderBy: { id: "asc" } }),
-    db.rewardPilotAuditEvent.findMany({ where: { organisationId }, orderBy: { id: "asc" } })
+    db.rewardPilotAuditEvent.findMany({ where: { organisationId }, orderBy: { id: "asc" } }),
+    db.rewardStaffGrant.findMany({ where: { organisationId }, orderBy: { id: "asc" } }),
+    db.rewardAuditEvent.findMany({ where: { organisationId }, orderBy: { id: "asc" } })
   ]);
-  return Object.fromEntries(["grant", "membership", "shopper", "setup", "enrollment", "invitation", "credential", "sessions", "audits"].map((key, i) => [key, values[i]]));
+  return Object.fromEntries(["grant", "membership", "shopper", "setup", "enrollment", "invitation", "credential", "sessions", "audits", "staffGrants", "staffAudits"].map((key, i) => [key, values[i]]));
 }
 const without = (obj, ...keys) => Object.fromEntries(Object.entries(obj).filter(([key]) => !keys.includes(key)));
+async function staffHistory(db, f, patch = {}, { foreign = false } = {}) {
+  const organisationId = foreign ? f.otherOrganisation.id : f.organisation.id;
+  const user = await db.user.create({ data: { name: "Synthetic historical cashier", email: `${randomUUID()}@example.invalid`, passwordHash: HASH, role: "VIEWER" } });
+  const member = await db.organisationMember.create({ data: { organisationId, userId: user.id, role: "VIEWER" } });
+  const grant = await db.rewardStaffGrant.create({ data: { organisationId, organisationMemberId: member.id,
+    scope: foreign ? "ALL_LOCATIONS" : "LOCATIONS", locationId: foreign ? null : f.location.id,
+    capabilities: ["REDEEM"], startsAt: BEFORE, expiresAt: EXPIRED, revokedAt: null,
+    createdAt: BEFORE, updatedAt: BEFORE, ...patch } });
+  const snapshot = row => ({ organisationMemberId: row.organisationMemberId, scope: row.scope, locationId: row.locationId,
+    capabilities: row.capabilities, startsAt: row.startsAt.toISOString(), expiresAt: row.expiresAt.toISOString(),
+    revokedAt: row.revokedAt?.toISOString() ?? null });
+  const created = { ...grant, revokedAt: null };
+  await db.rewardAuditEvent.create({ data: { organisationId, actorUserId: f.user.id, action: "STAFF_GRANT_CREATED",
+    targetType: "STAFF_GRANT", targetId: grant.id, metadata: { reasonCode: "OWNER_REQUEST", after: snapshot(created) }, createdAt: BEFORE } });
+  if (grant.revokedAt !== null) await db.rewardAuditEvent.create({ data: { organisationId, actorUserId: f.user.id,
+    action: "STAFF_GRANT_REVOKED", targetType: "STAFF_GRANT", targetId: grant.id,
+    metadata: { reasonCode: "OWNER_REQUEST", before: snapshot(created), after: snapshot(grant) }, createdAt: grant.revokedAt } });
+  return { user, member, grant };
+}
+const staffRows = async (db, f) => {
+  const where = { organisationId: { in: [f.organisation.id, f.otherOrganisation.id] } };
+  const members = await db.organisationMember.findMany({ where, orderBy: { id: "asc" } });
+  return { members, users: await db.user.findMany({ where: { id: { in: members.map(row => row.userId) } }, orderBy: { id: "asc" } }),
+    grants: await db.rewardStaffGrant.findMany({ where, orderBy: { id: "asc" } }),
+    audits: await db.rewardAuditEvent.findMany({ where, orderBy: { id: "asc" } }) };
+};
 async function offer(db, f, expiresAt = EXPIRED) {
   const terms = { schemaVersion: 1, title: "Synthetic coupon", description: "Renewal regression only", category: "HOME", type: "PERCENT_OFF",
     percentBps: 1000, amountMinor: null, buyQuantity: null, getQuantity: null, currency: "EUR", minimumSpendMinor: 5000,
@@ -294,6 +325,7 @@ async function revokeWhileWaiting(db, f, api, input, model) {
     else if (model === "membership") await tx.rewardShopperMembership.update({ where: { shopperId: f.shopperId }, data: { revokedAt: NOW } });
     else if (model === "invitation") await tx.rewardShopperInvitation.update({ where: { shopperId: f.shopperId }, data: { revokedAt: NOW } });
     else if (model === "credential") await tx.rewardShopperCredential.update({ where: { shopperId: f.shopperId }, data: { passwordHash: HASH, updatedAt: NOW } });
+    else if (model === "staff") await tx.rewardStaffGrant.update({ where: { id: f.staffGrantId }, data: { expiresAt: END, revokedAt: null } });
     else throw new Error("Unknown owned fixture revocation.");
     acquired(); await gate;
   }, { isolationLevel: "ReadCommitted", timeout: 30000 });
@@ -306,7 +338,8 @@ async function revokeWhileWaiting(db, f, api, input, model) {
       const rows = await db.$queryRaw`SELECT count(*)::int AS count FROM pg_stat_activity
         WHERE datname=current_database() AND pid<>pg_backend_pid() AND state='active' AND wait_event_type='Lock'
           AND (query LIKE '%"RewardEntitlementGrant"%' OR query LIKE '%"Session"%' OR query LIKE '%"RewardShopperMembership"%'
-            OR query LIKE '%"RewardShopperInvitation"%' OR query LIKE '%"RewardShopperCredential"%') AND query LIKE '%FOR %'`;
+            OR query LIKE '%"RewardShopperInvitation"%' OR query LIKE '%"RewardShopperCredential"%'
+            OR query LIKE '%"RewardStaffGrant"%') AND query LIKE '%FOR %'`;
       if (rows[0].count > 0) { waiting = true; break; }
       await new Promise(resolve => setTimeout(resolve, 20));
     }
@@ -609,6 +642,114 @@ test("PostgreSQL 16 expired private pilot renewal preserves identities and autho
         assert.equal((await api.renewalReview(ids(f))).ok, false, mode);
         await assertDeniedUnchanged(db, f, () => api.renew(input));
       }
+    });
+    await t.test("expired and revoked cashier grants remain unchanged through accepted renewal and an exact retry", async () => {
+      const f = await fixture(db, { accepted: true }), api = await service(db, f);
+      await savedHistory(db, f);
+      await staffHistory(db, f); // Expired, never revoked.
+      await staffHistory(db, f, { expiresAt: NOW }); // Exact expiry boundary is closed.
+      await staffHistory(db, f, { expiresAt: END, revokedAt: EXPIRED }); // Revoked but not expired.
+      await staffHistory(db, f, { scope: "ALL_LOCATIONS", locationId: null,
+        startsAt: new Date(+NOW + 60000), expiresAt: END, revokedAt: NOW }); // Cancelled before its future start.
+      const before = await state(db, f), staffBefore = await staffRows(db, f), past = await historicalRows(db, f), untouched = await counts(db);
+      assert.equal(staffBefore.grants.length, 4); assert.equal(staffBefore.audits.length, 6);
+      const input = await inputFor(api, f);
+      assert.deepEqual(await state(db, f), before, "Review must not touch historical authority or audits.");
+      const result = await api.renew(input); assert.equal(result.ok, true, result.code);
+      const after = await state(db, f);
+      assert.equal(after.grant.expiresAt.toISOString(), END.toISOString());
+      assert.equal(after.membership.expiresAt.toISOString(), END.toISOString());
+      assert.equal(after.membership.version, before.membership.version + 1);
+      assert.deepEqual(without(after.grant, "expiresAt", "updatedAt"), without(before.grant, "expiresAt", "updatedAt"));
+      assert.deepEqual(without(after.membership, "expiresAt", "version", "updatedAt"), without(before.membership, "expiresAt", "version", "updatedAt"));
+      for (const key of ["shopper", "setup", "enrollment", "invitation", "credential", "sessions", "staffGrants", "staffAudits"]) {
+        assert.deepEqual(after[key], before[key], key);
+      }
+      for (const audit of before.audits) assert.deepEqual(after.audits.find(row => row.id === audit.id), audit);
+      assert.equal(after.audits.length, before.audits.length + 1);
+      assert.equal(after.audits.filter(row => row.action === "PILOT_ACCESS_RENEWED").length, 1);
+      assert.deepEqual(await staffRows(db, f), staffBefore); assert.deepEqual(await historicalRows(db, f), past);
+      assert.deepEqual(await counts(db), untouched);
+      await freshLogin(db, f);
+      assert.deepEqual(await api.renew(input), result, "Normal shopper login must not invalidate an unchanged exact retry.");
+      assert.deepEqual(await staffRows(db, f), staffBefore);
+      assert.deepEqual((await state(db, f)).audits, after.audits);
+      assert.deepEqual(await historicalRows(db, f), past);
+    });
+    await t.test("current or future staff authority and future revocation reject review and renewal without side effects", async () => {
+      const cases = [
+        { name: "current", patch: { expiresAt: END } },
+        { name: "future reservation beyond renewal window", patch: { startsAt: new Date(+END + 60000), expiresAt: new Date(+END + 3600000) } },
+        { name: "future revocation", patch: { expiresAt: END, revokedAt: new Date(+NOW + 60000) } },
+        { name: "expired row with future revocation", patch: { revokedAt: new Date(+NOW + 60000) } }
+      ];
+      for (const { name, patch } of cases) {
+        const f = await fixture(db, { accepted: true }), api = await service(db, f), input = await inputFor(api, f);
+        await staffHistory(db, f, patch);
+        const staffBefore = await staffRows(db, f), untouched = await counts(db);
+        assert.equal((await assertDeniedUnchanged(db, f, () => api.renewalReview(ids(f)))).code, "INVITATION_UNAVAILABLE", name);
+        assert.equal((await assertDeniedUnchanged(db, f, () => api.renew(input))).code, "INVITATION_UNAVAILABLE", name);
+        assert.deepEqual(await staffRows(db, f), staffBefore, name); assert.deepEqual(await counts(db), untouched, name);
+      }
+    });
+    await t.test("PostgreSQL rejects non-expiring and malformed historical staff dates without weakening constraints", async () => {
+      const f = await fixture(db), { grant } = await staffHistory(db, f), before = await state(db, f);
+      const malformed = [
+        () => db.$executeRaw`UPDATE "RewardStaffGrant" SET "expiresAt" = NULL WHERE "id" = ${grant.id}`,
+        () => db.$executeRaw`UPDATE "RewardStaffGrant" SET "expiresAt" = 'infinity'::timestamptz WHERE "id" = ${grant.id}`,
+        () => db.$executeRaw`UPDATE "RewardStaffGrant" SET "startsAt" = '-infinity'::timestamptz WHERE "id" = ${grant.id}`,
+        () => db.$executeRaw`UPDATE "RewardStaffGrant" SET "startsAt" = "expiresAt" WHERE "id" = ${grant.id}`,
+        () => db.$executeRaw`UPDATE "RewardStaffGrant" SET "revokedAt" = 'infinity'::timestamptz WHERE "id" = ${grant.id}`,
+        () => db.$executeRaw`UPDATE "RewardStaffGrant" SET "revokedAt" = 'invalid-date'::timestamptz WHERE "id" = ${grant.id}`
+      ];
+      for (const change of malformed) {
+        await assert.rejects(change()); assert.deepEqual(await state(db, f), before);
+      }
+      assert.equal((await (await service(db, f)).renewalReview(ids(f))).ok, true, "Rejected malformed writes must leave the valid expired grant intact.");
+    });
+    await t.test("foreign tenant staff authority neither blocks nor changes the exact tenant renewal fingerprint", async () => {
+      const f = await fixture(db, { accepted: true }), api = await service(db, f);
+      await staffHistory(db, f);
+      const foreign = await staffHistory(db, f, { expiresAt: END }, { foreign: true });
+      const input = await inputFor(api, f);
+      await db.rewardStaffGrant.update({ where: { id: foreign.grant.id }, data: { capabilities: ["READ", "REDEEM"] } });
+      const review = await api.renewalReview(ids(f)); assert.equal(review.ok, true, review.code);
+      assert.equal(review.expectedState, input.expectedState);
+      assert.ok(!JSON.stringify(review).includes(foreign.grant.id));
+      const staffBefore = await staffRows(db, f), foreignOrganisation = await db.organisation.findUnique({ where: { id: f.otherOrganisation.id } });
+      assert.equal((await api.renew(input)).ok, true);
+      assert.deepEqual(await staffRows(db, f), staffBefore);
+      assert.deepEqual(await db.organisation.findUnique({ where: { id: f.otherOrganisation.id } }), foreignOrganisation);
+      assert.equal(await db.rewardPilotAuditEvent.count({ where: { organisationId: f.otherOrganisation.id } }), 0);
+    });
+    await t.test("a changed historical staff row invalidates the reviewed fingerprint without altering history", async () => {
+      const f = await fixture(db, { accepted: true }), api = await service(db, f), { grant } = await staffHistory(db, f);
+      const input = await inputFor(api, f);
+      await db.rewardStaffGrant.update({ where: { id: grant.id }, data: { revokedAt: EXPIRED } });
+      const staffBefore = await staffRows(db, f), review = await api.renewalReview(ids(f));
+      assert.equal(review.ok, true, review.code); assert.notEqual(review.expectedState, input.expectedState);
+      assert.equal((await assertDeniedUnchanged(db, f, () => api.renew(input))).code, "CONFLICT");
+      assert.deepEqual(await staffRows(db, f), staffBefore);
+      assert.equal((await api.renew({ ...input, expectedState: review.expectedState, requestId: randomUUID() })).ok, true);
+      assert.deepEqual(await staffRows(db, f), staffBefore);
+    });
+    await t.test("reactivating a reviewed historical grant blocks renewal and preserves the committed authority", async () => {
+      const f = await fixture(db, { accepted: true }), api = await service(db, f);
+      const { grant } = await staffHistory(db, f, { expiresAt: END, revokedAt: EXPIRED }), input = await inputFor(api, f);
+      await db.rewardStaffGrant.update({ where: { id: grant.id }, data: { revokedAt: null } });
+      const staffBefore = await staffRows(db, f);
+      assert.equal((await assertDeniedUnchanged(db, f, () => api.renew(input))).code, "INVITATION_UNAVAILABLE");
+      assert.deepEqual(await staffRows(db, f), staffBefore);
+    });
+    await t.test("committed staff reactivation wins over renewal waiting on the historical grant row lock", async () => {
+      const f = await fixture(db, { accepted: true }), api = await service(db, f), { grant } = await staffHistory(db, f);
+      const input = await inputFor(api, f), before = await state(db, f);
+      const result = await revokeWhileWaiting(db, { ...f, staffGrantId: grant.id }, api, input, "staff");
+      assert.equal(result.ok, false); assert.equal(result.code, "INVITATION_UNAVAILABLE");
+      const after = await state(db, f);
+      assert.deepEqual(without(after, "staffGrants"), without(before, "staffGrants"));
+      assert.equal(after.staffGrants.length, 1); assert.equal(after.staffGrants[0].expiresAt.toISOString(), END.toISOString());
+      assert.deepEqual(without(after.staffGrants[0], "expiresAt", "updatedAt"), without(grant, "expiresAt", "updatedAt"));
     });
     await t.test("final authority loss, expiry or flags-off rolls back both expiry writes and the audit", async () => {
       for (const mode of ["role", "expiry", "flags"]) {

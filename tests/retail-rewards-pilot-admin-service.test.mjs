@@ -114,6 +114,7 @@ function fixture({ prepared = true } = {}) {
       if (sql.includes('FROM "Subscription"')) { const sub = data.organisation.find(o => o.id === values[0])?.subscription; return sub ? [{ id: sub.id }] : []; }
       if (sql.includes('FROM "RewardProgram"')) return data.rewardProgram.filter(p => p.organisationId === values[0]).map(p => ({ id: p.id }));
       if (sql.includes('FROM "RewardEntitlementGrant"')) return data.rewardEntitlementGrant.filter(g => g.organisationId === values[0]).map(g => ({ id: g.id }));
+      if (sql.includes('FROM "RewardStaffGrant"')) return data.rewardStaffGrant.filter(g => g.organisationId === values[0]).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0).slice(0, 1001).map(g => ({ id: g.id }));
       if (sql.includes('FROM "BillingContract"') || sql.includes('FROM "EnterpriseSecurityPolicy"')) return [];
       if (sql.includes('FROM "Location"') && sql.includes('jsonb_array_elements_text')) return data.location.filter(l => l.organisationId === values[0] && JSON.parse(values[1]).includes(l.id)).map(l => ({ id: l.id }));
       if (sql.includes('FROM "RewardPublicShopProfile"')) return data.rewardPublicShopProfile.filter(p => p.organisationId === values[0] && JSON.parse(values[1]).includes(p.locationId)).map(p => ({ locationId: p.locationId }));
@@ -704,6 +705,102 @@ test("renewal rejects missing, foreign, partially expired or used identities and
     assert.equal((await f.service.renewalReview(RENEWAL_REVIEW)).ok, false, String(change));
     assert.equal((await f.service.renew(input)).ok, false, String(change)); assert.deepEqual(f.data, before);
   }
+});
+
+function historicalStaffGrant(patch = {}) {
+  return { id: "past-cashier-grant", organisationId: "org-one", organisationMemberId: "cashier-member",
+    scope: "LOCATIONS", locationId: "shop-one", capabilities: ["REDEEM"], startsAt: START,
+    expiresAt: NOW, revokedAt: null, createdAt: START, updatedAt: NOW, ...patch };
+}
+
+test("renewal retains expired and revoked staff history and audit records for either shopper state", async () => {
+  for (const makeFixture of [expiredRenewalFixture, acceptedRenewalFixture]) {
+    const f = await makeFixture();
+    f.data.rewardStaffGrant.push(historicalStaffGrant(),
+      historicalStaffGrant({ id: "boundary-expiry", expiresAt: RENEWAL_NOW }),
+      historicalStaffGrant({ id: "revoked-current", expiresAt: END, revokedAt: RENEWAL_NOW }),
+      historicalStaffGrant({ id: "cancelled-reservation", startsAt: new Date(RENEWAL_END), expiresAt: END, revokedAt: NOW }),
+      historicalStaffGrant({ id: "closed-all-locations", scope: "ALL_LOCATIONS", locationId: null, capabilities: ["MANAGE_STAFF", "REDEEM"] }));
+    f.data.rewardAuditEvent = [{ id: "historic-staff-event", organisationId: "org-one", action: "STAFF_GRANT_REVOKED", targetId: "revoked-current" }];
+    const input = await renewalInput(f), before = copy(f.data);
+    assert.equal(JSON.stringify(await f.service.renewalReview(RENEWAL_REVIEW)).includes("cashier-member"), false);
+    const result = await f.service.renew(input); assert.equal(result.ok, true, JSON.stringify(result));
+    for (const model of Object.keys(before).filter(k => !["rewardEntitlementGrant", "rewardShopperMembership", "rewardPilotAuditEvent"].includes(k))) {
+      assert.deepEqual(f.data[model], before[model], model);
+    }
+    assert.equal(f.data.rewardPilotAuditEvent.length, before.rewardPilotAuditEvent.length + 1);
+    assert.ok(f.calls.some(c => c.model === "lock" && c.sql.includes('FROM "RewardStaffGrant"') && c.sql.includes("FOR SHARE")));
+    const after = copy(f.data); assert.deepEqual(await f.service.renew(input), result); assert.deepEqual(f.data, after);
+  }
+});
+
+test("renewal blocks current or future staff authority and malformed historical grants without writes", async () => {
+  for (const patch of [
+    { expiresAt: END }, { expiresAt: new Date(+RENEWAL_NOW + 1) },
+    { startsAt: new Date(RENEWAL_END), expiresAt: END },
+    { revokedAt: new Date(+RENEWAL_NOW + 1) }, { revokedAt: new Date(NaN) }, { revokedAt: undefined },
+    { expiresAt: null }, { expiresAt: new Date(NaN) }, { startsAt: NOW, expiresAt: NOW },
+    { scope: "ALL_LOCATIONS" }, { locationId: null }, { capabilities: [] }, { capabilities: ["REDEEM", "REDEEM"] },
+    { organisationMemberId: "../foreign" }, { createdAt: new Date(NaN) }, { updatedAt: new Date(+START - 1) }
+  ]) {
+    const f = await acceptedRenewalFixture(), input = await renewalInput(f);
+    f.data.rewardStaffGrant.push(historicalStaffGrant(patch)); const before = copy(f.data);
+    const writes = f.calls.filter(c => ["create", "update"].includes(c.method)).length;
+    assert.equal((await f.service.renewalReview(RENEWAL_REVIEW)).code, "INVITATION_UNAVAILABLE", JSON.stringify(patch));
+    assert.equal((await f.service.renew(input)).code, "INVITATION_UNAVAILABLE", JSON.stringify(patch));
+    // Node 20 treats cloned Invalid Dates as unequal. Compare the retained
+    // malformed fixture plus its write count without crashing its TAP reporter.
+    assert.equal(JSON.stringify(f.data), JSON.stringify(before));
+    assert.equal(f.calls.filter(c => ["create", "update"].includes(c.method)).length, writes);
+  }
+});
+
+test("renewal scopes staff history to its tenant and sorts review fingerprints deterministically", async () => {
+  const f = await acceptedRenewalFixture();
+  f.data.rewardStaffGrant.push(historicalStaffGrant({ id: "z-history" }), historicalStaffGrant({ id: "a-history" }),
+    historicalStaffGrant({ id: "foreign-active", organisationId: "other-org", expiresAt: END }));
+  const input = await renewalInput(f); f.data.rewardStaffGrant.reverse();
+  assert.equal((await f.service.renewalReview(RENEWAL_REVIEW)).expectedState, input.expectedState);
+  const before = copy(f.data.rewardStaffGrant);
+  assert.equal((await f.service.renew(input)).ok, true);
+  assert.deepEqual(f.data.rewardStaffGrant, before);
+});
+
+test("renewal refuses changed, added or removed closed history after review and on exact retries", async () => {
+  for (const committed of [false, true]) for (const change of [
+    d => { d.rewardStaffGrant[0].expiresAt = new Date(+NOW - 1); },
+    d => { d.rewardStaffGrant[0].capabilities = ["READ"]; },
+    d => { d.rewardStaffGrant[0].updatedAt = new Date(+NOW + 1); },
+    d => { d.rewardStaffGrant.push(historicalStaffGrant({ id: "another-closed-grant" })); },
+    d => { d.rewardStaffGrant.splice(0); }
+  ]) {
+    const f = await acceptedRenewalFixture(); f.data.rewardStaffGrant.push(historicalStaffGrant());
+    const input = await renewalInput(f);
+    if (committed) assert.equal((await f.service.renew(input)).ok, true);
+    change(f.data); const before = copy(f.data);
+    assert.equal((await f.service.renew(input)).code, "CONFLICT", `${committed}: ${change}`);
+    assert.deepEqual(f.data, before);
+  }
+});
+
+test("renewal bounds staff-history review and rejects duplicate row identities", async () => {
+  const f = await acceptedRenewalFixture();
+  f.data.rewardStaffGrant.push(...Array.from({ length: 1000 }, (_, i) => historicalStaffGrant({ id: `closed-grant-${i}` })));
+  const input = await renewalInput(f);
+  f.data.rewardStaffGrant.push(historicalStaffGrant({ id: "over-bound" }));
+  let before = copy(f.data);
+  assert.equal((await f.service.renewalReview(RENEWAL_REVIEW)).code, "INVITATION_UNAVAILABLE");
+  assert.equal((await f.service.renew(input)).code, "INVITATION_UNAVAILABLE"); assert.deepEqual(f.data, before);
+  f.data.rewardStaffGrant.splice(0, 999); f.data.rewardStaffGrant[1].id = f.data.rewardStaffGrant[0].id;
+  before = copy(f.data);
+  assert.equal((await f.service.renewalReview(RENEWAL_REVIEW)).code, "INVITATION_UNAVAILABLE"); assert.deepEqual(f.data, before);
+});
+
+test("renewal rolls back if staff authority reappears during its transaction", async () => {
+  const f = await acceptedRenewalFixture(); f.data.rewardStaffGrant.push(historicalStaffGrant());
+  const input = await renewalInput(f), before = copy(f.data);
+  f.afterWrite = (data, model) => { if (model === "rewardEntitlementGrant") data.rewardStaffGrant[0].expiresAt = END; };
+  assert.equal((await f.service.renew(input)).code, "INVITATION_UNAVAILABLE"); assert.deepEqual(f.data, before);
 });
 
 test("renewal transaction rolls back partial writes, failed audit, authority revocation and end-of-window drift", async () => {
