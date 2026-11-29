@@ -1,0 +1,19 @@
+import { loadPilotCashierPage } from "@/lib/retail-rewards/pilot-cashier-server";
+import { safePilotCashierInspection, pilotCashierMessage } from "@/lib/retail-rewards/pilot-cashier-ui.mjs";
+import { rewardIdSchema } from "@/lib/retail-rewards/contracts.mjs";
+import PilotCashierForm from "./PilotCashierForm";
+import styles from "@/app/admin/organisations/new-client-admin/client-admin.module.css";
+
+export const dynamic = "force-dynamic";
+export const metadata = { title: "Prepare pilot cashier | Ruvanas", robots: { index: false, follow: false }, referrer: "no-referrer" };
+export default async function PilotCashierPage({ searchParams }) {
+  const query = await searchParams, organisationId = query?.organisationId;
+  if (!rewardIdSchema.safeParse(organisationId).success || Object.keys(query || {}).some(key => key !== "organisationId")) return <section className={styles.page}>
+    <h1>Choose the prepared test shop</h1><p>Open cashier preparation from the test shop&apos;s verified preparation page.</p>
+    <a href="/admin/organisations">Open Organisations →</a>
+  </section>;
+  const result = await loadPilotCashierPage(organisationId), snapshot = safePilotCashierInspection(result, organisationId);
+  if (!snapshot) return <section className={styles.page} role="alert"><h1>Cashier preparation unavailable</h1>
+    <p>{pilotCashierMessage(result?.code)}</p><a href="/admin/organisations">Back to Organisations →</a></section>;
+  return <PilotCashierForm key={organisationId} organisationId={organisationId} initialSnapshot={snapshot} />;
+}
