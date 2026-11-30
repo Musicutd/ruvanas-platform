@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { Readable } from 'node:stream';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -92,12 +92,14 @@ test('byte reservations precede output and renew when the month changes', async 
   assert.equal(writes, 0);
 });
 
-test('expired authority closes registered resources; observations coalesce and propagate failures', async () => {
+test('expired authority closes registered resources; observations coalesce and propagate failures', { timeout: 5000 }, async t => {
   let closed = 0;
   const watchdog = createSubscriberWatchdog({ signal: signal(), authorityMs: 20 });
+  t.after(() => watchdog.close());
   watchdog.registerResource({ forceClose: () => closed++, close: async () => {} });
-  await new Promise(resolve => setTimeout(resolve, 35));
-  assert.equal(watchdog.signal.aborted, true); assert.ok(closed > 0); assert.equal(await watchdog.close(), true);
+  if (!watchdog.signal.aborted) await once(watchdog.signal, 'abort', { signal: AbortSignal.timeout(3000) });
+  assert.equal(watchdog.signal.aborted, true); assert.equal(watchdog.signal.reason.code, 'SUBSCRIBER_AUDIO_AUTHORITY_EXPIRED');
+  assert.ok(closed > 0); assert.equal(await watchdog.close(), true);
   let release, failed = false; const values = [];
   const queue = createSubscriberObservationQueue({ write: async value => { values.push(value); if (value === 1) await new Promise(resolve => release = resolve); else throw new Error('observation'); }, onError: () => failed = true });
   queue.push(1); queue.push(2); queue.push(3); release(); assert.equal(await queue.flush(), false);

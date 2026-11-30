@@ -37,7 +37,7 @@ export function shopperPaymentDatabaseTarget(env, { realpath = realpathSync, pla
   assert.equal(env.DATABASE_URL, url.href);
   const cluster = realpath(env.RUVANAS_REWARDS_CLUSTER_DIR);
   assert.ok(path.isAbsolute(cluster));
-  assert.match(cluster.replaceAll("\\", "/"), /\/retail-rewards-shopper-payments-(?:local|release-review)-20261129\/pg-[0-9]+-[a-f0-9]{6}\/cluster$/);
+  assert.match(cluster.replaceAll("\\", "/"), /\/retail-rewards-shopper-(?:(?:payments-(?:local|release-review)|stripe-(?:local|reconciliation-local))-20261129|stripe-release-review-20261130)\/pg-[0-9]+-[a-f0-9]{6}\/cluster$/);
   const client = realpath(env.RUVANAS_REWARDS_GENERATED_CLIENT);
   assert.ok(samePath(client, path.join(path.dirname(cluster), "generated-client", "index.js")));
   return { mode: "LOCAL", url, cluster, client };
@@ -72,6 +72,14 @@ test("shopper-payment database guard rejects unowned targets before opening a cl
   const reviewCluster = path.resolve("output/retail-rewards-shopper-payments-release-review-20261129/pg-123-abcdef/cluster");
   assert.equal(shopperPaymentDatabaseTarget({ ...env, RUVANAS_REWARDS_CLUSTER_DIR: reviewCluster,
     RUVANAS_REWARDS_GENERATED_CLIENT: path.join(path.dirname(reviewCluster), "generated-client", "index.js") },
+  { realpath: value => value }).mode, "LOCAL");
+  const stripeCluster = path.resolve("output/retail-rewards-shopper-stripe-local-20261129/pg-123-abcdef/cluster");
+  assert.equal(shopperPaymentDatabaseTarget({ ...env, RUVANAS_REWARDS_CLUSTER_DIR: stripeCluster,
+    RUVANAS_REWARDS_GENERATED_CLIENT: path.join(path.dirname(stripeCluster), "generated-client", "index.js") },
+  { realpath: value => value }).mode, "LOCAL");
+  const reconciliationCluster = path.resolve("output/retail-rewards-shopper-stripe-reconciliation-local-20261129/pg-123-abcdef/cluster");
+  assert.equal(shopperPaymentDatabaseTarget({ ...env, RUVANAS_REWARDS_CLUSTER_DIR: reconciliationCluster,
+    RUVANAS_REWARDS_GENERATED_CLIENT: path.join(path.dirname(reconciliationCluster), "generated-client", "index.js") },
   { realpath: value => value }).mode, "LOCAL");
   for (const patch of [{ RUN_DATABASE_TESTS: "0" }, { RUVANAS_REWARDS_SHOPPER_PAYMENTS_LOCAL_TEST: "true" },
     { RUVANAS_REWARDS_CI_TEST: "1" }, { DATABASE_URL: undefined }, { RUVANAS_REWARDS_CLUSTER_DIR: path.resolve("output/other/cluster") },
