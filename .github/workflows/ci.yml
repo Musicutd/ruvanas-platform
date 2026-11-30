@@ -324,6 +324,13 @@ jobs:
         # Reuse only this exact disposable service. The suite preserves earlier
         # wallet/receipt history and creates no provider connection or charge.
         run: node --test --test-concurrency=1 tests/retail-rewards-shopper-payment-database.test.mjs
+      - name: Verify Stripe test intake, refunds and real-session isolation
+        # Synthetic provider objects only; no Stripe keys, network or charges.
+        run: node --test --test-concurrency=1 tests/retail-rewards-shopper-stripe-database.test.mjs
+      - name: Verify atomic Stripe history reconciliation and exact-cutoff savings
+        # Rechecks disposable database identity inside transactions. Test-only
+        # evidence cannot certify production shopper lifetime payments.
+        run: node --test --test-concurrency=1 tests/retail-rewards-shopper-stripe-reconciliation-database.test.mjs
       - name: Verify HTTP shop, wallet and expired-session boundaries
         # Keep this last: the initial wallet suite requires an empty database.
         # Reuse the owned service and retain only synthetic boundary evidence.
