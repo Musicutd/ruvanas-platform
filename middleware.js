@@ -13,6 +13,7 @@ import { pilotPreviewBusinessIdentity } from "@/lib/retail-rewards/pilot-preview
 import { pilotPreviewAdminIdentity } from "@/lib/retail-rewards/pilot-preview-admin.mjs";
 import { readPrivatePreviewRecoveryPolicy, privatePreviewRecoveryRoute } from "@/lib/private-preview-account-recovery.mjs";
 import { readShopperStripeBillingPolicy, stripeBillingWebhookRequest, STRIPE_BILLING_WEBHOOK_PATH, STRIPE_BILLING_CHECKOUT_PATH, STRIPE_BILLING_STATUS_PATH, STRIPE_BILLING_OVERVIEW_PATH, STRIPE_BILLING_SHOPPER_PAGE } from "@/lib/retail-rewards/shopper-stripe-billing-contracts.mjs";
+import { shopperCheckoutAdmissionRoute } from "@/lib/retail-rewards/shopper-checkout-routes.mjs";
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const LEGACY_MATCHER = (path) => path === "/" || path === "/api" || path.startsWith("/api/");
@@ -59,6 +60,11 @@ async function rewardsPilotAdmission(request, kind) {
   const { prisma } = await import("@/lib/prisma");
   if (kind === "SHOPPER") {
     const { requireRewardShopperAccess, SHOPPER_COOKIE } = await import("@/lib/retail-rewards/shopper-access.mjs");
+    if (shopperCheckoutAdmissionRoute(request.nextUrl.pathname, request.method, request.headers.has("next-action"))) {
+      const { createShopperCheckoutAccess } = await import("@/lib/retail-rewards/shopper-checkout-admission.mjs");
+      return (await createShopperCheckoutAccess({ db: prisma, env: process.env,
+        shopperToken: request.cookies.get(SHOPPER_COOKIE)?.value }).loadShopper()).ok === true;
+    }
     return (await requireRewardShopperAccess({ db: prisma, env: process.env,
       token: request.cookies.get(SHOPPER_COOKIE)?.value })).ok === true;
   }
