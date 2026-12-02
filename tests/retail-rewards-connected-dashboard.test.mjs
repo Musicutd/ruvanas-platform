@@ -13,7 +13,7 @@ import { savedWalletNextRequest, SAVED_WALLET_TEST_ORIGIN } from "./fixtures/sav
 const require = createRequire(import.meta.url), React = require("react"), babel = require("next/dist/compiled/babel/core");
 const code = babel.transformSync(readFileSync(new URL("../app/rewards/ConnectedShopperDashboard.js", import.meta.url), "utf8"), { filename: "ConnectedShopperDashboard.js", babelrc: false, configFile: false, envName: "test", presets: [require.resolve("next/babel")] }).code;
 const NOW = "2026-11-22T12:00:00.000Z";
-function mount({ handler, initialWallet, failWallet = false, bookmarks = new Map() } = {}) {
+function mount({ handler, initialWallet, failWallet = false, bookmarks = new Map(), enableBilling = false } = {}) {
   const preview = createShopperMobilePreview({ clock: () => new Date(NOW), delayMs: 0 }); preview.state.savingsMode = "unavailable";
   const cells = [], effects = [], requests = []; let cursor = 0, tree, unmounted = false, afterUnmount = 0, failedWallet = failWallet;
   const walletHttp = createShopperSavedWalletHttp({
@@ -56,7 +56,7 @@ function mount({ handler, initialWallet, failWallet = false, bookmarks = new Map
   vm.runInNewContext(code, { module, exports: module.exports, Intl, AbortController, setTimeout, clearTimeout,
     document: { hidden: false, addEventListener() {}, removeEventListener() {} }, window: { location: { assign() {}, replace() {} }, addEventListener() {}, removeEventListener() {} },
     require(name) { if (Object.hasOwn(mocks, name)) return mocks[name]; if (name.startsWith("react/jsx-")) return require(name); if (name.startsWith("@babel/runtime/")) return require(`next/dist/compiled/${name}`); throw new Error(`Unexpected dependency ${name}`); } });
-  const Component = module.exports.default, props = { initialData: preview.initialData, initialWallet: initialWallet || { ok: true, items: [], page: 1, hasMore: false, savedCount: 0 }, initialSavings: preview.initialSavings(), transport, enableClaims: true, enableSignOut: true, onSignOut() {} };
+  const Component = module.exports.default, props = { initialData: preview.initialData, initialWallet: initialWallet || { ok: true, items: [], page: 1, hasMore: false, savedCount: 0 }, initialSavings: preview.initialSavings(), transport, enableClaims: true, enableBilling, enableSignOut: true, onSignOut() {} };
   const render = () => { cursor = 0; tree = Component(props); while (effects.length) effects.shift()(); return tree; };
   const flush = async () => { await new Promise(resolve => setTimeout(resolve, 5)); render(); };
   const pane = () => { const fragment = tree.props.renderExplore(() => null); return fragment.props.children[0].props; };
@@ -279,6 +279,17 @@ test("existing account navigation has a focusable account destination with sign-
   assert.equal(account.props["aria-label"], "Your Rewards account");
   assert.ok(account.props.children.some(child => child?.type === "button" && child.props.children === "Sign out of Rewards"));
   h.unmount();
+});
+
+test("subscription testing appears only with its explicit gate and disappears on access loss", async () => {
+  for (const enableBilling of [undefined, false, "true", true]) {
+    let deny = false;
+    const h = mount({ enableBilling, handler: request => deny && request.path.startsWith("/api/rewards/saved-wallet?") ? new Response(null, { status: 403 }) : undefined });
+    const link = () => h.tree.props.accountActions.props.children.some(child => child?.type === "a" && child.props.href === "/rewards/subscription");
+    assert.equal(link(), enableBilling === true);
+    deny = true; h.tree.props.onViewChange("wallet"); await h.flush();
+    assert.equal(link(), false); h.unmount();
+  }
 });
 
 for (const [status, body] of [[401, JSON.stringify({ error: "Rewards pilot sign-in required." })], [403, null]]) {

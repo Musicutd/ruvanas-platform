@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { readShopperStripeBillingPolicy, stripeBillingWebhookRequest, STRIPE_BILLING_WEBHOOK_PATH, STRIPE_BILLING_CHECKOUT_PATH, STRIPE_BILLING_STATUS_PATH, STRIPE_BILLING_OVERVIEW_PATH, STRIPE_BILLING_SHOPPER_PAGE } from "../lib/retail-rewards/shopper-stripe-billing-contracts.mjs";
 import {
   catalogueBulkFileSizeError, catalogueRequestSizePolicy, MAX_CATALOGUE_ARCHIVE_SIZE_BYTES,
   MAX_CATALOGUE_MANIFEST_SIZE_BYTES, MAX_CATALOGUE_BULK_REQUEST_BYTES
@@ -370,7 +371,9 @@ test("actual middleware accepts exact route boundaries and rejects the next byte
   const executable = source.replace(/^import[\s\S]*?;\r?\n/gm, "").replace(/^export /gm, "");
   const next = { next: () => new Response(null, { status: 204 }), json: Response.json };
   const middleware = new Function("NextResponse", "publicRequestOrigin", "readPrivatePreviewPolicy", "catalogueRequestSizePolicy", "crypto",
-    `${executable}\nreturn middleware;`)(next, () => "https://www.ruvanas.com", () => ({ enabled: false }), catalogueRequestSizePolicy, crypto);
+    "readShopperStripeBillingPolicy", "stripeBillingWebhookRequest", "STRIPE_BILLING_WEBHOOK_PATH", "STRIPE_BILLING_CHECKOUT_PATH", "STRIPE_BILLING_STATUS_PATH", "STRIPE_BILLING_OVERVIEW_PATH", "STRIPE_BILLING_SHOPPER_PAGE",
+    `${executable}\nreturn middleware;`)(next, () => "https://www.ruvanas.com", () => ({ enabled: false }), catalogueRequestSizePolicy, crypto,
+      readShopperStripeBillingPolicy, stripeBillingWebhookRequest, STRIPE_BILLING_WEBHOOK_PATH, STRIPE_BILLING_CHECKOUT_PATH, STRIPE_BILLING_STATUS_PATH, STRIPE_BILLING_OVERVIEW_PATH, STRIPE_BILLING_SHOPPER_PAGE);
   for (const [path, method, maxBytes] of [["/api/admin/catalogue/bulk-upload", "POST", 165 * MIB],
     ["/api/admin/catalogue/bulk-upload", "GET", 10 * MIB], ["/api/admin/catalogue/bulk-upload", "PUT", 10 * MIB],
     ["/api/admin/catalogue/upload", "POST", 55 * MIB], ["/api/admin/catalogue/bulk-upload/", "POST", 10 * MIB],

@@ -12,6 +12,7 @@ import { pilotPreviewRoute } from "@/lib/retail-rewards/pilot-preview-routes.mjs
 import { pilotPreviewBusinessIdentity } from "@/lib/retail-rewards/pilot-preview-business.mjs";
 import { pilotPreviewAdminIdentity } from "@/lib/retail-rewards/pilot-preview-admin.mjs";
 import { readPrivatePreviewRecoveryPolicy, privatePreviewRecoveryRoute } from "@/lib/private-preview-account-recovery.mjs";
+import { readShopperStripeBillingPolicy, stripeBillingWebhookRequest, STRIPE_BILLING_WEBHOOK_PATH, STRIPE_BILLING_CHECKOUT_PATH, STRIPE_BILLING_STATUS_PATH, STRIPE_BILLING_OVERVIEW_PATH, STRIPE_BILLING_SHOPPER_PAGE } from "@/lib/retail-rewards/shopper-stripe-billing-contracts.mjs";
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const LEGACY_MATCHER = (path) => path === "/" || path === "/api" || path.startsWith("/api/");
@@ -134,6 +135,14 @@ export async function middleware(request) {
   const requestHeaders = new Headers(request.headers);
   requestHeaders.set("x-request-id", requestId);
 
+  const stripeBillingPath = [STRIPE_BILLING_WEBHOOK_PATH, STRIPE_BILLING_CHECKOUT_PATH, STRIPE_BILLING_STATUS_PATH, STRIPE_BILLING_OVERVIEW_PATH].includes(request.nextUrl.pathname);
+  const stripeBillingPage = request.nextUrl.pathname === STRIPE_BILLING_SHOPPER_PAGE;
+  if ((stripeBillingPath || stripeBillingPage) && !readShopperStripeBillingPolicy(process.env).enabled) {
+    return previewResponse(new NextResponse(null, { status: stripeBillingPage ? 404 : 403 }), requestId);
+  }
+  const stripeWebhookAllowed = stripeBillingWebhookRequest(request.nextUrl.pathname, request.method,
+    request.headers.has("next-action"), process.env) && request.nextUrl.searchParams.size === 0;
+
   if (preview.enabled) {
     if (!preview.valid) {
       return previewResponse(NextResponse.json({ error: "Private preview is unavailable." }, { status: 503 }), requestId);
@@ -222,7 +231,7 @@ export async function middleware(request) {
     let retailDeviceAllowed = false;
     try { retailDeviceAllowed = await retailDeviceFromRequest(request); } catch { /* Fail closed; never grant a stale device cookie. */ }
     const retailBootstrap = retailTestPlayerBootstrapRequest(request.nextUrl.pathname, request.method);
-    if (!recoveryAllowed && !rewardsPilotAllowed && !retailBootstrap && !retailDeviceAllowed && (loginEntry || !previewBootstrap(request))) {
+    if (!stripeWebhookAllowed && !recoveryAllowed && !rewardsPilotAllowed && !retailBootstrap && !retailDeviceAllowed && (loginEntry || !previewBootstrap(request))) {
       let session = null;
       try {
         session = await previewSessionFromRequest(request);
@@ -270,7 +279,7 @@ export async function middleware(request) {
     return preview.enabled ? previewResponse(response, requestId) : response;
   }
 
-  if (!SAFE_METHODS.has(request.method) && !isServiceAccountApiRequest(request)) {
+  if (!SAFE_METHODS.has(request.method) && !isServiceAccountApiRequest(request) && !stripeWebhookAllowed) {
     const origin = request.headers.get("origin");
 
     if (!origin || !allowedOrigins(request, preview).has(origin)) {

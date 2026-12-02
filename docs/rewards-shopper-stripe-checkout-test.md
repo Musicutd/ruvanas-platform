@@ -1,0 +1,106 @@
+# Stripe Checkout and webhook sandbox integration
+
+## Scope and default state
+
+This is a local, test-mode integration for an already invited, authenticated shopper with an active manual pilot membership. It adds server-owned customer mappings, durable Checkout attempts, a verified webhook inbox and a gated shopper test-payment screen. It does not activate a membership, write payment/refund ledger entries, calculate verified lifetime savings, open registration or change any encoder. There is no public customer-creation, binding or subscription-management endpoint.
+
+`RUVANAS_RETAIL_REWARDS_STRIPE_BILLING_TEST_ENABLED` defaults off. It also requires the existing Rewards, shopper and payment-ledger policy to be enabled. Missing or malformed configuration fails closed. With the flag off, the routes reject before database or provider work. Local test objects exercise enabled branches; the production configuration is not changed.
+
+The existing Stripe event-import and history-reconciliation adapters remain separate. A Checkout status of `COMPLETE`, including `paymentStatus: "paid"`, is **not** a reconciled invoice, proof of lifetime payment history or authority to grant access. The status DTO explicitly reports `membershipChanged: false`.
+
+## Internal setup and API
+
+Trusted server configuration supplies one exact test account, product, recurring monthly price, currency and amount:
+
+- `RUVANAS_REWARDS_STRIPE_TEST_ACCOUNT_ID`
+- `RUVANAS_REWARDS_STRIPE_TEST_PRODUCT_ID`
+- `RUVANAS_REWARDS_STRIPE_TEST_PRICE_ID`
+- `RUVANAS_REWARDS_STRIPE_TEST_CURRENCY`: `EUR`, `USD` or `GBP`
+- `RUVANAS_REWARDS_STRIPE_TEST_UNIT_AMOUNT_MINOR`: positive integer in minor units
+- `RUVANAS_REWARDS_STRIPE_TEST_SECRET_KEY`: test-mode key only
+- `RUVANAS_REWARDS_STRIPE_TEST_WEBHOOK_SECRET`: endpoint-specific signing secret
+- `APP_BASE_URL`: the exact application origin, matching `RUVANAS_PUBLIC_URL` when present
+
+Do not put real secrets in tests, source, command output or evidence. No settings or Stripe destination were configured as part of this local change. Only HTTPS origins are accepted, except loopback `http://127.0.0.1` outside production. The fixed return paths are `/rewards/subscription?billing=return` and `/rewards/subscription?billing=cancel`; neither query changes payment or access state.
+
+`createShopperStripeBillingService(...).bindCustomer({shopperId, customerId})` requires a real, revalidated SUPER_ADMIN session. It verifies the configured Stripe account and test customer before saving an immutable, unique mapping. Repeating the identical mapping is safe; another customer, account or shopper cannot replace it. This internal setup service is intentionally not exposed through a browser route.
+
+| Route | Request | Authority and result |
+| --- | --- | --- |
+| `GET /api/rewards/billing/stripe/overview` | No body or query | Current shopper session; returns configured test price and its own saved attempt/retry key, with no Stripe call or mutation. |
+| `POST /api/rewards/billing/stripe/checkout` | JSON `{ "requestKey": "<UUID>" }` | Same-origin, current shopper session; returns its attempt and, while open, a validated Stripe-hosted test Checkout URL. |
+| `GET /api/rewards/billing/stripe/status?attemptId=<id>` | Exact saved attempt ID | Current shopper session and ownership; reads saved status without contacting Stripe or granting access. |
+| `POST /api/rewards/billing/stripe/webhook` | Unchanged JSON bytes and `Stripe-Signature` | Endpoint signature; no shopper or business cookie is used as authority. Returns success only after durable processing or an explicit ignored result. |
+
+The shopper cannot submit a price, amount, customer ID, subscription ID, return URL or another shopper's identity. Extra fields, query parameters and server-action headers are rejected. Responses are private, non-cacheable and excluded from indexing. Requests are rate limited and body reads are bounded in size and time.
+
+## Shopper screen and safe returns
+
+The separately gated `/rewards/subscription` page is linked as **Subscription test** from the existing shopper Account area only when the effective billing policy is enabled. Both page and overview API fail closed before authentication/database work when disabled. Its server loader uses the same real shopper authority and throttles as the API. Unprepared shoppers see a generic unavailable message; no customer ID, provider session, API key or another shopper's plan is exposed.
+
+The dark/light, responsive page displays the configured monthly test amount and last saved Checkout status. Its initial render, query-string handling and manual **Refresh status** action never create a Checkout session. A return or cancellation notice is informational only. Completed and review-required attempts offer no further payment action. No subscription fees or savings are inferred from this screen.
+
+The read-only overview selects the exact shopper binding, prefers its outstanding attempt and otherwise returns its latest expired attempt. A saved request key is returned only to that same authenticated shopper; it is an idempotency identifier, not an access credential. Authority is rechecked inside the read transaction. No Stripe request, expiry mutation, membership grant or ledger write occurs during this read.
+
+An explicit checkout click first refreshes the saved overview. A changed price, different attempt or newly expired session is shown for review before another click. Current OPEN/CREATING attempts reuse their saved request key. An already known expired session can start a new intent only through the explicit new-checkout action. Double clicks are serialized. A lost reply can recover the same saved attempt after a page reload or read-only refresh; no Checkout URL, identity or retry key is persisted in browser storage.
+
+Only a current OPEN reply may redirect, after validating its expiry and exact HTTPS `checkout.stripe.com/c/pay/cs_test_…` URL. The client sends only the request key, never the displayed amount or a return URL. Response projections are strict, bounded and redacted. Timeout, disposal or a newer read invalidates late replies even when the transport ignores cancellation. Access denial clears private projections and prevents further actions until a new authorized screen is mounted. A failed navigation leaves a recoverable non-busy screen.
+
+When Browser Back restores the page from the back/forward cache, a persisted `pageshow` event triggers one read-only overview refresh. This clears a restored redirect state and rechecks access without automatically retrying Checkout. Ordinary page-show events send no request, and effect cleanup removes the restore listener.
+
+`scripts/build-shopper-checkout-preview.mjs` and `scripts/check-shopper-checkout-browser.mjs` exercise the real component/controller against an isolated synthetic transport. The preview binds only loopback, uses no account sessions or payments, records navigation rather than visiting Stripe and aborts non-loopback browser requests. Browser checks cover mobile/desktop layouts, both themes, keyboard focus, read-only returns, saved-key recovery, completion and access denial. These are local UI tests, not evidence of a real Stripe Checkout payment.
+
+## Checkout and retry behaviour
+
+The service saves the exact immutable intent before making a provider write. Its Stripe idempotency key comes from that saved attempt, not a new random value for each retry. A lost provider reply leaves the attempt available for a retry using the same request key, price and expiry. Provider calls are outside retried database transactions. Authority is rechecked before provider work and within locked serializable database writes.
+
+Only one creating, open, complete or review-required attempt is allowed for each customer mapping. Concurrent different request keys cannot create parallel local intentions. A completed attempt blocks a new subscription until a future, explicit subscription lifecycle design handles replacement. A known expired session permits a later new attempt. A creating attempt whose outcome remains unknown past its one-hour expiry becomes `REVIEW_REQUIRED`; it does not silently roll over to a fresh subscription or idempotency key. That state requires a future reviewed reconciliation procedure, not deletion or manual rewriting of audit rows.
+
+The provider verifies the exact test account/customer and configured price/product. It supports one fixed, licensed monthly recurring card subscription without trials, promotions, tax, adaptive pricing, prorations or additional lines. Existing non-terminal subscriptions and incomplete subscription listings block a new checkout. Calls are restricted to `https://api.stripe.com`, pin API version `2026-11-18.endive`, do not follow redirects, and enforce response, time and request-count bounds. Provider errors are redacted.
+
+## Webhook receipt and current-state processing
+
+The verifier checks HMAC-SHA256 against the unchanged bounded body using constant-time signature comparison and a five-minute timestamp tolerance. It rejects live-mode, Connect/context, unsupported API versions, malformed identities and forged proofs. A successful verification produces a short-lived, in-process capability; a plain object cannot substitute for it.
+
+Four sandbox event types update Checkout status:
+
+- `checkout.session.completed`
+- `checkout.session.expired`
+- `checkout.session.async_payment_succeeded`
+- `checkout.session.async_payment_failed`
+
+Other valid events are recorded as `IGNORED`; they do not import money or alter membership. The inbox retains minimal identifiers, a digest, observation times and processing outcome, rather than raw provider bodies or payment credentials. Event identity is unique within the configured account. Duplicate delivery of the same immutable content reuses its receipt; conflicting content under the same event ID is refused. Mutable delivery counters are excluded from the canonical digest.
+
+Processing locates the exact saved session first. If the callback arrived before the creation reply, it can match the one pending attempt using the provider's validated attempt reference. It retrieves current provider state rather than treating event arrival order as authoritative. A delayed expiry for an old session cannot select a newer attempt. Database constraints and service rules prevent terminal-state regression and replacement of session or subscription identifiers.
+
+The event receipt commits before processing. Provider failure leaves it pending and returns a non-success response so Stripe can retry. There is no background worker or new paid queue. A retry or explicitly scoped internal replay can resume pending processing; the endpoint never acknowledges an unprocessed supported event merely because its receipt exists. A feature-off response and an ignored, unmapped event are not payment failures.
+
+Only the exact enabled webhook POST bypasses private-preview browser-cookie and Origin requirements. Canonical host checks, signature verification and feature policy remain in force. Adjacent routes, other verbs and server actions gain no exemption.
+
+## Additive database change and rollback
+
+Migration `20261224000000_retail_rewards_stripe_billing_test` adds three tables:
+
+1. `RewardShopperStripeCustomerBinding`: immutable shopper/account/customer mapping and creating administrator.
+2. `RewardShopperStripeCheckoutAttempt`: immutable intent with constrained, versioned status updates.
+3. `RewardShopperStripeWebhookEvent`: immutable receipt envelope with a single terminal processing outcome.
+
+Foreign keys, uniqueness, a partial active-attempt index and triggers enforce scope, money/identity shape and audit preservation. Delete/truncate operations are blocked. Existing shopper, membership, ledger, reconciliation, radio and organisation rows are not rewritten. The local migration check preserves a seeded pre-migration shopper and applies the complete migration chain on PostgreSQL 16.
+
+Rollback means keeping the billing feature off and returning to the earlier application code while retaining the additive tables and recorded history. Do not drop these tables or remove audit guards to recover from an application failure. A later correction must use a reviewed forward migration. No hosted database migration was run for this task.
+
+## Verification and remaining work
+
+Unit and HTTP checks use synthetic provider replies and real signature verification. The owned loopback PostgreSQL 16 suite checks immutable history, tenant constraints, concurrent intents, lost replies, early callbacks, duplicate events, cross-shopper access and persisted session revocation. Test-target guards reject unowned databases before connecting. The existing CI database job runs this suite only with its explicit disposable-database marker; no Stripe credentials or external Stripe calls are needed.
+
+This does not claim a browser Checkout rehearsal against Stripe's sandbox. That still needs a separately approved test configuration, a prepared customer mapping and a signed destination pinned to the supported API version. Do not enable this on the live site as part of a code-only deployment.
+
+Before a paid shopper launch, complete the unpaid-user admission design; connect verified invoice/subscription/refund lifecycle evidence to the audited ledger and membership rules; handle cancellations, failed renewals, duplicates across billing cycles and reconciliation after missed deliveries; add a reviewed replay/alerting process; and run the complete sandbox journey. A successful return URL or Checkout event must never replace these checks.
+
+The next access design should distinguish an authenticated, invited shopper's permission to enter Checkout from permission to browse, claim or redeem rewards. It must not remove the existing active-membership checks globally. Customer provisioning must remain server-owned; verified subscription/invoice evidence must establish paid access atomically and idempotently. No such entitlement transition is implemented or authorized by this local UI change.
+
+## Primary references checked 30 November 2026
+
+- [Create a Checkout Session](https://docs.stripe.com/api/checkout/sessions/create) and [Checkout Session object](https://docs.stripe.com/api/checkout/sessions/object): server-controlled subscription setup and current session state.
+- [Stripe webhooks](https://docs.stripe.com/webhooks): raw-body signature verification, retries, duplicate delivery and unordered events.
+- [Subscription webhooks](https://docs.stripe.com/billing/subscriptions/webhooks): invoice and subscription lifecycle handling required before granting paid access.
