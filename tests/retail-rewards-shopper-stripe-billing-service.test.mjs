@@ -1,0 +1,220 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import { createShopperStripeBillingService } from "../lib/retail-rewards/shopper-stripe-billing-service.mjs";
+import { verifyShopperStripeWebhook } from "../lib/retail-rewards/shopper-stripe-webhook-verifier.mjs";
+import { readShopperStripeBillingPolicy } from "../lib/retail-rewards/shopper-stripe-billing-contracts.mjs";
+
+const config = { accountId: "acct_example", customerId: "cus_example", priceId: "price_example", productId: "prod_example", currency: "EUR", unitAmountMinor: 1500 };
+const requestKey = "60000000-0000-4000-8000-000000000001";
+const envEnabled = () => ({ RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true",
+  RUVANAS_RETAIL_REWARDS_SHOPPER_PAYMENT_LEDGER_ENABLED: "true", RUVANAS_RETAIL_REWARDS_STRIPE_BILLING_TEST_ENABLED: "true" });
+const secret = `whsec_${"s".repeat(32)}`;
+const at = new Date("2026-11-30T12:00:00.000Z");
+const copy = value => structuredClone(value);
+function fixture() {
+  const env = envEnabled(), clock = { at: new Date(at) }, calls = [], bindings = new Map(), attempts = new Map(), events = new Map();
+  let seq = 0, revoked = false;
+  const match = (row, where) => Object.entries(where).every(([key, value]) => {
+    if (key === "OR") return value.some(w => match(row, w));
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      if (value.in) return value.in.includes(row[key]);
+      return match(row, value); // Prisma compound unique input
+    }
+    return row[key] === value;
+  });
+  const model = map => ({
+    async findUnique({ where }) { return copy([...map.values()].find(r => match(r, where)) || null); },
+    async findFirst({ where, orderBy = [] }) {
+      const rows = [...map.values()].filter(r => match(r, where));
+      rows.sort((a,b) => { for (const order of orderBy) { const [key,direction] = Object.entries(order)[0];
+        const result = a[key] < b[key] ? -1 : a[key] > b[key] ? 1 : 0; if (result) return direction === "desc" ? -result : result; } return 0; });
+      return copy(rows[0] || null);
+    },
+    async create({ data }) { const row = { id: `row_${++seq}`, providerSessionId: null, subscriptionId: null, paymentStatus: null,
+      processedAt: null, ...copy(data) }; map.set(row.id, row); return copy(row); },
+    async update({ where, data }) { const row = [...map.values()].find(r => match(r, where)); assert.ok(row);
+      for (const [k,v] of Object.entries(data)) row[k] = v?.increment !== undefined ? row[k] + v.increment : copy(v);
+      return copy(row); },
+    async updateMany({ where, data }) { let count = 0; for (const row of map.values()) if (match(row, where)) { await this.update({ where: { id: row.id }, data }); count++; } return { count }; }
+  });
+  const tx = { rewardShopperStripeCustomerBinding: model(bindings), rewardShopperStripeCheckoutAttempt: model(attempts),
+    rewardShopperStripeWebhookEvent: model(events),
+    async $queryRaw(parts, id) { calls.push("lock"); return [{ id }]; } };
+  const db = { ...tx, async $transaction(fn) { const saved = [copy(bindings),copy(attempts),copy(events)];
+    try { return await fn(tx); } catch (e) { [bindings,attempts,events].forEach((m,i) => { m.clear(); for (const [k,v] of saved[i]) m.set(k,v); }); throw e; } } };
+  bindings.set("binding_one", { id: "binding_one", shopperId: "shopper_one", accountId: config.accountId, customerId: config.customerId });
+  const access = { ok: true, shopperId: "shopper_one", sessionId: "session_one", membershipId: "membership_one" };
+  const loadShopper = async () => { calls.push("auth"); return revoked ? { ok:false,code:"UNAUTHENTICATED" } : copy(access); };
+  const provider = {
+    async preflightCustomer() { calls.push("preflight"); },
+    async createSession(input) { calls.push({ create: copy(input) }); return { sessionId: "cs_test_example", customerId: config.customerId,
+      expiresAt: input.expiresAt, status: "open", paymentStatus: "unpaid", subscriptionId: null, url: "https://checkout.stripe.com/c/pay/cs_test_example" }; },
+    async retrieveSession() { calls.push("retrieve"); const row = [...attempts.values()][0]; return { sessionId: "cs_test_example", customerId: config.customerId,
+      expiresAt: row.expiresAt, status: "complete", paymentStatus: "paid", subscriptionId: "sub_example", url: null }; }
+  };
+  const { customerId: unused, ...settings } = config;
+  const service = createShopperStripeBillingService({ db, env, config: settings, provider, loadShopper,
+    loadOperator: async () => ({ ok:true,userId:"owner_one",sessionId:"owner_session",role:"SUPER_ADMIN" }), clock: () => new Date(clock.at) });
+  return { service, db, env, calls, bindings, attempts, events, access, provider, clock, revoke() { revoked = true; } };
+}
+function proof(f, { id = "evt_example", type = "checkout.session.completed", customer = config.customerId, session = "cs_test_example", status = "complete" } = {}) {
+  const event = { id, object: "event", api_version: "2026-11-18.endive", livemode: false, created: Math.floor(f.clock.at.getTime()/1000),
+    type, data: { object: { id: session, object: "checkout.session", livemode: false, mode: "subscription", customer, status } } };
+  const rawBody = Buffer.from(JSON.stringify(event)), t = Math.floor(f.clock.at.getTime()/1000);
+  const signature = `t=${t},v1=${createHmac("sha256",secret).update(`${t}.`).update(rawBody).digest("hex")}`;
+  return verifyShopperStripeWebhook({rawBody,signature,secret,clock:()=>new Date(f.clock.at)});
+}
+
+test("sandbox billing flag defaults off and requires every parent", () => {
+  assert.deepEqual(readShopperStripeBillingPolicy({}), { valid:true,enabled:false });
+  for (const key of Object.keys(envEnabled())) { const env=envEnabled(); delete env[key]; assert.equal(readShopperStripeBillingPolicy(env).enabled,false); }
+  assert.equal(readShopperStripeBillingPolicy({...envEnabled(),RUVANAS_RETAIL_REWARDS_STRIPE_BILLING_TEST_ENABLED:"1"}).valid,false);
+});
+test("disabled billing performs no authority, persistence or provider work", async () => {
+  const f=fixture(); f.env.RUVANAS_RETAIL_REWARDS_STRIPE_BILLING_TEST_ENABLED="false";
+  for (const value of [await f.service.createCheckout({requestKey}),await f.service.checkoutOverview(),await f.service.checkoutStatus({attemptId:"other"}),await f.service.ingestWebhook({}),await f.service.processWebhook({eventId:"other"})]) assert.equal(value.code,"FEATURE_DISABLED");
+  assert.equal(f.calls.length,0); assert.equal(f.attempts.size,0);
+});
+test("price, customer, identity, amount and redirect cannot enter through shopper request", async () => {
+  const f=fixture(); for(const key of ["priceId","customerId","shopperId","amount","successUrl"]) {
+    assert.equal((await f.service.createCheckout({requestKey,[key]:"injected"})).code,"INVALID_REQUEST");
+  } assert.equal(f.calls.length,0);
+});
+test("server-owned attempt supplies fixed durable provider identity", async () => {
+  const f=fixture(), result=await f.service.createCheckout({requestKey});
+  assert.equal(result.ok,true); assert.equal(result.attempt.status,"OPEN"); assert.equal(result.attempt.membershipChanged,false);
+  assert.equal(result.checkoutUrl,"https://checkout.stripe.com/c/pay/cs_test_example");
+  const row=[...f.attempts.values()][0], call=f.calls.find(c=>c.create).create;
+  assert.equal(call.idempotencyKey,`ruvanas-checkout:v1:${row.id}`); assert.equal(call.customerId,"cus_example");
+  assert.equal(row.unitAmountMinor,1500); assert.equal(row.currency,"EUR"); assert.equal(JSON.stringify([...f.attempts.values()]).includes("checkout.stripe.com"),false);
+});
+test("unknown Stripe outcome retries identical intent and key, never preflight/new attempt", async () => {
+  const f=fixture(), create=f.provider.createSession; let n=0;
+  f.provider.createSession=async input=>{const result=await create(input);if(++n===1)throw Error("lost response");return result;};
+  assert.equal((await f.service.createCheckout({requestKey})).code,"UNAVAILABLE");
+  assert.equal([...f.attempts.values()][0].status,"CREATING");
+  assert.equal((await f.service.createCheckout({requestKey})).ok,true);
+  const sends=f.calls.filter(c=>c.create).map(c=>c.create);assert.deepEqual(sends[0],sends[1]);
+  assert.equal(f.calls.filter(c=>c==="preflight").length,1); assert.equal(f.attempts.size,1);
+});
+test("ambiguous attempt past expiry needs review and blocks another subscription", async () => {
+  const f=fixture(); f.provider.createSession=async()=>{throw Error("timeout");};
+  await f.service.createCheckout({requestKey}); f.clock.at=new Date(at.getTime()+3_600_001);
+  const result=await f.service.createCheckout({requestKey}); assert.equal(result.attempt.status,"REVIEW_REQUIRED");
+  assert.equal((await f.service.createCheckout({requestKey:"60000000-0000-4000-8000-000000000002"})).code,"CONFLICT");
+  assert.equal(f.attempts.size,1);
+});
+test("session revoked during provider request yields no Checkout URL", async () => {
+  const f=fixture(), create=f.provider.createSession;
+  f.provider.createSession=async input=>{const result=await create(input);f.revoke();return result;};
+  const result=await f.service.createCheckout({requestKey});assert.equal(result.code,"UNAUTHENTICATED");
+  assert.equal(result.checkoutUrl,undefined);assert.equal([...f.attempts.values()][0].status,"CREATING");
+});
+test("status is shopper-scoped and return reads never create payment or membership", async () => {
+  const f=fixture(), result=await f.service.createCheckout({requestKey});
+  const current=await f.service.checkoutStatus({attemptId:result.attempt.id});assert.equal(current.attempt.status,"OPEN");assert.equal(current.checkoutUrl,undefined);
+  f.access.shopperId="another_shopper"; assert.equal((await f.service.checkoutStatus({attemptId:result.attempt.id})).code,"FORBIDDEN");
+});
+
+test("overview exposes only the configured test plan and own saved retry key without provider work", async () => {
+  const f=fixture();
+  assert.deepEqual(await f.service.checkoutOverview(),{ok:true,plan:{currency:"EUR",unitAmountMinor:1500,interval:"month",testMode:true},attempt:null});
+  const created=await f.service.createCheckout({requestKey});f.calls.length=0;
+  const result=await f.service.checkoutOverview({});
+  assert.deepEqual(result.attempt,{...created.attempt,requestKey});
+  assert.deepEqual(Object.keys(result).sort(),["attempt","ok","plan"]);
+  assert.doesNotMatch(JSON.stringify(result),/cus_|acct_|price_|prod_|cs_test_|sub_example|https:/);
+  assert.deepEqual(f.calls,["auth","auth","auth"]);assert.equal(f.attempts.size,1);
+});
+
+test("overview prefers its active attempt and otherwise returns latest expiry without changing saved state", async () => {
+  const f=fixture(),created=await f.service.createCheckout({requestKey});
+  const row=f.attempts.get(created.attempt.id), prior={...copy(row),id:"old_expired",status:"EXPIRED",requestKey:"60000000-0000-4000-8000-000000000002",createdAt:new Date(at.getTime()+1000)};
+  f.attempts.set(prior.id,prior);
+  assert.equal((await f.service.checkoutOverview()).attempt.id,row.id);
+  row.status="EXPIRED";
+  assert.equal((await f.service.checkoutOverview()).attempt.id,prior.id);
+  f.attempts.get(prior.id).status="CREATING";f.clock.at=new Date(at.getTime()+7_200_000);
+  assert.equal((await f.service.checkoutOverview()).attempt.status,"CREATING");
+  assert.equal(f.attempts.get(prior.id).status,"CREATING");
+});
+
+test("overview rejects injected identity, unprepared shopper and changed binding or plan", async () => {
+  const f=fixture();assert.equal((await f.service.checkoutOverview({shopperId:"another"})).code,"INVALID_REQUEST");
+  assert.equal(f.calls.length,0);f.access.shopperId="another";
+  assert.equal((await f.service.checkoutOverview()).code,"UNAVAILABLE");
+  f.access.shopperId="shopper_one";f.bindings.get("binding_one").accountId="acct_foreign";
+  assert.equal((await f.service.checkoutOverview()).code,"UNAVAILABLE");
+  f.bindings.get("binding_one").accountId=config.accountId;
+  await f.service.createCheckout({requestKey});[...f.attempts.values()][0].unitAmountMinor=999;
+  assert.equal((await f.service.checkoutOverview()).code,"CONFLICT");
+});
+
+test("overview rechecks persisted authority and flag closure after reading without returning the plan", async () => {
+  for(const revoke of [f=>f.revoke(),f=>{f.env.RUVANAS_RETAIL_REWARDS_STRIPE_BILLING_TEST_ENABLED="false";}]){
+    const f=fixture(),read=f.db.rewardShopperStripeCheckoutAttempt.findFirst;
+    f.db.rewardShopperStripeCheckoutAttempt.findFirst=async args=>{const row=await read.call(f.db.rewardShopperStripeCheckoutAttempt,args);revoke(f);return row;};
+    const result=await f.service.checkoutOverview();assert.equal(result.ok,false);assert.equal(result.plan,undefined);
+    assert.ok(["UNAUTHENTICATED","FEATURE_DISABLED"].includes(result.code));
+  }
+});
+test("forged webhook proof cannot enqueue", async () => {
+  const f=fixture();assert.equal((await f.service.ingestWebhook({id:"evt_fake"})).code,"INVALID_REQUEST");assert.equal(f.events.size,0);
+});
+test("binding replay keeps original authority and skips new-customer preflight", async () => {
+  const f=fixture();f.provider.preflightCustomer=async()=>{throw Error("customer now subscribed");};
+  const result=await f.service.bindCustomer({shopperId:"shopper_one",customerId:"cus_example"});
+  assert.deepEqual(result,{ok:true,bindingId:"binding_one",replayed:true});
+  assert.equal((await f.service.bindCustomer({shopperId:"shopper_one",customerId:"cus_other"})).code,"CONFLICT");
+});
+test("signed duplicate delivery is durable and current provider state completes once", async () => {
+  const f=fixture();await f.service.createCheckout({requestKey}); const signed=proof(f);assert.ok(signed);
+  const receipt=await f.service.ingestWebhook(signed), replay=await f.service.ingestWebhook(signed);
+  assert.equal(receipt.ok,true);assert.equal(replay.replayed,true);assert.equal(receipt.eventId,replay.eventId);
+  assert.equal((await f.service.processWebhook({eventId:receipt.eventId})).ok,true);
+  assert.equal([...f.attempts.values()][0].status,"COMPLETE");assert.equal([...f.events.values()][0].status,"PROCESSED");
+  const n=f.calls.filter(c=>c==="retrieve").length;await f.service.processWebhook({eventId:receipt.eventId});assert.equal(f.calls.filter(c=>c==="retrieve").length,n);
+});
+test("different content for the same provider event ID is refused", async () => {
+  const f=fixture();assert.equal((await f.service.ingestWebhook(proof(f))).ok,true);
+  assert.equal((await f.service.ingestWebhook(proof(f,{customer:"cus_foreign"}))).code,"CONFLICT"); assert.equal(f.events.size,1);
+});
+test("callback before create response persists the same completed session", async () => {
+  const f=fixture(), create=f.provider.createSession;
+  f.provider.createSession=async input=>{const open=await create(input);const receipt=await f.service.ingestWebhook(proof(f));
+    assert.equal((await f.service.processWebhook({eventId:receipt.eventId})).ok,true);return open;};
+  const result=await f.service.createCheckout({requestKey});assert.equal(result.attempt.status,"COMPLETE");assert.equal(result.checkoutUrl,undefined);
+  assert.equal([...f.attempts.values()][0].subscriptionId,"sub_example");
+});
+test("out-of-order event cannot regress completed status using stale provider read", async () => {
+  const f=fixture();await f.service.createCheckout({requestKey});
+  const first=await f.service.ingestWebhook(proof(f)); await f.service.processWebhook({eventId:first.eventId});
+  f.provider.retrieveSession=async()=>({sessionId:"cs_test_example",customerId:config.customerId,expiresAt:[...f.attempts.values()][0].expiresAt,
+    status:"expired",paymentStatus:"unpaid",subscriptionId:"sub_example",url:null});
+  const old=await f.service.ingestWebhook(proof(f,{id:"evt_older",type:"checkout.session.expired",status:"expired"}));
+  assert.equal((await f.service.processWebhook({eventId:old.eventId})).ok,true);assert.equal([...f.attempts.values()][0].status,"COMPLETE");
+});
+test("provider failure leaves durable event pending for a later replay", async () => {
+  const f=fixture();await f.service.createCheckout({requestKey});const receipt=await f.service.ingestWebhook(proof(f)), retrieve=f.provider.retrieveSession;
+  f.provider.retrieveSession=async()=>{throw Error("private provider failure");};
+  const failure=await f.service.processWebhook({eventId:receipt.eventId});assert.equal(failure.code,"UNAVAILABLE");assert.equal(JSON.stringify(failure).includes("private provider"),false);
+  assert.equal([...f.events.values()][0].status,"PENDING");f.provider.retrieveSession=retrieve;
+  assert.equal((await f.service.processWebhook({eventId:receipt.eventId})).ok,true);
+});
+test("unmapped customer's signed event cannot alter another shopper's attempt", async () => {
+  const f=fixture();await f.service.createCheckout({requestKey});const receipt=await f.service.ingestWebhook(proof(f,{customer:"cus_foreign"}));
+  await f.service.processWebhook({eventId:receipt.eventId});assert.equal([...f.events.values()][0].status,"IGNORED");assert.equal([...f.attempts.values()][0].status,"OPEN");
+});
+test("delayed expiry chooses its exact old session while another intent is pending", async () => {
+  const f=fixture(), first=await f.service.createCheckout({requestKey});
+  const old=f.attempts.get(first.attempt.id);old.status="EXPIRED";
+  f.provider.createSession=async()=>{throw Error("unknown new outcome");};
+  await f.service.createCheckout({requestKey:"60000000-0000-4000-8000-000000000002"});
+  const second=[...f.attempts.values()].find(r=>r.id!==old.id);assert.equal(second.status,"CREATING");
+  f.provider.retrieveSession=async input=>{assert.equal(input.attemptId,old.id);return {sessionId:old.providerSessionId,
+    customerId:config.customerId,expiresAt:old.expiresAt,status:"expired",paymentStatus:"unpaid",subscriptionId:null,url:null};};
+  const received=await f.service.ingestWebhook(proof(f,{type:"checkout.session.expired",status:"expired"}));
+  assert.equal((await f.service.processWebhook({eventId:received.eventId})).ok,true);
+  assert.equal(f.attempts.get(second.id).status,"CREATING");assert.equal([...f.events.values()][0].attemptId,old.id);
+});

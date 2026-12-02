@@ -8936,6 +8936,74 @@ model RewardShopper {
   claims     RewardClaim[]
   savedVouchers RewardSavedVoucher[]
   billingBinding RewardShopperBillingBinding?
+  stripeCustomerBinding RewardShopperStripeCustomerBinding?
+}
+
+// Test-mode Checkout authority only. It never replaces immutable payment-ledger
+// identity, creates a paid membership, or adopts a shopper by email/metadata.
+model RewardShopperStripeCustomerBinding {
+  id              String   @id @default(cuid())
+  shopperId       String   @unique
+  accountId       String   @db.VarChar(191)
+  customerId      String   @db.VarChar(191)
+  createdByUserId String   @db.VarChar(191)
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+
+  shopper  RewardShopper @relation(fields: [shopperId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  attempts RewardShopperStripeCheckoutAttempt[]
+
+  @@unique([id, shopperId], map: "RewardStripeCustomer_id_shopper_key")
+  @@unique([accountId, customerId], map: "RewardStripeCustomer_account_customer_key")
+}
+
+// Persist the exact intent before a provider call. Ambiguous outcomes remain
+// blocked for review; a browser return cannot change this state or membership.
+model RewardShopperStripeCheckoutAttempt {
+  id                String   @id @default(cuid())
+  bindingId         String
+  shopperId         String
+  requestKey        String   @db.VarChar(80)
+  priceId           String   @db.VarChar(191)
+  productId         String   @db.VarChar(191)
+  currency          String   @db.VarChar(3)
+  unitAmountMinor   Int
+  createdAt         DateTime @default(now()) @db.Timestamptz(3)
+  expiresAt         DateTime @db.Timestamptz(3)
+  providerSessionId String?  @unique @db.VarChar(191)
+  subscriptionId    String?  @unique @db.VarChar(191)
+  status            String   @default("CREATING") @db.VarChar(32)
+  paymentStatus     String?  @db.VarChar(32)
+  version           Int      @default(0)
+  updatedAt         DateTime @updatedAt @db.Timestamptz(3)
+
+  binding RewardShopperStripeCustomerBinding @relation(fields: [bindingId, shopperId], references: [id, shopperId], onDelete: Restrict, onUpdate: Restrict, map: "RewardStripeCheckout_binding_shopper_fkey")
+  events  RewardShopperStripeWebhookEvent[]
+
+  @@unique([bindingId, requestKey], map: "RewardStripeCheckout_binding_request_key")
+  @@index([bindingId, createdAt], map: "RewardStripeCheckout_binding_created_idx")
+}
+
+// Minimal signed envelope only; no raw provider/customer/card payload is kept.
+// SQL preserves identity and enforces account/customer scope when attached.
+model RewardShopperStripeWebhookEvent {
+  id                String    @id @default(cuid())
+  accountId         String    @db.VarChar(191)
+  eventId           String    @db.VarChar(191)
+  eventType         String    @db.VarChar(80)
+  objectId          String?   @db.VarChar(191)
+  customerId        String?   @db.VarChar(191)
+  payloadDigest     String    @db.VarChar(64)
+  providerCreatedAt DateTime  @db.Timestamptz(3)
+  receivedAt        DateTime  @default(now()) @db.Timestamptz(3)
+  status            String    @default("PENDING") @db.VarChar(32)
+  attemptId         String?
+  processedAt       DateTime? @db.Timestamptz(3)
+  reasonCode        String?   @db.VarChar(64)
+
+  attempt RewardShopperStripeCheckoutAttempt? @relation(fields: [attemptId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([accountId, eventId], map: "RewardStripeWebhook_account_event_key")
+  @@index([status, receivedAt], map: "RewardStripeWebhook_status_received_idx")
 }
 
 // Shopper membership money has its own immutable provider binding. It never

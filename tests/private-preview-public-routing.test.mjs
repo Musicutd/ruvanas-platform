@@ -16,6 +16,7 @@ import { requirePilotAdminAccess } from "../lib/retail-rewards/pilot-admin-acces
 import { requireRewardShopperAccess, hashShopperSessionToken, SHOPPER_COOKIE } from "../lib/retail-rewards/shopper-access.mjs";
 import { pilotPreviewOwnerContext } from "./fixtures/rewards-pilot-preview-admin.mjs";
 import { readPrivatePreviewRecoveryPolicy, privatePreviewRecoveryRoute } from "../lib/private-preview-account-recovery.mjs";
+import { readShopperStripeBillingPolicy, stripeBillingWebhookRequest, STRIPE_BILLING_WEBHOOK_PATH, STRIPE_BILLING_CHECKOUT_PATH, STRIPE_BILLING_STATUS_PATH, STRIPE_BILLING_OVERVIEW_PATH, STRIPE_BILLING_SHOPPER_PAGE } from "../lib/retail-rewards/shopper-stripe-billing-contracts.mjs";
 
 const source = await readFile(new URL("../middleware.js", import.meta.url), "utf8");
 const BASE_ENV = {
@@ -29,6 +30,38 @@ const BASE_ENV = {
   RUVANAS_PRIVATE_PREVIEW_ACCOUNT_RECOVERY_ACCOUNTS: undefined,
   RUVANAS_PRIVATE_PREVIEW_ACCOUNT_RECOVERY_EXPIRES_AT: undefined
 };
+
+const STRIPE_BILLING_ON = { RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true",
+  RUVANAS_RETAIL_REWARDS_SHOPPER_PAYMENT_LEDGER_ENABLED: "true", RUVANAS_RETAIL_REWARDS_STRIPE_BILLING_TEST_ENABLED: "true" };
+
+test("closed Stripe billing routes deny every role before any database lookup", async () => {
+  await withEnv({ ...STRIPE_BILLING_ON, RUVANAS_RETAIL_REWARDS_STRIPE_BILLING_TEST_ENABLED: "false" }, async () => {
+    const h = middlewareHarness({ lookupThrows: true });
+    for (const [path, method] of [[STRIPE_BILLING_CHECKOUT_PATH, "POST"], [STRIPE_BILLING_STATUS_PATH, "GET"], [STRIPE_BILLING_OVERVIEW_PATH, "GET"], [STRIPE_BILLING_WEBHOOK_PATH, "POST"]]) {
+      assert.equal((await h.run(request(path, { method, cookie: false }))).status, 403);
+    }
+    for (const method of ["GET", "HEAD", "POST"]) assert.equal((await h.run(request(STRIPE_BILLING_SHOPPER_PAGE, { method, cookie: false }))).status, 404);
+    assert.equal(h.loads, 0); assert.equal(h.lookups, 0);
+  });
+});
+
+test("Stripe webhook middleware exception is exact and preserves canonical host and action guards", async () => {
+  await withEnv(STRIPE_BILLING_ON, async () => {
+    const h = middlewareHarness({ lookupThrows: true });
+    const admitted = await h.run(request(STRIPE_BILLING_WEBHOOK_PATH, { method: "POST", cookie: false }));
+    assert.equal(admitted.headers.get("x-test-action"), "next"); assert.equal(h.loads, 0); assert.equal(h.lookups, 0);
+    assert.match(admitted.headers.get("Cache-Control"), /no-store/);
+    for (const [path, method, headers] of [[STRIPE_BILLING_WEBHOOK_PATH + "/extra", "POST", {}], [STRIPE_BILLING_WEBHOOK_PATH + "?a=1", "POST", {}],
+      [STRIPE_BILLING_WEBHOOK_PATH, "GET", {}], [STRIPE_BILLING_WEBHOOK_PATH, "POST", { "next-action": "test-action" }]]) {
+      const blocked = await h.run(request(path, { method, headers, cookie: false }));
+      assert.notEqual(blocked.headers.get("x-test-action"), "next"); assert.ok([401, 403].includes(blocked.status));
+    }
+    const foreign = await h.run(request(STRIPE_BILLING_WEBHOOK_PATH, { method: "POST", cookie: false, origin: "https://ruvanas-platform.onrender.com" }));
+    assert.equal(foreign.status, 403);
+    const checkout = await h.run(request(STRIPE_BILLING_CHECKOUT_PATH, { method: "POST", cookie: false }));
+    assert.notEqual(checkout.headers.get("x-test-action"), "next");
+  });
+});
 
 test("preparation uses ordinary owner routing while Rewards pilot mutation routes stay closed", async () => {
   await withEnv({ RUVANAS_RETAIL_REWARDS_ENABLED: "false", RUVANAS_RETAIL_REWARDS_PILOT_ADMIN_ENABLED: "false",
@@ -93,7 +126,7 @@ function middlewareHarness({ session = null, lookupThrows = false, deviceAllowed
     "isPrivatePreviewAdminSession", "isPrivatePreviewOwnerBootstrapSession", "loadPrisma", "crypto", "catalogueRequestSizePolicy",
     "retailTestPlayerBootstrapRequest", "retailTestPlayerDeviceRequest", "hashPlayerToken", "loadRetailTestPlayerByTokenHash", "isPrivatePreviewSubscriberTestingSession",
     "isPrivatePreviewOnlineDraftSession", "readPilotPreviewPolicy", "pilotPreviewRoute", "pilotPreviewBusinessIdentity", "pilotPreviewAdminIdentity", "requireRewardShopperAccess", "SHOPPER_COOKIE",
-    "readPrivatePreviewRecoveryPolicy", "privatePreviewRecoveryRoute"];
+    "readPrivatePreviewRecoveryPolicy", "privatePreviewRecoveryRoute", "readShopperStripeBillingPolicy", "stripeBillingWebhookRequest", "STRIPE_BILLING_WEBHOOK_PATH", "STRIPE_BILLING_CHECKOUT_PATH", "STRIPE_BILLING_STATUS_PATH", "STRIPE_BILLING_OVERVIEW_PATH", "STRIPE_BILLING_SHOPPER_PAGE"];
   const values = [TestResponse, publicRequestOrigin, privatePreviewTesterRequestAllowed,
     async () => { lookups += 1; if (lookupThrows) throw new Error("No public session query allowed"); return session; },
     "ruvanas_session", policy.readPrivatePreviewPolicy, policy.isPrivatePreviewPublicPath, policy.isPrivatePreviewRegistrationPath,
@@ -102,7 +135,7 @@ function middlewareHarness({ session = null, lookupThrows = false, deviceAllowed
     retailTestPlayerBootstrapRequest, retailTestPlayerDeviceRequest, hashPlayerToken, async () => deviceAllowed ? { subscriberTestStream: {} } : null,
     isPrivatePreviewSubscriberTestingSession, isPrivatePreviewOnlineDraftSession, readPilotPreviewPolicy, pilotPreviewRoute,
     pilotPreviewBusinessIdentity, pilotPreviewAdminIdentity, requireRewardShopperAccess, SHOPPER_COOKIE,
-    readPrivatePreviewRecoveryPolicy, privatePreviewRecoveryRoute];
+    readPrivatePreviewRecoveryPolicy, privatePreviewRecoveryRoute, readShopperStripeBillingPolicy, stripeBillingWebhookRequest, STRIPE_BILLING_WEBHOOK_PATH, STRIPE_BILLING_CHECKOUT_PATH, STRIPE_BILLING_STATUS_PATH, STRIPE_BILLING_OVERVIEW_PATH, STRIPE_BILLING_SHOPPER_PAGE];
   const run = new Function(...names, `${body}\nreturn middleware;`)(...values);
   return { run, get loads() { return loads; }, get lookups() { return lookups; } };
 }
