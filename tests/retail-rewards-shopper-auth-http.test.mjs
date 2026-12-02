@@ -52,6 +52,45 @@ test("session token is only HttpOnly secure cookie, fixed destination and no-sto
   assert.ok(!setCookie.includes("ruvanas_session=")); assert.match(r.headers.get("cache-control"), /no-store/);
   assert.equal(h.calls.find(call => call.kind === "acceptInvite").input.displayName, "Shopper");
 });
+
+test("Checkout-only sign-in and invitation acceptance select only the fixed payment page", async () => {
+  const enabled = { ...env, RUVANAS_RETAIL_REWARDS_SHOPPER_PAYMENT_LEDGER_ENABLED: "true",
+    RUVANAS_RETAIL_REWARDS_STRIPE_BILLING_TEST_ENABLED: "true", RUVANAS_RETAIL_REWARDS_CHECKOUT_ADMISSION_TEST_ENABLED: "true" };
+  for (const operation of ["login", "invitation"]) {
+    const h = harness({ env: enabled, loadService: async () => Object.fromEntries(["login", "acceptInvite"].map(name => [name, async () => ({
+      ok: true, checkoutOnly: true, next: "https://untrusted.invalid", rawSessionToken: token,
+      expiresAt: new Date(Date.now() + 3600_000), shopperId: "private-shopper", bindingId: "private-binding"
+    })])) });
+    const r = await h.api[operation](req(operation === "login" ? undefined : { token, password }));
+    assert.equal(r.status, 200); assert.deepEqual(await r.json(), { ok: true, next: "/rewards/subscription" });
+    assert.match(r.headers.get("set-cookie"), /HttpOnly; SameSite=Lax;/);
+  }
+  for (const flag of [undefined, "false", "TRUE", true]) {
+    const h = harness({ env: { ...enabled, RUVANAS_RETAIL_REWARDS_CHECKOUT_ADMISSION_TEST_ENABLED: flag },
+      loadService: async () => ({ login: async () => ({ ok: true, checkoutOnly: true,
+        rawSessionToken: token, expiresAt: new Date(Date.now() + 3600_000) }) }) });
+    const r = await h.api.login(req()); assert.equal(r.status, 403); assert.equal(r.headers.get("set-cookie"), null);
+  }
+  const mutable = { ...enabled };
+  const h = harness({ env: mutable, loadService: async () => ({ login: async () => {
+    mutable.RUVANAS_RETAIL_REWARDS_CHECKOUT_ADMISSION_TEST_ENABLED = "false";
+    return { ok: true, checkoutOnly: true, rawSessionToken: token, expiresAt: new Date(Date.now() + 3600_000) };
+  } }) });
+  const closed = await h.api.login(req()); assert.equal(closed.status, 403); assert.equal(closed.headers.get("set-cookie"), null);
+});
+
+test("browser input cannot request Checkout-only authority or choose a destination", async () => {
+  for (const extra of [{ checkoutOnly: true }, { next: "/rewards/subscription" }, { next: "https://foreign.invalid" }, { scope: "STRIPE_TEST_CHECKOUT" }]) {
+    const h = harness();
+    assert.equal((await h.api.login(req({ email: "shopper@example.invalid", password, ...extra }))).status, 400);
+    assert.equal(h.calls.some(call => call.kind === "load"), false);
+  }
+  for (const checkoutOnly of ["true", 1, null, {}, []]) {
+    const h = harness({ loadService: async () => ({ login: async () => ({ ok: true, checkoutOnly,
+      rawSessionToken: token, expiresAt: new Date(Date.now() + 3600_000) }) }) });
+    const r = await h.api.login(req()); assert.equal(r.status, 503); assert.equal(r.headers.get("set-cookie"), null);
+  }
+});
 test("logout revokes only dedicated cookie token and does not accept a browser-supplied identity", async () => {
   const h = harness(); assert.equal((await h.api.logout(req({ shopperId: "foreign" }))).status, 400);
   const r = await h.api.logout(req({})); assert.equal(r.status, 200); assert.match(r.headers.get("set-cookie"), /Max-Age=0/);

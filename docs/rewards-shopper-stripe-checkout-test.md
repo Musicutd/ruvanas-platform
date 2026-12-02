@@ -2,7 +2,7 @@
 
 ## Scope and default state
 
-This is a local, test-mode integration for an already invited, authenticated shopper with an active manual pilot membership. It adds server-owned customer mappings, durable Checkout attempts, a verified webhook inbox and a gated shopper test-payment screen. It does not activate a membership, write payment/refund ledger entries, calculate verified lifetime savings, open registration or change any encoder. There is no public customer-creation, binding or subscription-management endpoint.
+This is a local, test-mode integration for an already invited, authenticated shopper. Existing manual pilot members keep their current access. The separately gated [unpaid Checkout admission](rewards-shopper-checkout-admission.md) also permits explicitly prepared shoppers with no membership to reach only the payment screen. It adds server-owned customer mappings, durable Checkout attempts, a verified webhook inbox and a gated shopper test-payment screen. It does not activate a membership, write payment/refund ledger entries, calculate verified lifetime savings, open registration or change any encoder. There is no public customer-creation, binding or subscription-management endpoint.
 
 `RUVANAS_RETAIL_REWARDS_STRIPE_BILLING_TEST_ENABLED` defaults off. It also requires the existing Rewards, shopper and payment-ledger policy to be enabled. Missing or malformed configuration fails closed. With the flag off, the routes reject before database or provider work. Local test objects exercise enabled branches; the production configuration is not changed.
 
@@ -95,9 +95,9 @@ Unit and HTTP checks use synthetic provider replies and real signature verificat
 
 This does not claim a browser Checkout rehearsal against Stripe's sandbox. That still needs a separately approved test configuration, a prepared customer mapping and a signed destination pinned to the supported API version. Do not enable this on the live site as part of a code-only deployment.
 
-Before a paid shopper launch, complete the unpaid-user admission design; connect verified invoice/subscription/refund lifecycle evidence to the audited ledger and membership rules; handle cancellations, failed renewals, duplicates across billing cycles and reconciliation after missed deliveries; add a reviewed replay/alerting process; and run the complete sandbox journey. A successful return URL or Checkout event must never replace these checks.
+Before a paid shopper launch, finish private unpaid-applicant preparation and its sandbox rehearsal; connect verified invoice/subscription/refund lifecycle evidence to the audited ledger and membership rules; handle cancellations, failed renewals, duplicates across billing cycles and reconciliation after missed deliveries; add a reviewed replay/alerting process; and run the complete sandbox journey. A successful return URL or Checkout event must never replace these checks.
 
-The next access design should distinguish an authenticated, invited shopper's permission to enter Checkout from permission to browse, claim or redeem rewards. It must not remove the existing active-membership checks globally. Customer provisioning must remain server-owned; verified subscription/invoice evidence must establish paid access atomically and idempotently. No such entitlement transition is implemented or authorized by this local UI change.
+The local admission path distinguishes permission to enter Checkout from permission to browse, claim or redeem rewards. Existing active-membership guards remain unchanged. Customer provisioning remains server-owned; verified subscription/invoice evidence must establish paid access atomically and idempotently in a future change. No such entitlement transition is implemented by this local change.
 
 ## Primary references checked 30 November 2026
 

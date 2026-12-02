@@ -24,6 +24,7 @@ export default function ShopperAuthClient({ mode = "login", transport = defaultT
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [complete, setComplete] = useState(false);
+  const [destination, setDestination] = useState("/rewards");
   const inFlight = useRef(false);
   const controller = useRef(null);
   const mounted = useRef(true);
@@ -60,11 +61,15 @@ export default function ShopperAuthClient({ mode = "login", transport = defaultT
       const result = typeof response?.json === "function" ? await response.json() : response;
       if (!mounted.current) return;
       if (abort.signal.aborted) throw new Error("TIMEOUT");
-      // Never display arbitrary server text or a server-provided destination.
+      // Only these two fixed destinations are valid. Never follow an arbitrary
+      // redirect, query parameter or browser-supplied return address.
       if (result?.ok !== true || response?.ok === false) { setError(messages[result?.code] || unavailable); return; }
+      const next = result.next === undefined ? "/rewards" : result.next;
+      if (!["/rewards", "/rewards/subscription"].includes(next)) { setError(unavailable); return; }
+      setDestination(next);
       setComplete(true);
-      if (onSuccess) onSuccess({ next: "/rewards" });
-      else window.location.replace("/rewards");
+      if (onSuccess) onSuccess({ next });
+      else window.location.replace(next);
     } catch (problem) {
       if (mounted.current) setError(problem.name === "AbortError" || problem.message === "TIMEOUT" ? "The request took too long. Please try again." : unavailable);
     } finally {
@@ -79,7 +84,7 @@ export default function ShopperAuthClient({ mode = "login", transport = defaultT
     {previewOnly && <div className={styles.preview}><strong>LOCAL SHOPPER PREVIEW</strong> · Sample credentials only · Nothing is sent to Ruvanas</div>}
     <header className={styles.header}><div className={styles.headerInner}><a href="/rewards" className={styles.brand}><span>RUVANAS</span><strong>Rewards</strong></a><span className={styles.badge}>Shopper</span></div></header>
     <div className={styles.layout}>
-      <section className={styles.intro}><p className={styles.eyebrow}>YOUR PRIVATE SHOPPER ACCESS</p><h1>{invitation ? "An invitation to discover more." : "Welcome back."}</h1><p>{invitation ? "Accept your invitation, then explore shops and their offers in one place." : "Sign in to explore participating shops and compare their offers."}</p><div className={styles.steps}><span>Choose a category</span><b aria-hidden="true">→</b><span>Find a shop</span><b aria-hidden="true">→</b><span>Read the offers</span></div><aside className={styles.notice}><strong>Shopper access is separate</strong><p>Use your shopper credentials here. A business or administrator account does not sign you in to Rewards.</p></aside></section>
+      <section className={styles.intro}><p className={styles.eyebrow}>YOUR PRIVATE SHOPPER ACCESS</p><h1>{invitation ? "An invitation to discover more." : "Welcome back."}</h1><p>{invitation ? "Accept your invitation to see the next step for your shopper account." : "Sign in to see your shopper account’s available options."}</p><div className={styles.steps}><span>Choose a category</span><b aria-hidden="true">→</b><span>Find a shop</span><b aria-hidden="true">→</b><span>Read the offers</span></div><aside className={styles.notice}><strong>Shopper access is separate</strong><p>Use your shopper credentials here. A business or administrator account does not sign you in to Rewards.</p></aside></section>
       <section className={styles.card} aria-labelledby="shopper-auth-heading"><p className={styles.eyebrow}>{invitation ? "BY PRIVATE INVITATION" : "SHOPPER SIGN-IN"}</p><h2 id="shopper-auth-heading">{invitation ? "Accept your invitation" : "Sign in to Rewards"}</h2><p className={styles.cardLead}>{invitation ? "Use the code shared with you. Your invitation already identifies the email address for this shopper account." : "Already accepted your invitation? Enter your shopper email and password."}</p>
         <form onSubmit={submit} noValidate>
           {invitation ? <>
@@ -89,7 +94,7 @@ export default function ShopperAuthClient({ mode = "login", transport = defaultT
           <label className={styles.field}>{invitation ? "Create a password" : "Password"}<input name="password" type="password" autoComplete={invitation ? "new-password" : "current-password"} value={password} onChange={event => setPassword(event.target.value)} disabled={busy || complete} aria-describedby={invitation ? "password-help" : undefined} /></label>
           {invitation && <><p id="password-help" className={styles.help}>At least 15 characters, up to 72 UTF-8 bytes. A memorable phrase works well. Some characters use more than one byte.</p><label className={styles.field}>Confirm password<input name="confirmPassword" type="password" autoComplete="new-password" value={confirmation} onChange={event => setConfirmation(event.target.value)} disabled={busy || complete} /></label></>}
           {error && <p className={styles.error} ref={errorRef} role="alert" tabIndex={-1}>{error}</p>}
-          {complete && <p className={styles.success} role="status">Signed in. Opening Rewards…</p>}
+          {complete && <p className={styles.success} role="status">{destination === "/rewards/subscription" ? "Signed in. Opening test checkout…" : "Signed in. Opening Rewards…"}</p>}
           <button className={styles.submit} type="submit" disabled={busy || complete}>{busy ? "Please wait…" : invitation ? "Accept invitation and sign in" : "Sign in"}</button>
         </form>
         <p className={styles.switchLink}>{invitation ? <>Already accepted? <a href="/rewards/sign-in">Sign in</a></> : <>Have an invitation code? <a href="/rewards/accept-invitation">Accept your invitation</a></>}</p>

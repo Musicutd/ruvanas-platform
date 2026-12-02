@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import bcrypt from "bcryptjs";
 import { createShopperAuthService, hashShopperInvitationToken } from "../lib/retail-rewards/shopper-auth-service.mjs";
-import { hashShopperSessionToken } from "../lib/retail-rewards/shopper-access.mjs";
+import { hashShopperSessionToken, requireRewardShopperAccess } from "../lib/retail-rewards/shopper-access.mjs";
 import { pilotPreviewEnvironment } from "./fixtures/rewards-pilot-preview.mjs";
 
 const NOW = new Date("2026-11-14T12:00:00Z"), TOKEN = "cd".repeat(32), SECRET = "synthetic-shopper-auth-secret-at-least32";
@@ -27,7 +27,7 @@ function fixture({ active = false } = {}) {
       tokenHash: hashShopperInvitationToken(TOKEN, SECRET), authVersion: 1, createdAt: new Date("2026-11-14T11:00:00Z"),
       expiresAt: new Date("2026-11-15T11:00:00Z"), acceptedAt: null, revokedAt: null },
     credential: active ? { shopperId: "shopper-one", emailCanonical: "shopper@example.test", passwordHash: PASSWORD_HASH } : null,
-    enrollment: { shopperId: "shopper-one", organisationId: "org-one" }, sessions: []
+    enrollment: { shopperId: "shopper-one", organisationId: "org-one" }, sessions: [], binding: null
   };
   function client(current) {
     return {
@@ -38,20 +38,28 @@ function fixture({ active = false } = {}) {
         const sql = parts.join("?"); f.calls.push({ kind: "lock", sql }); const s = current();
         if (sql.includes('FROM "RewardShopper"')) return s.shopper?.id === values[0] ? [{ id: s.shopper.id }] : [];
         if (sql.includes('FROM "RewardShopperMembership"')) return s.membership?.shopperId === values[0] ? [{ id: s.membership.id }] : [];
+        if (sql.includes('FROM "RewardShopperStripeCustomerBinding"')) return s.binding?.id === values[0] && s.binding.shopperId === values[1] ? [{ id: s.binding.id }] : [];
         if (sql.includes('FROM "RewardShopperInvitation"')) return s.invitation?.id === values[0] && s.invitation.shopperId === values[1] ? [{ id: s.invitation.id }] : [];
         if (sql.includes('FROM "RewardShopperCredential"')) return s.credential?.shopperId === values[0] ? [{ shopperId: s.credential.shopperId }] : [];
         throw new Error("Unexpected table access.");
       },
       rewardShopper: {
-        async findUnique({ where, select: fields }) { f.calls.push({ kind: "shopper-read" }); return current().shopper?.id === where.id ? select(current().shopper, fields) : null; },
+        async findUnique({ where, select: fields }) { f.calls.push({ kind: "shopper-read" }); const s = current();
+          return s.shopper?.id === where.id ? select({ ...s.shopper, membership: s.membership, invitation: s.invitation,
+            credential: s.credential, stripeCustomerBinding: s.binding }, fields) : null; },
         async update({ where, data }) { assert.equal(where.id, current().shopper.id); Object.assign(current().shopper, data); f.calls.push({ kind: "shopper-write" }); }
       },
       rewardShopperMembership: { async findUnique({ where, select: fields }) {
         f.calls.push({ kind: "membership-read" }); return current().membership?.shopperId === where.shopperId ? select(current().membership, fields) : null;
       } },
+      rewardShopperStripeCustomerBinding: { async findUnique({ where, select: fields }) {
+        f.calls.push({ kind: "binding-read" }); const row = current().binding;
+        return row && (where.shopperId === row.shopperId || where.id === row.id) ? (fields ? select(row, fields) : clone(row)) : null;
+      } },
       rewardShopperInvitation: {
         async findUnique({ where, select: fields }) { f.calls.push({ kind: "invitation-read" });
-          return current().invitation?.tokenHash === where.tokenHash ? select(current().invitation, fields) : null; },
+          const row = current().invitation;
+          return row && (row.tokenHash === where.tokenHash || row.shopperId === where.shopperId) ? select(row, fields) : null; },
         async update({ where, data }) { assert.equal(where.id, current().invitation.id); Object.assign(current().invitation, data); f.calls.push({ kind: "invitation-write" }); }
       },
       rewardShopperCredential: {
@@ -65,7 +73,9 @@ function fixture({ active = false } = {}) {
           assert.equal(current().credential, null); current().credential = clone(data); }
       },
       rewardShopperSession: {
-        async create({ data }) { f.calls.push({ kind: "session-write" }); current().sessions.push({ id: `session-${current().sessions.length}`, revokedAt: null, ...clone(data) }); f.sessionCreated?.(); },
+        async findUnique({ where, select: fields }) { const s = current(), row = s.sessions.find(value => value.tokenHash === where.tokenHash);
+          return row ? select({ ...row, shopper: { ...s.shopper, membership: s.membership } }, fields) : null; },
+        async create({ data }) { f.calls.push({ kind: "session-write" }); current().sessions.push({ id: `session-${current().sessions.length}`, revokedAt: null, ...clone(data) }); f.sessionCreated?.(current()); },
         async updateMany({ where, data }) { f.calls.push({ kind: "session-revoke", where: clone(where) }); let count = 0;
           for (const session of current().sessions) if (session.tokenHash === where.tokenHash && session.revokedAt === null) { Object.assign(session, clone(data)); count++; }
           return { count }; }
@@ -261,5 +271,144 @@ test("pilot removal during hashing or before commit rolls back shopper access ra
     assert.equal((await f[operation]()).code, operation === "accept" ? "INVITATION_UNAVAILABLE" : "AUTH_FAILED");
     assert.equal(f.state.sessions.length, 0);
     if (operation === "accept") noActivation(f);
+  }
+});
+
+function unpaidFixture({ active = false } = {}) {
+  const f = fixture({ active });
+  Object.assign(f.env, { RUVANAS_RETAIL_REWARDS_SHOPPER_PAYMENT_LEDGER_ENABLED: "true",
+    RUVANAS_RETAIL_REWARDS_STRIPE_BILLING_TEST_ENABLED: "true",
+    RUVANAS_RETAIL_REWARDS_CHECKOUT_ADMISSION_TEST_ENABLED: "true",
+    RUVANAS_REWARDS_STRIPE_TEST_ACCOUNT_ID: "acct_Sandbox" });
+  f.state.membership = null;
+  f.state.binding = { id: "binding-one", shopperId: "shopper-one", accountId: "acct_Sandbox",
+    customerId: "cus_Prepared", createdByUserId: "operator-one", createdAt: new Date(NOW.getTime() - 3_600_000) };
+  if (active) f.state.invitation.acceptedAt = new Date(NOW.getTime() - 60_000);
+  return f;
+}
+
+test("a prepared unpaid invitation creates a Checkout-only session without granting coupon membership", async () => {
+  const f = unpaidFixture();
+  const bindingBefore = clone(f.state.binding), enrollmentBefore = clone(f.state.enrollment);
+  const result = await f.accept();
+  assert.equal(result.ok, true, JSON.stringify(result)); assert.equal(result.checkoutOnly, true);
+  assert.equal(result.expiresAt - NOW, 86400_000);
+  assert.equal(f.state.shopper.status, "ACTIVE"); assert.equal(f.state.invitation.acceptedAt.getTime(), NOW.getTime());
+  assert.equal(f.state.membership, null); assert.deepEqual(f.state.binding, bindingBefore); assert.deepEqual(f.state.enrollment, enrollmentBefore);
+  const couponAccess = await requireRewardShopperAccess({ db: f.db, env: f.env, token: result.rawSessionToken, clock: () => NOW });
+  assert.equal(couponAccess.ok, false); assert.equal(couponAccess.code, "FORBIDDEN");
+  assert.equal((await f.accept()).code, "INVITATION_UNAVAILABLE");
+  const locks = f.calls.filter(c => c.kind === "lock").map(c => c.sql);
+  assert.match(locks[0], /RewardShopper".*FOR UPDATE/);
+  assert.match(locks[1], /RewardShopperMembership.*FOR SHARE/);
+  assert.match(locks[2], /RewardShopperStripeCustomerBinding[\s\S]*FOR SHARE/);
+  assert.match(locks[3], /RewardShopperInvitation[\s\S]*FOR UPDATE/);
+});
+
+test("accepted unpaid shoppers can sign back into Checkout without acquiring coupon authority", async () => {
+  const f = unpaidFixture({ active: true }), before = clone(f.state);
+  const result = await f.login();
+  assert.equal(result.ok, true, JSON.stringify(result)); assert.equal(result.checkoutOnly, true);
+  assert.equal(result.expiresAt - NOW, 86400_000);
+  assert.equal(f.state.membership, null); assert.equal(f.state.sessions.length, 1);
+  assert.deepEqual({ ...f.state, sessions: [] }, before);
+  const access = await requireRewardShopperAccess({ db: f.db, env: f.env, token: result.rawSessionToken, clock: () => NOW });
+  assert.equal(access.ok, false); assert.equal(access.code, "FORBIDDEN");
+  const locks = f.calls.filter(c => c.kind === "lock").map(c => c.sql);
+  assert.match(locks[2], /RewardShopperStripeCustomerBinding[\s\S]*FOR SHARE/);
+  assert.match(locks[3], /RewardShopperInvitation[\s\S]*FOR SHARE/);
+  assert.match(locks[4], /RewardShopperCredential[\s\S]*FOR UPDATE/);
+});
+
+test("unpaid admission requires its explicit feature gates and prepared same-shopper sandbox binding", async () => {
+  const changes = [f => { delete f.env.RUVANAS_RETAIL_REWARDS_CHECKOUT_ADMISSION_TEST_ENABLED; },
+    f => { f.env.RUVANAS_RETAIL_REWARDS_CHECKOUT_ADMISSION_TEST_ENABLED = "false"; },
+    f => { f.env.RUVANAS_RETAIL_REWARDS_CHECKOUT_ADMISSION_TEST_ENABLED = "yes"; },
+    f => { f.env.RUVANAS_RETAIL_REWARDS_STRIPE_BILLING_TEST_ENABLED = "false"; },
+    f => { f.env.RUVANAS_RETAIL_REWARDS_SHOPPER_PAYMENT_LEDGER_ENABLED = "false"; },
+    f => { f.state.binding = null; }, f => { f.state.binding.shopperId = "other-shopper"; },
+    f => { f.state.binding.accountId = "acct_Other"; }];
+  for (const change of changes) {
+    const f = unpaidFixture(); change(f);
+    assert.equal((await f.accept()).code, "INVITATION_UNAVAILABLE"); noActivation(f);
+    const g = unpaidFixture({ active: true }); change(g);
+    assert.equal((await g.login()).code, "AUTH_FAILED"); assert.equal(g.state.sessions.length, 0);
+  }
+});
+
+test("existing invalid memberships never fall back to unpaid Checkout admission", async () => {
+  const changes = [m => { m.expiresAt = NOW; }, m => { m.startsAt = new Date(NOW.getTime() + 1000); },
+    m => { m.revokedAt = NOW; }, m => { m.status = "DISABLED"; }, m => { m.source = "PAID"; }];
+  for (const change of changes) for (const active of [false, true]) {
+    const f = unpaidFixture({ active }); f.state.membership = fixture().state.membership; change(f.state.membership);
+    assert.equal((await (active ? f.login() : f.accept())).code, active ? "AUTH_FAILED" : "INVITATION_UNAVAILABLE");
+    assert.equal(f.state.sessions.length, 0);
+    if (!active) noActivation(f);
+    assert.equal(f.calls.some(c => c.kind === "binding-read"), false);
+  }
+  const member = unpaidFixture({ active: true }); member.state.membership = fixture().state.membership;
+  const result = await member.login(); assert.equal(result.ok, true); assert.equal(result.checkoutOnly, undefined);
+});
+
+test("unpaid login requires the consumed matching invitation, not just a password or customer mapping", async () => {
+  const changes = [f => { f.state.invitation = null; }, f => { f.state.invitation.acceptedAt = null; },
+    f => { f.state.invitation.revokedAt = NOW; }, f => { f.state.invitation.authVersion++; },
+    f => { f.state.invitation.emailCanonical = "different@example.test"; },
+    f => { f.state.invitation.acceptedAt = new Date(NOW.getTime() + 1000); },
+    f => { f.state.shopper.status = "SUSPENDED"; }];
+  for (const change of changes) {
+    const f = unpaidFixture({ active: true }); change(f);
+    assert.equal((await f.login()).code, "AUTH_FAILED"); assert.equal(f.state.sessions.length, 0);
+  }
+});
+
+test("unpaid admission rolls back if billing configuration, invitation or eligibility changes before commit", async () => {
+  const changes = [f => { f.env.RUVANAS_RETAIL_REWARDS_CHECKOUT_ADMISSION_TEST_ENABLED = "false"; },
+    f => { f.env.RUVANAS_REWARDS_STRIPE_TEST_ACCOUNT_ID = "acct_Changed"; },
+    (f, s) => { s.binding = null; }, (f, s) => { s.binding.id = "binding-replaced"; },
+    (f, s) => { s.invitation.revokedAt = NOW; }, (f, s) => { s.invitation.authVersion++; },
+    (f, s) => { s.membership = fixture().state.membership; }];
+  for (const change of changes) for (const active of [false, true]) {
+    const f = unpaidFixture({ active }); f.sessionCreated = s => change(f, s);
+    assert.equal((await (active ? f.login() : f.accept())).code, active ? "AUTH_FAILED" : "INVITATION_UNAVAILABLE");
+    assert.equal(f.state.sessions.length, 0);
+    if (!active) noActivation(f);
+  }
+});
+
+test("unpaid private-preview admission still requires its enrolled pilot and rejects removal before commit", async () => {
+  for (const active of [false, true]) for (const late of [false, true]) {
+    const f = unpaidFixture({ active }); Object.assign(f.env, pilotPreviewEnvironment());
+    if (late) f.sessionCreated = () => { f.env.RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS = '["other-org"]'; };
+    else f.state.enrollment = { shopperId: "shopper-one", organisationId: "other-org" };
+    assert.equal((await (active ? f.login() : f.accept())).code, active ? "AUTH_FAILED" : "INVITATION_UNAVAILABLE");
+    assert.equal(f.state.sessions.length, 0);
+    if (!active) noActivation(f);
+  }
+});
+
+test("a committed membership missed by the transaction snapshot vetoes unpaid authentication without granting any authority", async () => {
+  for (const active of [false, true]) {
+    const f = unpaidFixture({ active }); let reads = 0;
+    // The transaction's cloned fixture remains membership-free. Only the root
+    // read sees the concurrent committed row, and it may deny, never authorize.
+    f.db.rewardShopperMembership.findUnique = async () => { reads++; return { id: "committed-membership" }; };
+    const result = await (active ? f.login() : f.accept());
+    assert.equal(result.code, active ? "AUTH_FAILED" : "INVITATION_UNAVAILABLE");
+    assert.equal(reads, 1); assert.equal(f.state.sessions.length, 0);
+    if (!active) noActivation(f);
+  }
+  const member = fixture({ active: true });
+  member.db.rewardShopperMembership.findUnique = async () => { throw new Error("Member authentication must use its normal transaction authority."); };
+  assert.equal((await member.login()).ok, true);
+});
+
+test("an unavailable fresh membership veto check fails closed for unpaid sessions", async () => {
+  for (const active of [false, true]) {
+    const f = unpaidFixture({ active });
+    f.db.rewardShopperMembership.findUnique = async () => { throw new Error("Synthetic unavailable check"); };
+    const result = await (active ? f.login() : f.accept());
+    assert.equal(result.code, active ? "AUTH_FAILED" : "INVITATION_UNAVAILABLE");
+    assert.equal(f.state.sessions.length, 0); if (!active) noActivation(f);
   }
 });

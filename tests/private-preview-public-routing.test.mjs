@@ -17,6 +17,8 @@ import { requireRewardShopperAccess, hashShopperSessionToken, SHOPPER_COOKIE } f
 import { pilotPreviewOwnerContext } from "./fixtures/rewards-pilot-preview-admin.mjs";
 import { readPrivatePreviewRecoveryPolicy, privatePreviewRecoveryRoute } from "../lib/private-preview-account-recovery.mjs";
 import { readShopperStripeBillingPolicy, stripeBillingWebhookRequest, STRIPE_BILLING_WEBHOOK_PATH, STRIPE_BILLING_CHECKOUT_PATH, STRIPE_BILLING_STATUS_PATH, STRIPE_BILLING_OVERVIEW_PATH, STRIPE_BILLING_SHOPPER_PAGE } from "../lib/retail-rewards/shopper-stripe-billing-contracts.mjs";
+import { shopperCheckoutAdmissionRoute } from "../lib/retail-rewards/shopper-checkout-routes.mjs";
+import { createShopperCheckoutAccess } from "../lib/retail-rewards/shopper-checkout-admission.mjs";
 
 const source = await readFile(new URL("../middleware.js", import.meta.url), "utf8");
 const BASE_ENV = {
@@ -104,7 +106,7 @@ class TestResponse extends Response {
   static json(body, init = {}) { return new TestResponse(JSON.stringify(body), init); }
 }
 
-function middlewareHarness({ session = null, lookupThrows = false, deviceAllowed = false, shopperDb = {} } = {}) {
+function middlewareHarness({ session = null, lookupThrows = false, deviceAllowed = false, shopperDb = {}, checkoutAccess = createShopperCheckoutAccess } = {}) {
   let loads = 0;
   let lookups = 0;
   // Execute the actual middleware body with only Next's response adapter and
@@ -112,11 +114,14 @@ function middlewareHarness({ session = null, lookupThrows = false, deviceAllowed
   // The explicit import replacement also detects changes to that test seam.
   const importStatement = 'const { prisma } = await import("@/lib/prisma");';
   const shopperImport = 'const { requireRewardShopperAccess, SHOPPER_COOKIE } = await import("@/lib/retail-rewards/shopper-access.mjs");';
+  const checkoutImport = 'const { createShopperCheckoutAccess } = await import("@/lib/retail-rewards/shopper-checkout-admission.mjs");';
   assert.equal(source.split(importStatement).length, 3, "Preview and Rewards pilot authentication each load Prisma lazily");
   assert.equal(source.split(shopperImport).length, 2, "Shopper pilot authentication has one reviewed import seam");
+  assert.equal(source.split(checkoutImport).length, 2, "Checkout-only authentication has one exact-route import seam");
   const body = source.replace(/^import [^\n]+;\r?\n/gm, "")
     .replaceAll(importStatement, "const prisma = await loadPrisma();")
     .replace(shopperImport, "")
+    .replace(checkoutImport, "")
     .replace('const { prisma: deviceDb } = await import("@/lib/prisma");', "const deviceDb = {};")
     .replace('const { loadRetailTestPlayerByTokenHash } = await import("@/lib/retail-test-player-access.mjs");', "")
     .replace("export async function middleware", "async function middleware")
@@ -126,7 +131,7 @@ function middlewareHarness({ session = null, lookupThrows = false, deviceAllowed
     "isPrivatePreviewAdminSession", "isPrivatePreviewOwnerBootstrapSession", "loadPrisma", "crypto", "catalogueRequestSizePolicy",
     "retailTestPlayerBootstrapRequest", "retailTestPlayerDeviceRequest", "hashPlayerToken", "loadRetailTestPlayerByTokenHash", "isPrivatePreviewSubscriberTestingSession",
     "isPrivatePreviewOnlineDraftSession", "readPilotPreviewPolicy", "pilotPreviewRoute", "pilotPreviewBusinessIdentity", "pilotPreviewAdminIdentity", "requireRewardShopperAccess", "SHOPPER_COOKIE",
-    "readPrivatePreviewRecoveryPolicy", "privatePreviewRecoveryRoute", "readShopperStripeBillingPolicy", "stripeBillingWebhookRequest", "STRIPE_BILLING_WEBHOOK_PATH", "STRIPE_BILLING_CHECKOUT_PATH", "STRIPE_BILLING_STATUS_PATH", "STRIPE_BILLING_OVERVIEW_PATH", "STRIPE_BILLING_SHOPPER_PAGE"];
+    "readPrivatePreviewRecoveryPolicy", "privatePreviewRecoveryRoute", "readShopperStripeBillingPolicy", "stripeBillingWebhookRequest", "STRIPE_BILLING_WEBHOOK_PATH", "STRIPE_BILLING_CHECKOUT_PATH", "STRIPE_BILLING_STATUS_PATH", "STRIPE_BILLING_OVERVIEW_PATH", "STRIPE_BILLING_SHOPPER_PAGE", "shopperCheckoutAdmissionRoute", "createShopperCheckoutAccess"];
   const values = [TestResponse, publicRequestOrigin, privatePreviewTesterRequestAllowed,
     async () => { lookups += 1; if (lookupThrows) throw new Error("No public session query allowed"); return session; },
     "ruvanas_session", policy.readPrivatePreviewPolicy, policy.isPrivatePreviewPublicPath, policy.isPrivatePreviewRegistrationPath,
@@ -135,7 +140,7 @@ function middlewareHarness({ session = null, lookupThrows = false, deviceAllowed
     retailTestPlayerBootstrapRequest, retailTestPlayerDeviceRequest, hashPlayerToken, async () => deviceAllowed ? { subscriberTestStream: {} } : null,
     isPrivatePreviewSubscriberTestingSession, isPrivatePreviewOnlineDraftSession, readPilotPreviewPolicy, pilotPreviewRoute,
     pilotPreviewBusinessIdentity, pilotPreviewAdminIdentity, requireRewardShopperAccess, SHOPPER_COOKIE,
-    readPrivatePreviewRecoveryPolicy, privatePreviewRecoveryRoute, readShopperStripeBillingPolicy, stripeBillingWebhookRequest, STRIPE_BILLING_WEBHOOK_PATH, STRIPE_BILLING_CHECKOUT_PATH, STRIPE_BILLING_STATUS_PATH, STRIPE_BILLING_OVERVIEW_PATH, STRIPE_BILLING_SHOPPER_PAGE];
+    readPrivatePreviewRecoveryPolicy, privatePreviewRecoveryRoute, readShopperStripeBillingPolicy, stripeBillingWebhookRequest, STRIPE_BILLING_WEBHOOK_PATH, STRIPE_BILLING_CHECKOUT_PATH, STRIPE_BILLING_STATUS_PATH, STRIPE_BILLING_OVERVIEW_PATH, STRIPE_BILLING_SHOPPER_PAGE, shopperCheckoutAdmissionRoute, checkoutAccess];
   const run = new Function(...names, `${body}\nreturn middleware;`)(...values);
   return { run, get loads() { return loads; }, get lookups() { return lookups; } };
 }
@@ -251,6 +256,110 @@ function middlewareShopperFixture() {
   } } };
   return { row, db, reads };
 }
+
+test("Checkout-only admission is confined to five exact method/path pairs", async () => {
+  const allowed = [[STRIPE_BILLING_CHECKOUT_PATH, "POST"], [STRIPE_BILLING_STATUS_PATH, "GET"],
+    [STRIPE_BILLING_OVERVIEW_PATH, "GET"], [STRIPE_BILLING_SHOPPER_PAGE, "GET"], [STRIPE_BILLING_SHOPPER_PAGE, "HEAD"]];
+  for (const [path, method] of allowed) {
+    assert.equal(shopperCheckoutAdmissionRoute(path, method), true);
+    assert.equal(shopperCheckoutAdmissionRoute(path, method, true), false);
+    for (const suffix of ["/", "/extra", "%2f", "?next=/rewards", "\\other"]) {
+      assert.equal(shopperCheckoutAdmissionRoute(path + suffix, method), false);
+    }
+  }
+  for (const path of [STRIPE_BILLING_CHECKOUT_PATH, STRIPE_BILLING_STATUS_PATH, STRIPE_BILLING_OVERVIEW_PATH,
+    STRIPE_BILLING_SHOPPER_PAGE, STRIPE_BILLING_WEBHOOK_PATH, "/rewards", "/rewards/wallet", "/api/rewards/claims", "/api/rewards/savings"]) {
+    for (const method of ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
+      assert.equal(shopperCheckoutAdmissionRoute(path, method), allowed.some(([p, m]) => path === p && method === m), `${method} ${path}`);
+    }
+  }
+  await withEnv({ ...SHOPPER_PILOT_ENV, ...STRIPE_BILLING_ON }, async () => {
+    const fixture = middlewareShopperFixture(); fixture.row.shopper.membership = null;
+    let checkoutLoads = 0;
+    const checkoutAccess = ({ db, env, shopperToken }) => ({ loadShopper: async () => {
+      checkoutLoads++; assert.equal(db, fixture.db); assert.equal(env, process.env);
+      return shopperToken === "b".repeat(64) ? { ok: true, shopperId: "shopper-one", sessionId: "shopper-session-one",
+        scope: "STRIPE_TEST_CHECKOUT", bindingId: "binding-one", invitationId: "invitation-one" } : { ok: false };
+    } });
+    const h = middlewareHarness({ shopperDb: fixture.db, checkoutAccess });
+    for (const [path, method] of allowed) {
+      const response = await h.run(request(path, { method, cookie: false, shopperCookie: true,
+        headers: { origin: "https://www.ruvanas.com" } }));
+      assert.equal(response.headers.get("x-test-action"), "next", `${method} ${path}`);
+      assert.match(response.headers.get("cache-control"), /no-store/);
+    }
+    assert.equal(checkoutLoads, allowed.length);
+    // The test double admits Checkout, but the real voucher guard still denies
+    // the same no-membership session. It cannot inherit that Checkout authority.
+    for (const [path, method] of [["/rewards", "GET"], ["/rewards/wallet", "GET"], ["/rewards/savings", "GET"],
+      ["/api/rewards/discovery/shops", "GET"], ["/api/rewards/claims", "GET"], ["/api/rewards/claims", "POST"],
+      ["/api/rewards/claims/claim-own/credential", "POST"], ["/api/rewards/saved-wallet", "GET"],
+      ["/api/rewards/saved-wallet", "POST"], ["/api/rewards/saved-wallet/saved-own", "DELETE"],
+      ["/api/rewards/savings", "GET"], ["/api/retail-rewards/checkout/redeem", "POST"]]) {
+      const response = await h.run(request(path, { method, cookie: false, shopperCookie: true,
+        headers: { origin: "https://www.ruvanas.com" } }));
+      assert.notEqual(response.headers.get("x-test-action"), "next", `${method} ${path}`);
+    }
+    assert.equal(checkoutLoads, allowed.length, "No coupon, wallet, savings or cashier route borrows Checkout access");
+    for (const [path, method, headers] of [[STRIPE_BILLING_CHECKOUT_PATH, "GET", {}], [STRIPE_BILLING_STATUS_PATH, "POST", {}],
+      [STRIPE_BILLING_OVERVIEW_PATH, "HEAD", {}], [STRIPE_BILLING_SHOPPER_PAGE, "POST", {}],
+      [STRIPE_BILLING_CHECKOUT_PATH, "POST", { "next-action": "unreviewed" }],
+      [STRIPE_BILLING_CHECKOUT_PATH + "/extra", "POST", {}]]) {
+      const response = await h.run(request(path, { method, cookie: false, shopperCookie: true,
+        headers: { origin: "https://www.ruvanas.com", ...headers } }));
+      assert.notEqual(response.headers.get("x-test-action"), "next", `${method} ${path}`);
+    }
+    assert.equal(checkoutLoads, allowed.length);
+    const crossOrigin = await h.run(request(STRIPE_BILLING_CHECKOUT_PATH, { method: "POST", cookie: false,
+      shopperCookie: true, headers: { origin: "https://foreign.invalid" } }));
+    assert.equal(crossOrigin.status, 403, "Checkout admission does not bypass browser Origin enforcement");
+    assert.equal((await h.run(request("/register", { cookie: false, shopperCookie: true }))).status, 404);
+    assert.equal((await h.run(request("/api/auth/register", { method: "POST", cookie: false, shopperCookie: true }))).status, 403);
+  });
+});
+
+test("real Checkout admission reaches the payment page without creating coupon entitlement", async () => {
+  const enabled = { ...SHOPPER_PILOT_ENV, ...STRIPE_BILLING_ON,
+    RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED: "true", RUVANAS_RETAIL_REWARDS_CHECKOUT_ADMISSION_TEST_ENABLED: "true",
+    RUVANAS_REWARDS_STRIPE_TEST_ACCOUNT_ID: "acct_Sandbox" };
+  await withEnv(enabled, async () => {
+    const now = new Date(), before = new Date(now.getTime() - 3_600_000), accepted = new Date(now.getTime() - 1_800_000),
+      after = new Date(now.getTime() + 3_600_000);
+    const shopper = { id: "shopper-one", status: "ACTIVE", authVersion: 1, membership: null,
+      stripeCustomerBinding: { id: "binding-one", shopperId: "shopper-one", accountId: "acct_Sandbox", customerId: "cus_Synthetic",
+        createdByUserId: "operator-one", createdAt: before },
+      invitation: { id: "invitation-one", shopperId: "shopper-one", emailCanonical: "shopper@example.invalid",
+        authVersion: 1, createdAt: before, expiresAt: after, acceptedAt: accepted, revokedAt: null },
+      credential: { shopperId: "shopper-one", emailCanonical: "shopper@example.invalid" } };
+    const session = { id: "shopper-session-one", shopperId: shopper.id, authVersion: 1, createdAt: accepted,
+      expiresAt: after, revokedAt: null, tokenHash: hashShopperSessionToken("b".repeat(64), enabled.SESSION_SECRET), shopper };
+    const select = (row, fields) => row === null ? null : Object.fromEntries(Object.entries(fields)
+      .map(([key, value]) => [key, value === true ? structuredClone(row[key]) : select(row[key], value.select)]));
+    const db = { rewardShopperSession: { findUnique: async ({ where, select: fields }) =>
+      where.tokenHash === session.tokenHash ? select(session, fields) : null },
+    rewardShopper: { findUnique: async ({ where, select: fields }) => where.id === shopper.id ? select(shopper, fields) : null },
+    rewardPilotShopperEnrollment: { findUnique: async () => ({ shopperId: shopper.id, organisationId: "org-one" }) } };
+    const h = middlewareHarness({ shopperDb: db, lookupThrows: true });
+    for (const [path, method] of [[STRIPE_BILLING_SHOPPER_PAGE, "GET"], [STRIPE_BILLING_OVERVIEW_PATH, "GET"],
+      [STRIPE_BILLING_CHECKOUT_PATH, "POST"], [STRIPE_BILLING_STATUS_PATH + "?attemptId=own-attempt", "GET"]]) {
+      const response = await h.run(request(path, { method, cookie: false, shopperCookie: true,
+        headers: { origin: "https://www.ruvanas.com" } }));
+      assert.equal(response.headers.get("x-test-action"), "next", `${method} ${path}`);
+    }
+    assert.equal((await h.run(request("/api/rewards/claims", { cookie: false, shopperCookie: true }))).status, 401);
+    assert.equal(shopper.membership, null);
+    shopper.invitation.revokedAt = now;
+    assert.equal((await h.run(request(STRIPE_BILLING_OVERVIEW_PATH, { cookie: false, shopperCookie: true }))).status, 401);
+    shopper.invitation.revokedAt = null;
+    for (const flag of ["RUVANAS_RETAIL_REWARDS_CHECKOUT_ADMISSION_TEST_ENABLED", "RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED"]) {
+      process.env[flag] = "false";
+      const response = await h.run(request(STRIPE_BILLING_SHOPPER_PAGE, { cookie: false, shopperCookie: true }));
+      assert.equal(response.status, 307); assert.equal(new URL(response.headers.get("location")).pathname, "/rewards/sign-in");
+      process.env[flag] = "true";
+    }
+    assert.equal(h.lookups, 0, "Checkout authority cannot borrow a business or owner session");
+  });
+});
 
 test("actual middleware admits location search and paging with only a current pilot shopper session", async () => {
   await withEnv(SHOPPER_PILOT_ENV, async () => {
