@@ -65,14 +65,14 @@ test("sandbox Checkout CI requires its explicit marker and the existing owned wa
   }
 });
 
-test("CI selects all seven opt-in PostgreSQL suites and fails closed before connection when ownership is absent", async () => {
+test("CI selects payment, admission and membership PostgreSQL suites and fails closed before connection when ownership is absent", async () => {
   const env = {};
   for (const key of ["SystemRoot", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "PATH", "Path", "PATHEXT"]) if (process.env[key] !== undefined) env[key] = process.env[key];
   Object.assign(env, { RUVANAS_REWARDS_CI_TEST: "1", RUVANAS_STRIPE_BILLING_DATABASE_TEST: "1", RUN_DATABASE_TESTS: "0", NO_COLOR: "1" });
   let run;
-  try { await promisify(execFile)(process.execPath, ["--test", "--test-concurrency=1", "--test-name-pattern", "^PostgreSQL16", "tests/retail-rewards-saved-wallet-database.test.mjs", "tests/retail-rewards-savings-database.test.mjs", "tests/retail-rewards-shopper-payment-database.test.mjs", "tests/retail-rewards-shopper-stripe-database.test.mjs", "tests/retail-rewards-shopper-stripe-reconciliation-database.test.mjs", "tests/retail-rewards-shopper-stripe-billing-database.test.mjs", "tests/retail-rewards-boundaries-http-database.test.mjs"], { cwd: repo, env, windowsHide: true, timeout: 30000 }); }
+  try { await promisify(execFile)(process.execPath, ["--test", "--test-concurrency=1", "--test-name-pattern", "^PostgreSQL16", "tests/retail-rewards-saved-wallet-database.test.mjs", "tests/retail-rewards-savings-database.test.mjs", "tests/retail-rewards-shopper-payment-database.test.mjs", "tests/retail-rewards-shopper-stripe-database.test.mjs", "tests/retail-rewards-shopper-stripe-reconciliation-database.test.mjs", "tests/retail-rewards-shopper-stripe-billing-database.test.mjs", "tests/retail-rewards-shopper-checkout-admission-database.test.mjs", "tests/retail-rewards-shopper-stripe-membership-database.test.mjs", "tests/retail-rewards-boundaries-http-database.test.mjs"], { cwd: repo, env, windowsHide: true, timeout: 90000 }); }
   catch (error) { run = error; }
-  assert.equal(run?.code, 1, "All eight actual DB cases across seven suites must be selected, not silently skipped");
+  assert.equal(run?.code, 1, "All ten actual DB cases across nine suites must be selected, not silently skipped");
   assert.match(run.stdout, /not ok \d+ - PostgreSQL16 saved wallet/);
   assert.match(run.stdout, /not ok \d+ - PostgreSQL16 shopper savings/);
   assert.match(run.stdout, /not ok \d+ - PostgreSQL16 shopper payment ledger/);
@@ -81,7 +81,9 @@ test("CI selects all seven opt-in PostgreSQL suites and fails closed before conn
   assert.match(run.stdout, /not ok \d+ - PostgreSQL16 atomic Stripe history/);
   assert.match(run.stdout, /not ok \d+ - PostgreSQL16 durable Checkout/);
   assert.match(run.stdout, /not ok \d+ - PostgreSQL16 sandbox Checkout/);
-  assert.match(run.stdout, /# fail 8/);
+  assert.match(run.stdout, /not ok \d+ - PostgreSQL16 invited unpaid shopper/);
+  assert.match(run.stdout, /not ok \d+ - PostgreSQL16 Stripe membership lifecycle/);
+  assert.match(run.stdout, /# fail 10/);
   assert.doesNotMatch(run.stdout, /# SKIP Requires the owned/);
 });
 
@@ -89,8 +91,8 @@ test("existing wallet CI job runs usage, saved favourites, savings, payments, St
   const yaml = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
   const job = yaml.split("  rewards-wallet-database:")[1]?.split(/\r?\n  [A-Za-z0-9_-]+:\r?\n/)[0];
   assert.ok(job);
-  const files = [...job.matchAll(/run: node --test --test-concurrency=1 (tests\/[^\s]+)/g)].map(match => match[1]);
-  assert.deepEqual(files, ["tests/retail-rewards-wallet-usage-database.test.mjs", "tests/retail-rewards-saved-wallet-database.test.mjs", "tests/retail-rewards-savings-database.test.mjs", "tests/retail-rewards-shopper-payment-database.test.mjs", "tests/retail-rewards-shopper-stripe-database.test.mjs", "tests/retail-rewards-shopper-stripe-reconciliation-database.test.mjs", "tests/retail-rewards-shopper-stripe-billing-database.test.mjs", "tests/retail-rewards-boundaries-http-database.test.mjs"]);
+  const files = [...job.matchAll(/run: node --test --test-concurrency=1 ([^\r\n]+)/g)].flatMap(match => match[1].trim().split(/\s+/));
+  assert.deepEqual(files, ["tests/retail-rewards-wallet-usage-database.test.mjs", "tests/retail-rewards-saved-wallet-database.test.mjs", "tests/retail-rewards-savings-database.test.mjs", "tests/retail-rewards-shopper-payment-database.test.mjs", "tests/retail-rewards-shopper-stripe-database.test.mjs", "tests/retail-rewards-shopper-stripe-reconciliation-database.test.mjs", "tests/retail-rewards-shopper-stripe-billing-database.test.mjs", "tests/retail-rewards-shopper-checkout-admission-database.test.mjs", "tests/retail-rewards-shopper-stripe-membership-database.test.mjs", "tests/retail-rewards-boundaries-http-database.test.mjs"]);
   assert.equal((job.match(/image: postgres:16/g) || []).length, 1);
   assert.match(job, /RUN_DATABASE_TESTS: "1"/);
   assert.match(job, /RUVANAS_REWARDS_CI_TEST: "1"/);

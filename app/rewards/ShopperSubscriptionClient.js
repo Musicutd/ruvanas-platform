@@ -17,7 +17,7 @@ const errorMessage = code => ({
 const statusCopy = {
   CREATING: { label: "Being prepared", title: "Continue your test checkout", text: "Continue to retry the same checkout. You don’t need to start another one.", action: "Continue test checkout" },
   OPEN: { label: "Ready to continue", title: "Your test checkout is ready", text: "Continue with the checkout you already started.", action: "Continue test checkout" },
-  COMPLETE: { label: "Checkout completed", title: "Your test checkout completed", text: "Your membership access and savings have not changed. This test does not activate a paid subscription." },
+  COMPLETE: { label: "Checkout completed", title: "Your test checkout completed", text: "Membership access is verified separately from Checkout. Return to your account to check your access. This test does not create a live paid subscription." },
   EXPIRED: { label: "Checkout expired", title: "Ready for a fresh test?", text: "The previous checkout has expired. You can start a new test checkout.", action: "Start a new test checkout" },
   REVIEW_REQUIRED: { label: "Needs a check", title: "We need to check this checkout", text: "Please contact Ruvanas support before trying another checkout. Your saved checkout is kept for review." }
 };
@@ -99,7 +99,7 @@ export default function ShopperSubscriptionClient({ initialData = null, returnKi
             {state.action === "checkout" || state.action === "redirect" ? working : copy.action}<ShopperIcon name="arrow" width="18" height="18" />
           </button>}
           {attempt?.status === "COMPLETE" && <a className={styles.primary} href="/rewards">Back to Rewards<ShopperIcon name="arrow" width="18" height="18" /></a>}
-          <p className={styles.accessNote}>This test does not activate paid access.</p>
+          <p className={styles.accessNote}>Test membership access requires a separately verified payment.</p>
         </section>
       </div>}
 
@@ -113,7 +113,7 @@ export default function ShopperSubscriptionClient({ initialData = null, returnKi
       <section className={styles.help} aria-labelledby="checkout-help-heading">
         <h2 id="checkout-help-heading">What happens next?</h2>
         <ol><li><span>1</span><div><strong>Open test checkout</strong><p>Continue securely on Stripe using test payment details.</p></div></li><li><span>2</span><div><strong>Come back here</strong><p>Refresh your saved status when you return.</p></div></li></ol>
-        <p>There are no real charges in this test. Your membership access and savings will not change.</p>
+        <p>There are no real charges in this test. A Checkout confirmation alone does not grant membership or change your savings.</p>
       </section>
       <footer className={styles.footer}><span>Ruvanas Rewards</span><a href="/rewards/savings">My savings<ShopperIcon name="arrow" width="15" height="15" /></a></footer>
     </div>

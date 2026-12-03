@@ -6,6 +6,7 @@ import { safeCheckoutResult } from "../lib/retail-rewards/checkout-dtos.mjs";
 
 import { fixture, clone, ENV, ACCESS, NOW, SECRET, CODE } from "./fixtures/rewards-checkout.mjs";
 import { pilotPreviewEnvironment } from "./fixtures/rewards-pilot-preview.mjs";
+import { STRIPE_MEMBER_ENV, stripeMemberRecords } from "./fixtures/rewards-stripe-membership-access.mjs";
 
 test("checkout token hashes are domain separated and never accept IDs or malformed codes", () => {
   const hash = hashRewardCheckoutToken(CODE, SECRET);
@@ -168,5 +169,73 @@ test("same-tenant reversals restore net offer, shopper and daily allowance but k
     assert.equal(result.ok, kind === "net", JSON.stringify(result));
     if (kind !== "net") assert.equal(result.code, "LIMIT_REACHED");
     assert.equal(f.data.receipts.length, kind === "net" ? 2 : 1);
+  }
+});
+
+function paidCheckoutFixture() {
+  const f = fixture(); Object.assign(f.env, STRIPE_MEMBER_ENV);
+  const membership = f.data.shoppers[0].membership; membership.source = "STRIPE_TEST";
+  const records = stripeMemberRecords(membership, NOW);
+  f.data.stripeMemberships.push(records.state); f.data.stripeBindings.push(records.binding); f.data.stripeAttempts.push(records.attempt);
+  return f;
+}
+
+test("cashier redemption accepts only an existing Stripe member's verified paid period", async () => {
+  const f = paidCheckoutFixture();
+  assert.equal((await f.service.validate({ token: CODE, locationId: "shop-one" })).ok, true);
+  const result = await f.service.redeem(f.input); assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(f.data.receipts.length, 1); assert.equal(result.receipt.discountMinor, 500);
+});
+
+test("issued coupons cannot outlive Stripe cancellation, proof removal or payment-policy shutdown", async () => {
+  for (const change of [f => { f.data.stripeMemberships[0].status = "canceled"; },
+    f => { f.data.stripeMemberships[0].endedAt = NOW; }, f => { f.data.stripeMemberships = []; },
+    f => { f.data.stripeAttempts[0].subscriptionId = "sub_Foreign"; },
+    f => { f.env.RUVANAS_RETAIL_REWARDS_STRIPE_MEMBERSHIP_TEST_ENABLED = "false"; },
+    f => { f.data.stripeMemberships[0].paidThrough = NOW; }]) {
+    const f = paidCheckoutFixture();
+    assert.equal((await f.service.validate({ token: CODE, locationId: "shop-one" })).ok, true);
+    f.beforeTransaction = () => change(f);
+    assert.equal((await f.service.redeem(f.input)).code, "CLAIM_UNAVAILABLE"); assert.equal(f.data.receipts.length, 0);
+  }
+});
+
+test("Stripe member code creation is refused after paid authority is disabled", async () => {
+  const f = paidCheckoutFixture(); assert.equal((await f.service.credential("claim-one")).ok, true);
+  const previous = clone(f.data.tokens);
+  f.env.RUVANAS_RETAIL_REWARDS_STRIPE_MEMBERSHIP_TEST_ENABLED = "false";
+  assert.equal((await f.service.credential("claim-one")).code, "CLAIM_UNAVAILABLE"); assert.deepEqual(f.data.tokens, previous);
+});
+
+test("final issued-coupon reads cannot commit a receipt or rotated code after authority changes", async () => {
+  const changes = [
+    ["membership gate", f => { f.env.RUVANAS_RETAIL_REWARDS_STRIPE_MEMBERSHIP_TEST_ENABLED = "false"; }, "CLAIM_UNAVAILABLE"],
+    ["paid plan", f => { f.env.RUVANAS_REWARDS_STRIPE_TEST_PRICE_ID = "price_Changed"; }, "CLAIM_UNAVAILABLE"],
+    ["pilot scope", f => { f.env.RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS = '[]'; }, "CLAIM_UNAVAILABLE"],
+    ["checkout gate", f => { f.env.RUVANAS_RETAIL_REWARDS_CHECKOUT_ENABLED = "false"; }, "FEATURE_DISABLED"],
+    ["token secret", f => { f.env.SESSION_SECRET = "synthetic-rotated-checkout-secret-long"; }, "UNAVAILABLE"],
+    ["token expiry", f => { f.now = new Date(NOW.getTime() + 300_000); }, "CLAIM_EXPIRED"]
+  ];
+  for (const operation of ["redeem", "credential"]) for (const [label, change, code] of changes) {
+    const f = paidCheckoutFixture(); Object.assign(f.env, pilotPreviewEnvironment());
+    const before = clone(f.data), transaction = f.db.$transaction;
+    let triggered = false;
+    f.db.$transaction = (run, options) => transaction(async tx => {
+      const read = tx.rewardOffer.findFirst.bind(tx.rewardOffer);
+      tx.rewardOffer.findFirst = async args => {
+        const row = await read(args);
+        // The policy changes inside the last awaited eligibility read, after
+        // the transaction has already written its receipt or replacement code.
+        if (f.calls.some(c => c[0] === (operation === "redeem" ? "receipts" : "tokens") && c[1] === "write")) {
+          triggered = true; change(f);
+        }
+        return row;
+      };
+      return run(tx);
+    }, options);
+    const result = await (operation === "redeem" ? f.service.redeem(f.input) : f.service.credential("claim-one"));
+    assert.equal(triggered, true, `${operation}: ${label} must reach the final awaited read`);
+    assert.equal(result.code, code, `${operation}: ${label}`);
+    assert.deepEqual(f.data, before, `${operation}: ${label} must roll back every write`);
   }
 });

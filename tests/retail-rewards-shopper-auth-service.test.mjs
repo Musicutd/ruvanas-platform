@@ -5,6 +5,7 @@ import bcrypt from "bcryptjs";
 import { createShopperAuthService, hashShopperInvitationToken } from "../lib/retail-rewards/shopper-auth-service.mjs";
 import { hashShopperSessionToken, requireRewardShopperAccess } from "../lib/retail-rewards/shopper-access.mjs";
 import { pilotPreviewEnvironment } from "./fixtures/rewards-pilot-preview.mjs";
+import { STRIPE_MEMBER_ENV, stripeMemberRecords } from "./fixtures/rewards-stripe-membership-access.mjs";
 
 const NOW = new Date("2026-11-14T12:00:00Z"), TOKEN = "cd".repeat(32), SECRET = "synthetic-shopper-auth-secret-at-least32";
 const PASSWORD = "A synthetic private shopper password 42";
@@ -39,6 +40,7 @@ function fixture({ active = false } = {}) {
         if (sql.includes('FROM "RewardShopper"')) return s.shopper?.id === values[0] ? [{ id: s.shopper.id }] : [];
         if (sql.includes('FROM "RewardShopperMembership"')) return s.membership?.shopperId === values[0] ? [{ id: s.membership.id }] : [];
         if (sql.includes('FROM "RewardShopperStripeCustomerBinding"')) return s.binding?.id === values[0] && s.binding.shopperId === values[1] ? [{ id: s.binding.id }] : [];
+        if (sql.includes('FROM "RewardShopperStripeMembership"')) return s.stripeMembership?.membershipId === values[0] && s.stripeMembership.shopperId === values[1] ? [{ id: s.stripeMembership.id }] : [];
         if (sql.includes('FROM "RewardShopperInvitation"')) return s.invitation?.id === values[0] && s.invitation.shopperId === values[1] ? [{ id: s.invitation.id }] : [];
         if (sql.includes('FROM "RewardShopperCredential"')) return s.credential?.shopperId === values[0] ? [{ shopperId: s.credential.shopperId }] : [];
         throw new Error("Unexpected table access.");
@@ -55,6 +57,14 @@ function fixture({ active = false } = {}) {
       rewardShopperStripeCustomerBinding: { async findUnique({ where, select: fields }) {
         f.calls.push({ kind: "binding-read" }); const row = current().binding;
         return row && (where.shopperId === row.shopperId || where.id === row.id) ? (fields ? select(row, fields) : clone(row)) : null;
+      } },
+      rewardShopperStripeMembership: { async findUnique({ where, select: fields }) {
+        f.calls.push({ kind: "stripe-membership-read" }); const row = current().stripeMembership;
+        return row?.membershipId === where.membershipId ? select(row, fields) : null;
+      } },
+      rewardShopperStripeCheckoutAttempt: { async findUnique({ where, select: fields }) {
+        f.calls.push({ kind: "stripe-attempt-read" }); const row = current().stripeAttempt;
+        return row?.id === where.id ? select(row, fields) : null;
       } },
       rewardShopperInvitation: {
         async findUnique({ where, select: fields }) { f.calls.push({ kind: "invitation-read" });
@@ -410,5 +420,96 @@ test("an unavailable fresh membership veto check fails closed for unpaid session
     const result = await (active ? f.login() : f.accept());
     assert.equal(result.code, active ? "AUTH_FAILED" : "INVITATION_UNAVAILABLE");
     assert.equal(f.state.sessions.length, 0); if (!active) noActivation(f);
+  }
+});
+
+function paidFixture({ active = true } = {}) {
+  const f = fixture({ active }); Object.assign(f.env, STRIPE_MEMBER_ENV);
+  f.state.membership.source = "STRIPE_TEST";
+  const records = stripeMemberRecords(f.state.membership, NOW);
+  Object.assign(f.state, { stripeMembership: records.state, binding: records.binding, stripeAttempt: records.attempt });
+  if (active) f.state.invitation.acceptedAt = new Date(NOW.getTime() - 60_000);
+  return f;
+}
+
+test("verified Stripe-test members sign in to normal member access, with parent and paid-state locks", async () => {
+  const f = paidFixture(), result = await f.login();
+  assert.equal(result.ok, true, JSON.stringify(result)); assert.equal(result.checkoutOnly, undefined);
+  assert.equal(f.state.sessions.length, 1);
+  assert.equal((await requireRewardShopperAccess({ db: f.db, env: f.env, token: result.rawSessionToken, clock: () => NOW })).ok, true);
+  const locks = f.calls.filter(c => c.kind === "lock").map(c => c.sql);
+  assert.match(locks[0], /RewardShopper".*FOR UPDATE/);
+  assert.match(locks[1], /RewardShopperMembership.*FOR SHARE/);
+  assert.match(locks[2], /RewardShopperStripeMembership[\s\S]*FOR SHARE/);
+});
+
+test("paid login rejects terminal, foreign and unproven membership without an unpaid fallback", async () => {
+  for (const change of [f => { f.state.stripeMembership.status = "canceled"; },
+    f => { f.state.stripeMembership.endedAt = NOW; }, f => { f.state.stripeMembership = null; },
+    f => { f.state.stripeMembership.customerId = "cus_Other"; }, f => { f.state.stripeAttempt.status = "OPEN"; },
+    f => { f.env.RUVANAS_RETAIL_REWARDS_STRIPE_MEMBERSHIP_TEST_ENABLED = "false"; },
+    f => { f.state.membership.expiresAt = NOW; }, f => { f.state.membership.revokedAt = NOW; }]) {
+    const f = paidFixture(); f.env.RUVANAS_RETAIL_REWARDS_CHECKOUT_ADMISSION_TEST_ENABLED = "true"; change(f);
+    assert.equal((await f.login()).code, "AUTH_FAILED"); assert.equal(f.state.sessions.length, 0);
+  }
+});
+
+test("paid membership policy or provenance changes before login commit roll back the new session", async () => {
+  for (const change of [(f, s) => { s.stripeMembership.status = "unpaid"; },
+    (f, s) => { s.stripeMembership.paidThrough = NOW; },
+    f => { f.env.RUVANAS_RETAIL_REWARDS_STRIPE_MEMBERSHIP_TEST_ENABLED = "false"; },
+    f => { f.env.RUVANAS_REWARDS_STRIPE_TEST_PRICE_ID = "price_Changed"; }]) {
+    const f = paidFixture(); f.sessionCreated = s => change(f, s);
+    assert.equal((await f.login()).code, "AUTH_FAILED"); assert.equal(f.state.sessions.length, 0);
+  }
+});
+
+test("final paid-authentication reads reject late pilot, policy, secret and session-expiry changes with full rollback", async () => {
+  for (const active of [false, true]) for (const [label, change, expectedCode] of [
+    ["membership gate", f => { f.env.RUVANAS_RETAIL_REWARDS_STRIPE_MEMBERSHIP_TEST_ENABLED = "false"; }],
+    ["paid plan", f => { f.env.RUVANAS_REWARDS_STRIPE_TEST_PRICE_ID = "price_Changed"; }],
+    ["pilot scope", f => { f.env.RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS = '[]'; }],
+    ["session secret", f => { f.env.SESSION_SECRET = "synthetic-rotated-auth-session-secret"; }, "UNAVAILABLE"],
+    ["session expiry", f => { f.now = new Date(NOW.getTime() + 86_400_000); }]
+  ]) {
+    const f = paidFixture({ active }); Object.assign(f.env, pilotPreviewEnvironment());
+    const before = clone(f.state), transaction = f.db.$transaction;
+    let sessionWritten = false, triggered = false;
+    f.sessionCreated = () => { sessionWritten = true; };
+    f.db.$transaction = (run, options) => transaction(async tx => {
+      const read = tx.rewardShopperStripeCheckoutAttempt.findUnique.bind(tx.rewardShopperStripeCheckoutAttempt);
+      tx.rewardShopperStripeCheckoutAttempt.findUnique = async args => {
+        const row = await read(args);
+        if (sessionWritten) { triggered = true; change(f); }
+        return row;
+      };
+      return run(tx);
+    }, options);
+    const result = await (active ? f.login() : f.accept());
+    assert.equal(triggered, true, `${active}: ${label} must reach final provenance read`);
+    assert.equal(result.code, expectedCode || (active ? "AUTH_FAILED" : "INVITATION_UNAVAILABLE"), `${active}: ${label}`);
+    assert.deepEqual(f.state, before, `${active}: ${label} must roll back all account/session writes`);
+  }
+});
+
+test("unpaid final preparation reads cannot create a session after the pilot scope closes", async () => {
+  for (const active of [false, true]) {
+    const f = unpaidFixture({ active }); Object.assign(f.env, pilotPreviewEnvironment());
+    const before = clone(f.state), transaction = f.db.$transaction;
+    let sessionWritten = false, triggered = false;
+    f.sessionCreated = () => { sessionWritten = true; };
+    f.db.$transaction = (run, options) => transaction(async tx => {
+      const read = tx.rewardShopper.findUnique.bind(tx.rewardShopper);
+      tx.rewardShopper.findUnique = async args => {
+        const row = await read(args);
+        if (sessionWritten && args.select.stripeCustomerBinding) {
+          triggered = true; f.env.RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS = '[]';
+        }
+        return row;
+      };
+      return run(tx);
+    }, options);
+    assert.equal((await (active ? f.login() : f.accept())).code, active ? "AUTH_FAILED" : "INVITATION_UNAVAILABLE");
+    assert.equal(triggered, true); assert.deepEqual(f.state, before);
   }
 });

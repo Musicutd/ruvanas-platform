@@ -4,6 +4,7 @@ import { createHmac } from "node:crypto";
 import { createShopperStripeBillingService } from "../lib/retail-rewards/shopper-stripe-billing-service.mjs";
 import { verifyShopperStripeWebhook } from "../lib/retail-rewards/shopper-stripe-webhook-verifier.mjs";
 import { readShopperStripeBillingPolicy } from "../lib/retail-rewards/shopper-stripe-billing-contracts.mjs";
+import { SHOPPER_STRIPE_MEMBERSHIP_EVENTS } from "../lib/retail-rewards/shopper-stripe-membership-contracts.mjs";
 
 const config = { accountId: "acct_example", customerId: "cus_example", priceId: "price_example", productId: "prod_example", currency: "EUR", unitAmountMinor: 1500 };
 const requestKey = "60000000-0000-4000-8000-000000000001";
@@ -12,7 +13,7 @@ const envEnabled = () => ({ RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETA
 const secret = `whsec_${"s".repeat(32)}`;
 const at = new Date("2026-11-30T12:00:00.000Z");
 const copy = value => structuredClone(value);
-function fixture() {
+function fixture({ membershipService } = {}) {
   const env = envEnabled(), clock = { at: new Date(at) }, calls = [], bindings = new Map(), attempts = new Map(), events = new Map();
   let seq = 0, revoked = false;
   const match = (row, where) => Object.entries(where).every(([key, value]) => {
@@ -54,13 +55,16 @@ function fixture() {
       expiresAt: row.expiresAt, status: "complete", paymentStatus: "paid", subscriptionId: "sub_example", url: null }; }
   };
   const { customerId: unused, ...settings } = config;
-  const service = createShopperStripeBillingService({ db, env, config: settings, provider, loadShopper,
+  const service = createShopperStripeBillingService({ db, env, config: settings, provider, loadShopper, membershipService,
     loadOperator: async () => ({ ok:true,userId:"owner_one",sessionId:"owner_session",role:"SUPER_ADMIN" }), clock: () => new Date(clock.at) });
   return { service, db, env, calls, bindings, attempts, events, access, provider, clock, revoke() { revoked = true; } };
 }
 function proof(f, { id = "evt_example", type = "checkout.session.completed", customer = config.customerId, session = "cs_test_example", status = "complete" } = {}) {
+  const object = type.startsWith("invoice.") ? { id: "in_example", object: "invoice", livemode: false, customer } :
+    type.startsWith("customer.subscription.") ? { id: "sub_example", object: "subscription", livemode: false, customer } :
+    { id: session, object: "checkout.session", livemode: false, mode: "subscription", customer, status };
   const event = { id, object: "event", api_version: "2026-11-18.endive", livemode: false, created: Math.floor(f.clock.at.getTime()/1000),
-    type, data: { object: { id: session, object: "checkout.session", livemode: false, mode: "subscription", customer, status } } };
+    type, data: { object } };
   const rawBody = Buffer.from(JSON.stringify(event)), t = Math.floor(f.clock.at.getTime()/1000);
   const signature = `t=${t},v1=${createHmac("sha256",secret).update(`${t}.`).update(rawBody).digest("hex")}`;
   return verifyShopperStripeWebhook({rawBody,signature,secret,clock:()=>new Date(f.clock.at)});
@@ -161,6 +165,70 @@ test("overview rechecks persisted authority and flag closure after reading witho
 });
 test("forged webhook proof cannot enqueue", async () => {
   const f=fixture();assert.equal((await f.service.ingestWebhook({id:"evt_fake"})).code,"INVALID_REQUEST");assert.equal(f.events.size,0);
+});
+
+test("known membership events remain unchanged and pending under a missing, closed or malformed lifecycle gate", async () => {
+  for (const type of SHOPPER_STRIPE_MEMBERSHIP_EVENTS) {
+    for (const flag of [undefined, "false", "invalid"]) {
+      let dispatched = 0;
+      const f = fixture({ membershipService: { async processWebhook() { dispatched++; throw Error("must not dispatch"); } } });
+      if (flag !== undefined) f.env.RUVANAS_RETAIL_REWARDS_STRIPE_MEMBERSHIP_TEST_ENABLED = flag;
+      f.env.RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED = "true";
+      const receipt = await f.service.ingestWebhook(proof(f, { type })); assert.equal(receipt.ok, true);
+      const saved = copy(f.events.get(receipt.eventId)), binding = copy(f.bindings);
+      assert.equal((await f.service.processWebhook({ eventId: receipt.eventId })).code, "FEATURE_DISABLED");
+      assert.deepEqual(f.events.get(receipt.eventId), saved); assert.equal(saved.status, "PENDING");
+      assert.deepEqual(f.bindings, binding); assert.equal(f.attempts.size, 0);
+      assert.deepEqual(f.calls, []); assert.equal(dispatched, 0);
+    }
+  }
+});
+
+test("cancellation received while disabled resumes the same durable receipt after the gate opens", async () => {
+  const dispatched = [], membershipService = { async processWebhook(input) {
+    dispatched.push(copy(input)); const row = f.events.get(input.eventId);
+    row.status = "PROCESSED"; row.processedAt = new Date(f.clock.at);
+    return { ok: true, processed: true };
+  } };
+  const f = fixture({ membershipService }), signed = proof(f, { type: "customer.subscription.deleted" });
+  const receipt = await f.service.ingestWebhook(signed);
+  f.env.RUVANAS_RETAIL_REWARDS_STRIPE_MEMBERSHIP_TEST_ENABLED = "false";
+  assert.equal((await f.service.processWebhook({ eventId: receipt.eventId })).code, "FEATURE_DISABLED");
+  f.env.RUVANAS_RETAIL_REWARDS_STRIPE_MEMBERSHIP_TEST_ENABLED = "true";
+  // The authentication parent remains independently necessary.
+  assert.equal((await f.service.processWebhook({ eventId: receipt.eventId })).code, "FEATURE_DISABLED");
+  assert.equal(f.events.get(receipt.eventId).status, "PENDING"); assert.deepEqual(dispatched, []);
+  f.env.RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED = "true";
+  const replay = await f.service.ingestWebhook(signed);
+  assert.equal(replay.eventId, receipt.eventId); assert.equal(replay.replayed, true);
+  assert.deepEqual(await f.service.processWebhook({ eventId: receipt.eventId }), { ok: true, processed: true });
+  await f.service.processWebhook({ eventId: receipt.eventId });
+  assert.deepEqual(dispatched, [{ eventId: receipt.eventId }]); assert.equal(f.events.size, 1);
+  assert.deepEqual(f.calls, []); assert.equal(f.attempts.size, 0);
+});
+
+test("a lifecycle service missing after enablement cannot acknowledge its pending receipt", async () => {
+  const f = fixture(); f.env.RUVANAS_RETAIL_REWARDS_STRIPE_MEMBERSHIP_TEST_ENABLED = "true";
+  f.env.RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED = "true";
+  const receipt = await f.service.ingestWebhook(proof(f, { type: "invoice.paid" })), saved = copy(f.events.get(receipt.eventId));
+  assert.equal((await f.service.processWebhook({ eventId: receipt.eventId })).code, "UNAVAILABLE");
+  assert.deepEqual(f.events.get(receipt.eventId), saved); assert.deepEqual(f.calls, []);
+});
+
+test("unsupported signed events stay ignored and manual-member Checkout still works with membership disabled", async () => {
+  const f = fixture(); f.env.RUVANAS_RETAIL_REWARDS_STRIPE_MEMBERSHIP_TEST_ENABLED = "false";
+  await f.service.createCheckout({ requestKey });
+  const checkout = await f.service.ingestWebhook(proof(f));
+  assert.equal((await f.service.processWebhook({ eventId: checkout.eventId })).ok, true);
+  assert.equal([...f.attempts.values()][0].status, "COMPLETE");
+  for (const flag of ["false", "true"]) {
+    f.env.RUVANAS_RETAIL_REWARDS_STRIPE_MEMBERSHIP_TEST_ENABLED = flag;
+    f.env.RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED = "true";
+    const receipt = await f.service.ingestWebhook(proof(f, { id: `evt_unsupported${flag}`, type: "customer.updated" }));
+    assert.equal((await f.service.processWebhook({ eventId: receipt.eventId })).ok, true);
+    assert.equal(f.events.get(receipt.eventId).status, "IGNORED");
+    assert.equal(f.events.get(receipt.eventId).reasonCode, "UNSUPPORTED_EVENT");
+  }
 });
 test("binding replay keeps original authority and skips new-customer preflight", async () => {
   const f=fixture();f.provider.preflightCustomer=async()=>{throw Error("customer now subscribed");};

@@ -337,6 +337,12 @@ jobs:
         env:
           RUVANAS_STRIPE_BILLING_DATABASE_TEST: "1"
         run: node --test --test-concurrency=1 tests/retail-rewards-shopper-stripe-billing-database.test.mjs tests/retail-rewards-shopper-checkout-admission-database.test.mjs
+      - name: Verify sandbox membership activation, renewal and cancellation
+        # Synthetic provider evidence and the existing disposable service only.
+        # No Stripe credentials, hosted calls or additional infrastructure.
+        env:
+          RUVANAS_STRIPE_BILLING_DATABASE_TEST: "1"
+        run: node --test --test-concurrency=1 tests/retail-rewards-shopper-stripe-membership-database.test.mjs
       - name: Verify HTTP shop, wallet and expired-session boundaries
         # Keep this last: the initial wallet suite requires an empty database.
         # Reuse the owned service and retain only synthetic boundary evidence.
