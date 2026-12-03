@@ -168,6 +168,17 @@ test("webhook cannot acknowledge a receipt or processing database failure", asyn
   assert.equal((await h.http.webhook(webhookRequest())).status, 503);
 });
 
+test("a disabled membership dispatcher returns a retryable webhook failure after receipt persistence", async () => {
+  const h = fixture(), payload = event(); payload.type = "customer.subscription.deleted";
+  payload.data.object = { id: "sub_example", object: "subscription", customer: "cus_example", livemode: false };
+  h.service.processWebhook = async input => { h.calls.push(["process", input]); return { ok: false, code: "FEATURE_DISABLED" }; };
+  const response = await h.http.webhook(webhookRequest(JSON.stringify(payload)));
+  assert.equal(response.status, 503);
+  assert.equal(h.calls.filter(value => Array.isArray(value) && value[0] === "ingest").length, 1);
+  assert.deepEqual(h.calls.at(-1), ["process", { eventId: "receipt-own" }]);
+  assert.equal((await response.json()).ok, false);
+});
+
 test("webhook query, adjacent path, method and server action fail closed", async () => {
   for (const [path, method, headers] of [[WEBHOOK + "?customer=other", "POST", {}], [WEBHOOK + "/other", "POST", {}],
     [WEBHOOK, "PUT", {}], [WEBHOOK, "POST", { "next-action": "anything" }]]) {

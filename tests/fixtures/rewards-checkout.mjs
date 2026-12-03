@@ -29,7 +29,8 @@ export function fixture() {
     claims: [{ id: "claim-one", organisationId: "org-one", offerId: "offer-one", revision: 1, shopperId: "shopper-one", shopperAuthVersion: 1, locationId: "shop-one",
       publicShopName: "Public Home Shop", publicShopSlug: "home-shop", createdAt: new Date(NOW - 1000), expiresAt: new Date(NOW.getTime() + 3600_000) }],
     tokens: [{ claimId: "claim-one", tokenHash: hashRewardCheckoutToken(CODE, SECRET), createdAt: new Date(NOW - 1000), expiresAt: new Date(NOW.getTime() + 240_000) }],
-    enrollments: [{ shopperId: "shopper-one", organisationId: "org-one" }], receipts: [], requests: [], reversals: [] };
+    enrollments: [{ shopperId: "shopper-one", organisationId: "org-one" }], receipts: [], requests: [], reversals: [],
+    stripeMemberships: [], stripeBindings: [], stripeAttempts: [] };
   function expand(source, key, row) {
     if (!row) return null;
     if (key === "claims") return { ...row, publishedSnapshot: source.snapshots.find(s => s.offerId === row.offerId && s.revision === row.revision),
@@ -76,6 +77,8 @@ export function fixture() {
     }
     return { rewardPilotShopperEnrollment: delegate("enrollments"), organisation: delegate("organisations"), rewardProgram: delegate("programs"), rewardEntitlementGrant: delegate("grants"), rewardStaffGrant: delegate("staff"),
       location: delegate("locations"), rewardShopper: delegate("shoppers"), rewardOffer: delegate("offers"), rewardOfferUsagePolicy: delegate("policies"),
+      rewardShopperStripeMembership: delegate("stripeMemberships"), rewardShopperStripeCustomerBinding: delegate("stripeBindings"),
+      rewardShopperStripeCheckoutAttempt: delegate("stripeAttempts"),
       rewardClaim: delegate("claims"), rewardClaimToken: delegate("tokens"), rewardClaimRequest: delegate("requests"), rewardRedemption: delegate("receipts"), rewardRedemptionReversal: delegate("reversals"),
       async $queryRaw(parts, ...values) {
         const sql = parts.join("?"); f.calls.push(["raw", sql]);

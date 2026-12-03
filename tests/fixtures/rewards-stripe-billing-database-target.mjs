@@ -23,7 +23,7 @@ export function stripeBillingDatabaseTarget(env, { realpath = realpathSync, plat
   assert.equal(env.DATABASE_URL, url.href);
   const cluster = realpath(env.RUVANAS_REWARDS_CLUSTER_DIR);
   assert.ok(path.isAbsolute(cluster));
-  assert.match(cluster.replaceAll("\\", "/"), /\/retail-rewards-shopper-stripe-checkout-local-20261130\/pg-[0-9]+-[a-f0-9]{6}\/cluster$/);
+  assert.match(cluster.replaceAll("\\", "/"), /\/retail-rewards-shopper-(?:stripe-checkout-local-20261130|membership-local-20261202)\/pg-[0-9]+-[a-f0-9]{6}\/cluster$/);
   const client = realpath(env.RUVANAS_REWARDS_GENERATED_CLIENT);
   assert.ok(samePath(client, path.join(path.dirname(cluster), "generated-client", "index.js")));
   return { mode: "LOCAL", url, cluster, client };

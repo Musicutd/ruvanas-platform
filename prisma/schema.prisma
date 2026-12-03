@@ -8951,6 +8951,7 @@ model RewardShopperStripeCustomerBinding {
 
   shopper  RewardShopper @relation(fields: [shopperId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   attempts RewardShopperStripeCheckoutAttempt[]
+  memberships RewardShopperStripeMembership[]
 
   @@unique([id, shopperId], map: "RewardStripeCustomer_id_shopper_key")
   @@unique([accountId, customerId], map: "RewardStripeCustomer_account_customer_key")
@@ -8978,8 +8979,10 @@ model RewardShopperStripeCheckoutAttempt {
 
   binding RewardShopperStripeCustomerBinding @relation(fields: [bindingId, shopperId], references: [id, shopperId], onDelete: Restrict, onUpdate: Restrict, map: "RewardStripeCheckout_binding_shopper_fkey")
   events  RewardShopperStripeWebhookEvent[]
+  memberships RewardShopperStripeMembership[]
 
   @@unique([bindingId, requestKey], map: "RewardStripeCheckout_binding_request_key")
+  @@unique([id, bindingId, shopperId, subscriptionId], map: "RewardStripeCheckout_membership_scope_key")
   @@index([bindingId, createdAt], map: "RewardStripeCheckout_binding_created_idx")
 }
 
@@ -9001,9 +9004,64 @@ model RewardShopperStripeWebhookEvent {
   reasonCode        String?   @db.VarChar(64)
 
   attempt RewardShopperStripeCheckoutAttempt? @relation(fields: [attemptId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  membershipEvent RewardShopperStripeMembershipEvent?
 
   @@unique([accountId, eventId], map: "RewardStripeWebhook_account_event_key")
   @@index([status, receivedAt], map: "RewardStripeWebhook_status_received_idx")
+}
+
+// Current test-subscription projection. Only a verified paid invoice may create
+// this row and its distinct STRIPE_TEST membership. Existing manual pilot rows
+// are never adopted. SQL preserves identity, version order and paid history.
+model RewardShopperStripeMembership {
+  id                 String   @id @default(cuid())
+  bindingId          String   @unique
+  shopperId          String   @unique
+  attemptId          String   @unique
+  membershipId       String   @unique
+  accountId          String   @db.VarChar(191)
+  customerId         String   @db.VarChar(191)
+  subscriptionId     String   @unique @db.VarChar(191)
+  status             String   @db.VarChar(32)
+  paidFrom           DateTime @db.Timestamptz(3)
+  paidThrough        DateTime @db.Timestamptz(3)
+  cancelAtPeriodEnd  Boolean  @default(false)
+  cancelAt           DateTime? @db.Timestamptz(3)
+  canceledAt         DateTime? @db.Timestamptz(3)
+  endedAt            DateTime? @db.Timestamptz(3)
+  providerObservedAt DateTime @db.Timestamptz(3)
+  version            Int      @default(0)
+  createdAt          DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt          DateTime @updatedAt @db.Timestamptz(3)
+
+  binding RewardShopperStripeCustomerBinding @relation(fields: [bindingId, shopperId], references: [id, shopperId], onDelete: Restrict, onUpdate: Restrict, map: "RewardStripeMember_binding_scope_fkey")
+  attempt RewardShopperStripeCheckoutAttempt @relation(fields: [attemptId, bindingId, shopperId, subscriptionId], references: [id, bindingId, shopperId, subscriptionId], onDelete: Restrict, onUpdate: Restrict, map: "RewardStripeMember_attempt_scope_fkey")
+  membership RewardShopperMembership @relation(fields: [membershipId, shopperId], references: [id, shopperId], onDelete: Restrict, onUpdate: Restrict, map: "RewardStripeMember_membership_scope_fkey")
+  events RewardShopperStripeMembershipEvent[]
+}
+
+// Immutable per-webhook membership decision. A deferred constraint ties every
+// projection version to its same-account/customer processed webhook receipt.
+model RewardShopperStripeMembershipEvent {
+  id              String   @id @default(cuid())
+  stateId         String
+  webhookEventId  String   @unique
+  eventType       String   @db.VarChar(80)
+  invoiceId       String?  @db.VarChar(191)
+  snapshotDigest String   @db.VarChar(64)
+  effect          String   @db.VarChar(32)
+  previousVersion Int
+  nextVersion     Int
+  observedAt      DateTime @db.Timestamptz(3)
+  accessStartsAt  DateTime @db.Timestamptz(3)
+  accessExpiresAt DateTime @db.Timestamptz(3)
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+
+  state RewardShopperStripeMembership @relation(fields: [stateId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  webhookEvent RewardShopperStripeWebhookEvent @relation(fields: [webhookEventId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([stateId, nextVersion], map: "RewardStripeMemberEvent_state_version_key")
+  @@index([stateId, createdAt], map: "RewardStripeMemberEvent_state_created_idx")
 }
 
 // Shopper membership money has its own immutable provider binding. It never
@@ -9285,7 +9343,9 @@ model RewardShopperMembership {
   updatedAt DateTime            @updatedAt @db.Timestamptz(3)
 
   shopper RewardShopper @relation(fields: [shopperId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  stripeMemberships RewardShopperStripeMembership[]
 
+  @@unique([id, shopperId], map: "RewardShopperMembership_id_shopper_key")
   @@index([status, expiresAt])
 }
 

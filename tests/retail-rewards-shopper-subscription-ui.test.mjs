@@ -142,7 +142,7 @@ test("completed and review-required attempts have no payment action even on the 
   for (const status of ["COMPLETE", "REVIEW_REQUIRED"]) {
     const h = mount({ initialData: fixture(status), returnKind: "return" });
     assert.equal(paymentButtons(h.tree).length, 0); assert.equal(h.requests.length, 0); assert.equal(h.navigations.length, 0);
-    assert.match(text(h.tree), status === "COMPLETE" ? /Your membership access and savings have not changed/ : /contact Ruvanas support before trying another checkout/);
+    assert.match(text(h.tree), status === "COMPLETE" ? /Membership access is verified separately from Checkout/ : /contact Ruvanas support before trying another checkout/);
     assert.equal(h.button("Refresh status").props.disabled, false);
   }
 });

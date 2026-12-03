@@ -36,8 +36,24 @@ test("all requested Checkout eventtypes work and unsupported types have no scope
   for (const type of ["checkout.session.completed", "checkout.session.expired", "checkout.session.async_payment_succeeded", "checkout.session.async_payment_failed"]) {
     const result = readVerifiedShopperStripeWebhook(verify(event(type))); assert.equal(result.supported, true); assert.equal(result.type, type);
   }
-  const e = event("invoice.paid"); e.data.object = { id: "in_One", object: "invoice" };
+  const e = event("invoice.created"); e.data.object = { id: "in_One", object: "invoice" };
   const result = readVerifiedShopperStripeWebhook(verify(e)); assert.equal(result.supported, false); assert.equal(result.objectId, null); assert.equal(result.customerId, null);
+});
+
+test("lifecycle snapshots retain exact signed object and customer identities without treating them as payment proof", () => {
+  for (const type of ["invoice.paid", "invoice.payment_failed", "invoice.payment_action_required",
+    "customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted",
+    "customer.subscription.paused", "customer.subscription.resumed"]) {
+    const e = event(type), invoice = type.startsWith("invoice.");
+    e.data.object = { id: invoice ? "in_One" : "sub_One", object: invoice ? "invoice" : "subscription",
+      livemode: false, customer: "cus_One" };
+    const result = readVerifiedShopperStripeWebhook(verify(e));
+    assert.equal(result.supported, true); assert.equal(result.objectId, e.data.object.id); assert.equal(result.customerId, "cus_One");
+    assert.equal(result.paid, undefined); assert.equal(result.membershipId, undefined);
+    for (const patch of [{ livemode: true }, { customer: null }, { id: "cs_test_Wrong" }, { object: "checkout.session" }]) {
+      assert.equal(verify({ ...e, data: { object: { ...e.data.object, ...patch } } }), null);
+    }
+  }
 });
 
 test("raw bytes, not parsed/reformatted JSON, define signature verification", () => {
