@@ -66,7 +66,7 @@ function fixture({ prepared = true } = {}) {
     rewardEntitlementGrant: prepared ? [{ id: "grant-one", organisationId: "org-one", subscriptionId: "sub-one", capability: "RETAIL_REWARDS", source: "MANUAL_INTERNAL",
       tier: "REWARDS_STARTER", status: "TRIAL", startsAt: START, expiresAt: END, revokedAt: null, limitsVersion: 1, updatedAt: START, ...LIMITS }] : [],
     rewardPublicShopProfile: [], rewardOffer: [], rewardOfferDiscovery: [], rewardShopper: [], rewardShopperCredential: [],
-    rewardShopperMembership: [], rewardShopperInvitation: [], rewardPilotShopperEnrollment: [], rewardPilotAuditEvent: [],
+    rewardShopperMembership: [], rewardShopperStripeCustomerBinding: [], rewardShopperStripeCheckoutAttempt: [], rewardShopperInvitation: [], rewardPilotShopperEnrollment: [], rewardPilotAuditEvent: [],
     rewardShopperSession: [], rewardClaim: [], rewardRedemption: [], rewardStaffGrant: [], auditLog: []
   };
   const env = { ...ENV }, calls = []; let serial = 0, beforeTransaction, afterWrite, failAudit = false, current = NOW;
@@ -115,12 +115,14 @@ function fixture({ prepared = true } = {}) {
       if (sql.includes('FROM "RewardProgram"')) return data.rewardProgram.filter(p => p.organisationId === values[0]).map(p => ({ id: p.id }));
       if (sql.includes('FROM "RewardEntitlementGrant"')) return data.rewardEntitlementGrant.filter(g => g.organisationId === values[0]).map(g => ({ id: g.id }));
       if (sql.includes('FROM "RewardStaffGrant"')) return data.rewardStaffGrant.filter(g => g.organisationId === values[0]).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0).slice(0, 1001).map(g => ({ id: g.id }));
+      if (sql.includes('FROM "AuditLog"')) return data.auditLog.filter(row => row.organisationId === values[0] && row.entityId === values[1]).map(row => ({ id: row.id }));
       if (sql.includes('FROM "BillingContract"') || sql.includes('FROM "EnterpriseSecurityPolicy"')) return [];
       if (sql.includes('FROM "Location"') && sql.includes('jsonb_array_elements_text')) return data.location.filter(l => l.organisationId === values[0] && JSON.parse(values[1]).includes(l.id)).map(l => ({ id: l.id }));
       if (sql.includes('FROM "RewardPublicShopProfile"')) return data.rewardPublicShopProfile.filter(p => p.organisationId === values[0] && JSON.parse(values[1]).includes(p.locationId)).map(p => ({ locationId: p.locationId }));
       const map = { Organisation: "organisation", Location: "location", RewardOffer: "rewardOffer", RewardShopper: "rewardShopper",
-        RewardShopperMembership: "rewardShopperMembership", RewardShopperInvitation: "rewardShopperInvitation" };
-      const table = Object.keys(map).find(name => sql.includes(`FROM "${name}"`)), key = ["RewardShopperMembership", "RewardShopperInvitation"].includes(table) ? "shopperId" : "id";
+        RewardShopperMembership: "rewardShopperMembership", RewardShopperInvitation: "rewardShopperInvitation",
+        RewardPilotShopperEnrollment: "rewardPilotShopperEnrollment", RewardShopperStripeCustomerBinding: "rewardShopperStripeCustomerBinding" };
+      const table = Object.keys(map).find(name => sql.includes(`FROM "${name}"`)), key = ["RewardShopperMembership", "RewardShopperInvitation", "RewardPilotShopperEnrollment", "RewardShopperStripeCustomerBinding"].includes(table) ? "shopperId" : "id";
       return data[map[table]].filter(row => row[key] === values[0] && (values[1] === undefined || row.organisationId === values[1]) && (!sql.includes("'ACTIVE'") || row.status === "ACTIVE")).map(row => ({ id: row.id }));
     };
     return result;
@@ -418,6 +420,35 @@ test("prepared invitation requires shopper authentication gates and a usable pri
   assert.equal((await g.service.invitePrepared(PREPARED_INVITE)).ok, true);
 });
 
+test("manual pilot invitation cannot adopt a Stripe-bound prepared identity", async () => {
+  const f = fixture(); f.addPreparedShopper();
+  f.data.rewardShopperStripeCustomerBinding.push({ id: "binding-unpaid", shopperId: PREPARED_INVITE.shopperId,
+    accountId: "acct_synthetic", customerId: "cus_synthetic", createdByUserId: "original-super-admin", createdAt: START });
+  const before = copy(f.data);
+  assert.deepEqual((await f.service.overview({ organisationId: "org-one" })).preparedShoppers, []);
+  assert.equal((await f.service.invitePrepared(PREPARED_INVITE)).code, "INVITATION_UNAVAILABLE");
+  assert.deepEqual(f.data, before);
+});
+
+test("manual pilot overview keeps working beside a verified unpaid enrollment without granting it membership", async () => {
+  const f = fixture(); f.addPreparedShopper();
+  assert.equal((await f.service.invite(INVITE)).ok, true);
+  f.data.rewardShopperStripeCustomerBinding.push({ id: "binding-unpaid", shopperId: PREPARED_INVITE.shopperId,
+    accountId: "acct_synthetic", customerId: "cus_synthetic", createdByUserId: "original-super-admin", createdAt: START });
+  f.data.auditLog.push({ organisationId: "org-one", actorUserId: "original-super-admin", action: "STRIPE_UNPAID_SHOPPER_PREPARED",
+    entityType: "RewardShopper", entityId: PREPARED_INVITE.shopperId, details: { shopperId: PREPARED_INVITE.shopperId,
+      bindingId: "binding-unpaid", accountId: "acct_synthetic", customerId: "cus_synthetic", membershipGranted: false, accessGranted: false } });
+  f.data.rewardPilotShopperEnrollment.push({ shopperId: PREPARED_INVITE.shopperId, organisationId: "org-one", createdByUserId: "original-super-admin", createdAt: START });
+  f.data.rewardShopperInvitation.push({ id: "invite-unpaid", shopperId: PREPARED_INVITE.shopperId, emailCanonical: PREPARED_INVITE.email,
+    expiresAt: END, acceptedAt: null, revokedAt: null });
+  const before = copy(f.data), overview = await f.service.overview({ organisationId: "org-one" });
+  assert.equal(overview.ok, true, JSON.stringify(overview)); assert.equal(overview.shoppers.length, 1);
+  assert.equal(overview.shoppers.some(row => row.shopperId === PREPARED_INVITE.shopperId), false);
+  assert.deepEqual(overview.preparedShoppers, []); assert.deepEqual(f.data, before);
+  f.data.auditLog.at(-1).details.accountId = "acct_other";
+  assert.equal((await f.service.overview({ organisationId: "org-one" })).code, "UNAVAILABLE");
+});
+
 test("wrong shopper pins, tenant, disabled state or immutable provenance never invite a prepared identity", async () => {
   for (const patch of [{ shopperId: "absent" }, { email: "different@example.test" }, { preparedAt: NOW.toISOString() }]) {
     const f = fixture(); f.addPreparedShopper(); const before = copy(f.data);
@@ -525,6 +556,62 @@ async function acceptedRenewalFixture() {
   f.data.rewardOfferUsagePolicy = [{ offerId: "old-offer", organisationId: "org-one", timezone: "Europe/Malta", createdAt: NOW }];
   return f;
 }
+
+function addUnpaidCollateral(f) {
+  const shopperId = "unpaid-extra", createdAt = new Date(+NOW + 1000), expiresAt = new Date(+createdAt + 1800000);
+  f.data.rewardShopper.push({ id: shopperId, displayName: "Separate unpaid applicant", status: "DISABLED", authVersion: 1, updatedAt: createdAt });
+  f.data.rewardShopperSetup.push({ shopperId, organisationId: "org-one", emailCanonical: "unpaid-extra@example.test", createdByUserId: "super-admin", createdAt });
+  f.data.rewardShopperStripeCustomerBinding.push({ id: "binding-extra", shopperId, accountId: "acct_synthetic", customerId: "cus_extra", createdByUserId: "super-admin", createdAt });
+  f.data.rewardPilotShopperEnrollment.push({ shopperId, organisationId: "org-one", createdByUserId: "super-admin", createdAt });
+  f.data.rewardShopperInvitation.push({ id: "invitation-extra", shopperId, emailCanonical: "unpaid-extra@example.test", authVersion: 1,
+    tokenHash: "c".repeat(64), createdAt, expiresAt, acceptedAt: null, revokedAt: null });
+  f.data.auditLog.push({ id: "extra-dormant", organisationId: "org-one", actorUserId: "super-admin", action: "DORMANT_SHOPPER_PREPARED",
+    entityType: "RewardShopper", entityId: shopperId, details: { shopperId, status: "DISABLED", accessGranted: false }, createdAt },
+  { id: "extra-stripe", organisationId: "org-one", actorUserId: "super-admin", action: "STRIPE_UNPAID_SHOPPER_PREPARED",
+    entityType: "RewardShopper", entityId: shopperId, details: { shopperId, bindingId: "binding-extra", accountId: "acct_synthetic", customerId: "cus_extra",
+      membershipGranted: false, accessGranted: false }, createdAt },
+  { id: "extra-invited", organisationId: "org-one", actorUserId: "super-admin", action: "STRIPE_UNPAID_INVITATION_ISSUED",
+    entityType: "RewardShopper", entityId: shopperId, details: { shopperId, checkoutOnly: true, membershipGranted: false, expiresAt: expiresAt.toISOString() }, createdAt });
+  return shopperId;
+}
+
+test("manual renewal permits only proven disabled unpaid collateral and preserves its complete identity", async () => {
+  const f = await acceptedRenewalFixture(), shopperId = addUnpaidCollateral(f), input = await renewalInput(f), before = copy(f.data);
+  const result = await f.service.renew(input); assert.equal(result.ok, true, JSON.stringify(result));
+  for (const model of ["rewardShopper", "rewardShopperSetup", "rewardShopperStripeCustomerBinding", "rewardShopperInvitation", "rewardPilotShopperEnrollment", "auditLog"]) {
+    assert.deepEqual(f.data[model], before[model], model);
+  }
+  assert.equal(f.data.rewardShopperMembership.some(row => row.shopperId === shopperId), false);
+  assert.equal(f.data.rewardShopperCredential.some(row => row.shopperId === shopperId), false);
+  assert.ok(f.calls.some(row => row.model === "lock" && row.sql.includes('FROM "RewardShopper"') && row.values[0] === shopperId && row.sql.includes("FOR UPDATE")));
+  const saved = copy(f.data); assert.deepEqual(await f.service.renew(input), result); assert.deepEqual(f.data, saved);
+});
+
+test("manual renewal denies active, accepted, unproven or used unpaid collateral without mutation", async () => {
+  for (const mutate of [
+    d => d.rewardShopper.at(-1).status = "ACTIVE", d => d.rewardShopperInvitation.at(-1).acceptedAt = new Date(+NOW + 2000),
+    d => d.auditLog.at(-1).details.checkoutOnly = false, d => d.rewardShopperStripeCustomerBinding.at(-1).customerId = "cus_other",
+    d => d.rewardPilotShopperEnrollment.at(-1).organisationId = "other-org",
+    ...["rewardShopperMembership", "rewardShopperCredential", "rewardShopperSession", "rewardClaim", "rewardRedemption", "rewardShopperStripeCheckoutAttempt"]
+      .map(model => d => d[model].push({ id: "collateral-history", shopperId: "unpaid-extra" }))
+  ]) {
+    const f = await acceptedRenewalFixture(); addUnpaidCollateral(f); mutate(f.data); const before = copy(f.data);
+    assert.equal((await f.service.renewalReview(RENEWAL_REVIEW)).ok, false);
+    assert.deepEqual(f.data, before);
+  }
+});
+
+test("manual renewal fingerprints unpaid collateral and rolls back changes during renewal", async () => {
+  for (const mutate of [d => d.rewardShopperInvitation.at(-1).tokenHash = "d".repeat(64),
+    d => d.rewardShopper.at(-1).displayName = "Changed applicant", d => d.auditLog.at(-1).details.expiresAt = END.toISOString()]) {
+    const f = await acceptedRenewalFixture(); addUnpaidCollateral(f); const input = await renewalInput(f);
+    mutate(f.data); const before = copy(f.data);
+    assert.equal((await f.service.renew(input)).code, "CONFLICT"); assert.deepEqual(f.data, before);
+  }
+  const f = await acceptedRenewalFixture(); addUnpaidCollateral(f); const input = await renewalInput(f), before = copy(f.data);
+  f.afterWrite = (data, model) => { if (model === "rewardEntitlementGrant") data.rewardShopper.at(-1).status = "ACTIVE"; };
+  assert.equal((await f.service.renew(input)).ok, false); assert.deepEqual(f.data, before);
+});
 
 test("accepted shopper review stays read only and exposes accepted identity without credentials or tokens", async () => {
   const f = await acceptedRenewalFixture(), before = copy(f.data);

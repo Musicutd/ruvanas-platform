@@ -108,6 +108,7 @@ export default function PilotPreparation({ organisationId, initialSnapshot = nul
         </section>
         <section className={shared.card} aria-labelledby="preparation-shopper-heading">
           <h2 id="preparation-shopper-heading">3 · Shopper setup and invitations</h2>
+          <p><a href={`/admin/retail-rewards/preparation/unpaid-shopper?organisationId=${encodeURIComponent(organisationId)}`}>Prepare a separate unpaid shopper for a Stripe sandbox test →</a></p>
           <p className={styles.caption}>Counts only. Invitation codes, passwords and shopper contact details are not displayed here.</p>
           <dl className={styles.counts}>
             <Count label="Prepared shopper accounts" value={data.preparedShoppers.total} />
