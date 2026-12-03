@@ -179,6 +179,15 @@ test("read-only collection has explicit finite projections without email, token 
   const result = evaluatePilotReadiness({ ...f, ...snapshot }); assert.equal(result.eligibleNow, true);
   assert.doesNotMatch(JSON.stringify(snapshot), /emailCanonical|tokenHash|passwordHash/);
 });
+
+test("manual pilot readiness tolerates unpaid and Stripe enrollment without inferring coupon authority", () => {
+  for (const membership of [null, { ...fixture().enrollments[0].shopper.membership, source: "STRIPE_TEST" }]) {
+    const f = fixture(); f.enrollments[0].shopper.membership = membership;
+    const result = evaluatePilotReadiness(f);
+    assert.equal(result.ok, true); assert.equal(result.eligibleNow, false);
+    assert.equal(row(result, "shoppers").eligibleCount, 0); assert.equal(row(result, "shoppers").configuredCount, 0);
+  }
+});
 test("readiness evaluates expiry after the final async authority check", async () => {
   const f = fixture(); f.state.grant.expiresAt = new Date(+NOW + 1000); const { db } = database(f); let checked = NOW, loads = 0;
   const service = createRewardPilotAdminService({ db, env: f.env, clock: () => checked, loadContext: async () => {

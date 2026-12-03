@@ -84,7 +84,8 @@ test("preparation presents saved setup while Rewards is off, with both sign-ins 
   assert.equal(text(h.button()), "Refresh snapshot");
   assert.equal(nodes(h.tree).some(node => ["form", "input", "textarea", "select"].includes(node.type)), false);
   assert.deepEqual(nodes(h.tree).filter(node => node.type === "a").map(node => node.props.href), ["/admin/organisations",
-    "/admin/retail-rewards/preparation/cashier?organisationId=org-one"]);
+    "/admin/retail-rewards/preparation/cashier?organisationId=org-one",
+    "/admin/retail-rewards/preparation/unpaid-shopper?organisationId=org-one"]);
 });
 
 test("the refresh handler uses one scoped no-store GET and renders a newly validated snapshot", async () => {
