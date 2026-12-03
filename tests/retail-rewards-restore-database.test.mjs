@@ -183,8 +183,62 @@ async function schema(db) {
     'enums',(SELECT jsonb_agg(to_jsonb(x) ORDER BY name,enumsortorder) FROM (SELECT t.typname AS name,e.enumsortorder,e.enumlabel FROM pg_enum e JOIN pg_type t ON t.oid=e.enumtypid JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname='public')x)) AS value`);
   return row.value;
 }
+function replayIndexSql(row, index, table) {
+  // Only rename the identity prefix. Keep uniqueness, method, columns, operator
+  // classes, options and predicate intact for PostgreSQL itself to reparse.
+  const indexNames = [identifier(row.indexname), row.indexname];
+  const tableNames = [identifier(row.tablename), row.tablename];
+  for (const unique of ["", "UNIQUE "]) for (const indexName of indexNames) for (const tableName of tableNames) {
+    const prefix = `CREATE ${unique}INDEX ${indexName} ON public.${tableName} `;
+    if (row.indexdef.startsWith(prefix)) {
+      const tail = row.indexdef.slice(prefix.length); assert.match(tail, /^USING /);
+      return `CREATE ${unique}INDEX ${identifier(index)} ON pg_temp.${identifier(table)} ${tail}`;
+    }
+  }
+  assert.fail(`Unexpected index identity: ${row.indexname}`);
+}
+function replayedIndexShape(definition) {
+  const offset = definition.indexOf(" USING ");
+  assert.ok(offset > 0); assert.match(definition, /^CREATE (UNIQUE )?INDEX /);
+  return { unique: definition.startsWith("CREATE UNIQUE INDEX "), definition: definition.slice(offset) };
+}
+async function compareIndexes(db, before, restored) {
+  assert.equal(restored.length, before.length, "Index count changed on restore");
+  const reparsedIndexes = [];
+  for (let index = 0; index < before.length; index++) {
+    const a = before[index], b = restored[index];
+    if (JSON.stringify(a) === JSON.stringify(b)) continue;
+    const { indexdef: sourceDefinition, ...sourceIdentity } = a, { indexdef: restoredDefinition, ...restoredIdentity } = b;
+    assert.deepEqual(restoredIdentity, sourceIdentity, "Index identity changed on restore");
+    let canonical;
+    await transactionRolledBack(db, async tx => {
+      await tx.$queryRawUnsafe("SELECT set_config('search_path','pg_catalog, public, pg_temp',true)");
+      const table = `rr07k_index_${index}`;
+      await tx.$executeRawUnsafe(`CREATE TEMP TABLE ${identifier(table)} (LIKE public.${identifier(a.tablename)}) ON COMMIT DROP`);
+      await tx.$executeRawUnsafe(replayIndexSql(a, "restore_source", table));
+      await tx.$executeRawUnsafe(replayIndexSql(b, "restore_target", table));
+      const definitions = await tx.$queryRawUnsafe("SELECT c.relname AS name,pg_get_indexdef(i.indexrelid) AS definition FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE i.indrelid=$1::regclass AND c.relname IN ('restore_source','restore_target') ORDER BY c.relname", `pg_temp.${identifier(table)}`);
+      assert.equal(definitions.length, 2);
+      const source = replayedIndexShape(definitions[0].definition), target = replayedIndexShape(definitions[1].definition);
+      assert.deepEqual(target, source, `Changed index semantics: ${a.indexname}`); canonical = source;
+    });
+    reparsedIndexes.push({ relation: a.tablename, name: a.indexname, sourceHash: hash(sourceDefinition), restoredHash: hash(restoredDefinition), canonicalHash: hash(canonical) });
+  }
+  return reparsedIndexes;
+}
+test("Restore index replay keeps semantics and changes only the temporary identity", () => {
+  const row = { indexname: "Partial_key", tablename: "Records", indexdef: `CREATE UNIQUE INDEX "Partial_key" ON public."Records" USING btree (status) WHERE status = 'OPEN'::text` };
+  const replay = replayIndexSql(row, "restore_source", "owned_table");
+  assert.equal(replay, `CREATE UNIQUE INDEX "restore_source" ON pg_temp."owned_table" USING btree (status) WHERE status = 'OPEN'::text`);
+  assert.deepEqual(replayedIndexShape(replay), replayedIndexShape(replay.replace('"restore_source"', '"restore_target"')));
+  for (const changed of [replay.replace("UNIQUE ", ""), replay.replace("'OPEN'", "'EXPIRED'"), replay.replace("btree", "hash")])
+    assert.notDeepEqual(replayedIndexShape(changed), replayedIndexShape(replay));
+  for (const patch of [{ indexname: "Other_key" }, { tablename: "OtherRecords" }, { indexname: 'bad"name' }])
+    assert.throws(() => replayIndexSql({ ...row, ...patch }, "restore_source", "owned_table"));
+});
 async function compareSchemas(db, before, restored) {
-  for (const category of ["columns", "indexes", "functions", "triggers"]) assert.deepEqual(restored[category], before[category], `${category} changed on restore`);
+  for (const category of ["columns", "functions", "triggers"]) assert.deepEqual(restored[category], before[category], `${category} changed on restore`);
+  const reparsedIndexes = await compareIndexes(db, before.indexes, restored.indexes);
   const orderedEnums = values => Object.fromEntries([...new Set(values.map(row => row.name))].map(name => [name, values.filter(row => row.name === name).sort((a, b) => a.enumsortorder - b.enumsortorder).map(row => row.enumlabel)]));
   assert.deepEqual(orderedEnums(restored.enums), orderedEnums(before.enums), "Enum labels/order changed");
   assert.equal(restored.constraints.length, before.constraints.length);
@@ -207,7 +261,7 @@ async function compareSchemas(db, before, restored) {
     });
     reparsedChecks.push({ relation: a.relation, name: a.name, sourceHash: hash(sourceDefinition), restoredHash: hash(restoredDefinition), canonicalHash: hash(canonical) });
   }
-  return { rawSchemaEqual: JSON.stringify(before) === JSON.stringify(restored), semanticSchemaEqual: true, reparsedChecks, enumOrderEqual: true };
+  return { rawSchemaEqual: JSON.stringify(before) === JSON.stringify(restored), semanticSchemaEqual: true, reparsedChecks, reparsedIndexes, enumOrderEqual: true };
 }
 
 async function fixture(db) {
@@ -424,6 +478,20 @@ test("Rewards populated upgrade survives an unmodified logical backup and restor
     await run(executable("pg_restore"), [...connection, "-d", RESTORED_DB, "--no-owner", "--no-privileges", "--exit-on-error", "--single-transaction", archive], env, path.join(target.artifacts, "pg-restore.log"));
     assert.deepEqual(await tables(restored), names); assert.deepEqual(await rows(restored, names), sourceRows); assert.deepEqual(await migrations(restored), afterMigrations); assert.deepEqual(await sequences(restored), sourceSequences);
     report.schema = await compareSchemas(restored, sourceSchema, await schema(restored));
+    // Both cast placements below are emitted by PostgreSQL 16 for this real
+    // partial index across a standard dump/restore. Reparse both, then prove a
+    // changed predicate or uniqueness property is still rejected.
+    const checkoutIndex = sourceSchema.indexes.find(row => row.indexname === "RewardStripeCheckout_single_outstanding_key");
+    assert.ok(checkoutIndex);
+    const indexPrefix = `CREATE UNIQUE INDEX "RewardStripeCheckout_single_outstanding_key" ON public."RewardShopperStripeCheckoutAttempt" USING btree ("bindingId") WHERE ((status)::text = ANY (`;
+    const arrayCast = { ...checkoutIndex, indexdef: indexPrefix + `(ARRAY['CREATING'::character varying, 'OPEN'::character varying, 'COMPLETE'::character varying, 'REVIEW_REQUIRED'::character varying])::text[]))` };
+    const itemCasts = { ...checkoutIndex, indexdef: indexPrefix + `ARRAY[('CREATING'::character varying)::text, ('OPEN'::character varying)::text, ('COMPLETE'::character varying)::text, ('REVIEW_REQUIRED'::character varying)::text]))` };
+    assert.equal((await compareIndexes(restored, [arrayCast], [itemCasts])).length, 1);
+    await assert.rejects(compareIndexes(restored, [arrayCast], [{ ...itemCasts, indexdef: itemCasts.indexdef.replace("'COMPLETE'", "'EXPIRED'") }]), /Changed index semantics/);
+    await assert.rejects(compareIndexes(restored, [arrayCast], [{ ...itemCasts, indexdef: itemCasts.indexdef.replace("CREATE UNIQUE INDEX", "CREATE INDEX") }]), /Changed index semantics/);
+    await assert.rejects(compareIndexes(restored, [arrayCast], []), /Index count changed/);
+    report.indexComparisonRegression = { arrayAndElementCastsEquivalent: true, changedPredicateRejected: true, changedUniquenessRejected: true, missingIndexRejected: true };
+    passed("PostgreSQL index cast variants compare equally while changed predicates, uniqueness and missing indexes fail");
     assert.deepEqual(await validators(restored, f, ""), expected); await immutableChecks(restored);
     const restoredDormant = await restored.rewardShopper.findUnique({ where: { id: dormantShopper.id }, include: {
       credential: true, invitation: true, membership: true, sessions: true, pilotEnrollment: true, claims: true
