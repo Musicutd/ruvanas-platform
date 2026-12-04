@@ -63,8 +63,12 @@ test("closed policy and missing login deny every operation before database/provi
 
 test("invitation DTO confines token to one-time response and never claims membership", () => {
   const result = { ok: true, organisationId: "shop-one", shopperId: "shopper-one", invitationToken: "a".repeat(64),
-    invitationExpiresAt: new Date(+NOW + 1800000).toISOString(), checkoutOnly: true };
+    invitationExpiresAt: new Date(+NOW + 1800000).toISOString(), checkedAt: NOW.toISOString(), checkoutOnly: true };
   assert.equal(unpaidShopperInvitationResultSchema.safeParse(result).success, true);
   assert.equal(unpaidShopperInvitationResultSchema.safeParse({ ...result, membershipGranted: true }).success, false);
   assert.equal(unpaidShopperInvitationResultSchema.safeParse({ ...result, tokenHash: "b".repeat(64) }).success, false);
+  for (const patch of [{ checkedAt: undefined }, { checkedAt: "invalid" }, { checkedAt: result.invitationExpiresAt },
+    { checkedAt: new Date(+NOW - 1).toISOString() }, { checkedAt: new Date(+NOW + 1800001).toISOString() }]) {
+    assert.equal(unpaidShopperInvitationResultSchema.safeParse({ ...result, ...patch }).success, false);
+  }
 });

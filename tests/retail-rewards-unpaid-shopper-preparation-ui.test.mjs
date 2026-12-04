@@ -27,7 +27,7 @@ function evaluate(code, extra = {}, globals = {}) {
 }
 const nodes = tree => Array.isArray(tree) ? tree.flatMap(nodes) : tree && typeof tree === "object" && tree.props ? [tree, ...nodes(tree.props.children)] : [];
 const text = tree => Array.isArray(tree) ? tree.map(text).join("") : tree && typeof tree === "object" ? text(tree.props?.children) : typeof tree === "string" || typeof tree === "number" ? String(tree) : "";
-function mount({ snapshot = inspection(), handler } = {}) {
+function mount({ snapshot = inspection(), handler, clockOffsetMs = 0 } = {}) {
   const cells = [], effects = [], calls = [], timers = new Map(); let cursor = 0, tree, unmounted = false, writesAfterUnmount = 0, nextTimer = 0;
   const hooks = { ...React,
     useState(initial) { const i = cursor++; if (!(i in cells)) cells[i] = typeof initial === "function" ? initial() : initial;
@@ -36,7 +36,10 @@ function mount({ snapshot = inspection(), handler } = {}) {
     useEffect(fn, deps) { const i = cursor++, previous = cells[i]; if (!previous || deps.some((v, j) => v !== previous.deps[j])) {
       effects.push(() => { previous?.cleanup?.(); cells[i] = { deps, cleanup: fn() }; }); } }
   };
-  const Component = evaluate(formCode, { react: hooks }, { FormData: class { constructor(form) { this.values = { ...form.values }; } get(key) { return this.values[key] ?? null; } },
+  let monotonicNow = 0;
+  const Component = evaluate(formCode, { react: hooks }, { Date: class extends Date { static now() { return Date.now() + clockOffsetMs; } },
+    performance: { now: () => monotonicNow },
+    FormData: class { constructor(form) { this.values = { ...form.values }; } get(key) { return this.values[key] ?? null; } },
     setTimeout(fn, ms) { const id = ++nextTimer; timers.set(id, { fn, ms }); return id; }, clearTimeout(id) { timers.delete(id); } }).default;
   const props = { organisationId: "org-test", initialSnapshot: snapshot, request: async (path, options) => {
     calls.push({ path, ...options }); return handler ? handler(calls.at(-1)) : Response.json(prepared, { status: 201 });
@@ -44,7 +47,7 @@ function mount({ snapshot = inspection(), handler } = {}) {
   const render = () => { cursor = 0; tree = Component(props); while (effects.length) effects.shift()(); return tree; };
   const submit = async (input = values, index = -1) => { const forms = nodes(tree).filter(n => n.type === "form"), form = { values: { ...input }, reset() { this.values = {}; } };
     const pending = forms.at(index).props.onSubmit({ preventDefault() {}, currentTarget: form }); render(); await pending; render(); };
-  render(); return { calls, timers, props, render, submit, get tree() { return tree; }, get writesAfterUnmount() { return writesAfterUnmount; },
+  render(); return { calls, timers, props, render, submit, advance(ms) { monotonicNow += ms; }, get tree() { return tree; }, get writesAfterUnmount() { return writesAfterUnmount; },
     unmount() { unmounted = true; for (const cell of cells) cell?.cleanup?.(); } };
 }
 test("unpaid form presents disabled preparation, never password/API key inputs or access promises", () => {
@@ -80,13 +83,68 @@ test("unpaid form cannot display foreign, active or extra-field responses as suc
   }
 });
 test("unpaid invitation is separate, transient, expires and never appears in URLs", async () => {
-  const token = "a".repeat(64), reply = { ok: true, organisationId: "org-test", shopperId: row.shopperId, invitationToken: token, invitationExpiresAt: new Date(Date.now() + 60_000).toISOString(), checkoutOnly: true };
+  const token = "a".repeat(64), reply = { ok: true, organisationId: "org-test", shopperId: row.shopperId, invitationToken: token,
+    checkedAt: new Date().toISOString(), invitationExpiresAt: new Date(Date.now() + 60_000).toISOString(), checkoutOnly: true };
   const h = mount({ snapshot: { ...inspection(), shoppers: [row] }, handler: () => Response.json(reply) });
   await h.submit({ confirmIssue: "on" }, 0); assert.deepEqual(JSON.parse(h.calls[0].body), { operation: "issueInvitation", shopperId: row.shopperId, organisationId: "org-test", confirmIssue: true });
   assert.equal(nodes(h.tree).find(n => n.type === "textarea").props.value, token);
   assert.ok(nodes(h.tree).filter(n => n.type === "a").every(n => !n.props.href.includes(token)));
   const expiry = [...h.timers.values()].find(t => t.ms > 45_000); assert.ok(expiry); expiry.fn(); h.render();
   assert.equal(nodes(h.tree).some(n => n.type === "textarea"), false); h.unmount();
+});
+const fullInvitation = () => ({ ok: true, organisationId: "org-test", shopperId: row.shopperId, invitationToken: "b".repeat(64),
+  checkedAt: "2026-12-03T10:00:00.000Z", invitationExpiresAt: "2026-12-03T10:30:00.000Z", checkoutOnly: true });
+test("full-duration invitations display independently of browser wall-clock skew", async () => {
+  for (const clockOffsetMs of [-2 * 3600_000, -2000, 0, 2000, 2 * 3600_000]) {
+    const reply = fullInvitation();
+    const h = mount({ snapshot: { ...inspection(), shoppers: [row] }, clockOffsetMs, handler: () => Response.json(reply) });
+    await h.submit({ confirmIssue: "on" }, 0);
+    assert.equal(nodes(h.tree).find(n => n.type === "textarea")?.props.value, reply.invitationToken);
+    assert.match(text(h.tree), /One-time invitation prepared/);
+    assert.equal([...h.timers.values()].find(t => t.ms > 45_000)?.ms, 30 * 60_000);
+  }
+});
+test("invitation display subtracts elapsed request time and expires without the wall clock", async () => {
+  let resolve;
+  const h = mount({ snapshot: { ...inspection(), shoppers: [row] }, handler: () => new Promise(done => { resolve = done; }) });
+  const pending = h.submit({ confirmIssue: "on" }, 0);
+  h.advance(12_000); resolve(Response.json(fullInvitation())); await pending;
+  const expiry = [...h.timers.values()].find(t => t.ms > 45_000);
+  assert.equal(expiry.ms, 30 * 60_000 - 12_000);
+  h.advance(expiry.ms); expiry.fn(); h.render();
+  assert.equal(nodes(h.tree).some(n => n.type === "textarea"), false);
+});
+test("expired, overlong or malformed server lifetimes cannot display an invitation", async () => {
+  for (const patch of [{ checkedAt: undefined }, { checkedAt: "invalid" }, { checkedAt: "2026-12-03T10:30:00.000Z" },
+    { checkedAt: "2026-12-03T10:31:00.000Z" }, { invitationExpiresAt: "2026-12-03T10:30:00.001Z" }]) {
+    const h = mount({ snapshot: { ...inspection(), shoppers: [row] }, handler: () => Response.json({ ...fullInvitation(), ...patch }) });
+    await h.submit({ confirmIssue: "on" }, 0);
+    assert.equal(nodes(h.tree).some(n => n.type === "textarea"), false);
+    assert.match(text(h.tree), /saved result could not be confirmed/);
+  }
+  let resolve;
+  const h = mount({ snapshot: { ...inspection(), shoppers: [row] }, handler: () => new Promise(done => { resolve = done; }) });
+  const pending = h.submit({ confirmIssue: "on" }, 0); h.advance(2000);
+  resolve(Response.json({ ...fullInvitation(), invitationExpiresAt: "2026-12-03T10:00:01.000Z" })); await pending;
+  assert.equal(nodes(h.tree).some(n => n.type === "textarea"), false);
+});
+test("a response arriving after timeout cannot reveal a code or trigger an automatic reissue", async () => {
+  for (const phase of ["response", "body", "delayed-timer"]) {
+    let resolve, bodyStarted;
+    const bodyReady = new Promise(done => { bodyStarted = done; });
+    const h = mount({ snapshot: { ...inspection(), shoppers: [row] }, handler: () => phase !== "body"
+      ? new Promise(done => { resolve = done; })
+      : { ok: true, status: 201, json: () => new Promise(done => { resolve = done; bodyStarted(); }) } });
+    const pending = h.submit({ confirmIssue: "on" }, 0);
+    if (phase === "body") await bodyReady;
+    const timeout = [...h.timers.values()].find(t => t.ms === 45_000); h.advance(45_000);
+    if (phase !== "delayed-timer") timeout.fn();
+    assert.equal(h.calls[0].signal.aborted, phase !== "delayed-timer");
+    resolve(phase !== "body" ? Response.json(fullInvitation()) : fullInvitation()); await pending;
+    assert.equal(nodes(h.tree).some(n => n.type === "textarea"), false);
+    assert.match(text(h.tree), /interrupted request may have been saved/);
+    await h.submit({ confirmIssue: "on" }, 0); assert.equal(h.calls.length, 1);
+  }
 });
 test("unpaid invitation cannot be reissued for accepted or member accounts", () => {
   for (const variant of [{ ...row, membershipPresent: true }, { ...row, invitationStatus: "ACCEPTED" }, { ...row, status: "ACTIVE" }]) {

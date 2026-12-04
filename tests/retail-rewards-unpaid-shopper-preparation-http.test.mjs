@@ -5,7 +5,7 @@ const env = { NODE_ENV: "production", RUVANAS_PUBLIC_URL: "https://synthetic.exa
 const input = { operation: "prepare", organisationId: "org-test", displayName: "Synthetic applicant", email: "unpaid@example.invalid", customerId: "cus_Synthetic", confirmCreate: true };
 const prepared = { ok: true, organisationId: input.organisationId, shopper: { id: "shopper-test", email: input.email, displayName: input.displayName, status: "DISABLED" }, binding: { id: "binding-test", accountId: "acct_Synthetic", customerId: input.customerId } };
 const inspection = { ok: true, organisationId: input.organisationId, mode: "PRIVATE_UNPAID_PREPARATION", rewardsEnabled: false, configurationReady: true, organisation: { id: input.organisationId, name: "Synthetic Shop" }, shoppers: [], checkedAt: "2026-12-03T10:00:00.000Z" };
-const invitation = { ok: true, organisationId: input.organisationId, shopperId: prepared.shopper.id, invitationToken: "a".repeat(64), invitationExpiresAt: "2026-12-03T10:30:00.000Z", checkoutOnly: true };
+const invitation = { ok: true, organisationId: input.organisationId, shopperId: prepared.shopper.id, invitationToken: "a".repeat(64), checkedAt: "2026-12-03T10:00:00.000Z", invitationExpiresAt: "2026-12-03T10:30:00.000Z", checkoutOnly: true };
 function request(body = input, { method = "POST", query = "", headers = {}, raw } = {}) {
   return new Request(`${env.RUVANAS_PUBLIC_URL}/api/admin/retail-rewards/preparation/unpaid-shopper${query}`, { method,
     headers: { origin: env.RUVANAS_PUBLIC_URL, "content-type": "application/json", ...headers },

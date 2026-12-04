@@ -14,6 +14,8 @@ Open the verified Test Shop's **Pilot preparation** page, then **Prepare a separ
 
 The form clears its private state after authorization failure and requires a saved-state refresh after an uncertain write. Never repeat a timed-out write blindly.
 
+Invitation responses include a server `checkedAt` timestamp and the saved expiry. Both response validators require a positive remaining lifetime of at most 30 minutes. The browser subtracts the full monotonic request duration, then uses a monotonic timer to hide the code; it does not compare the server expiry with its own wall clock. Responses arriving after the request timeout remain uncertain and cannot display a code or trigger an automatic reissue. The server still enforces the original saved expiry when accepting an invitation. No database field or migration is added. After deploying this response-contract update, fully reload any existing preparation tab before issuing an invitation; an older client fails closed on the new response field.
+
 ## Authority and isolation
 
 The API supports only guarded GET inspection and same-origin POST preparation/invitation. Each operation requires current database-backed Super Admin authority and the exact audited internal Retail TRIAL workspace. Private preview must be valid and enabled; self-service registration must be disabled; every Rewards `*_ENABLED` switch must be absent or exactly `false`.

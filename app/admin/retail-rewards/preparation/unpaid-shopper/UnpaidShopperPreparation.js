@@ -19,14 +19,14 @@ export default function UnpaidShopperPreparation({ organisationId, initialSnapsh
   }, []);
   useEffect(() => {
     if (!invitation) return;
-    const remaining = Date.parse(invitation.invitationExpiresAt) - Date.now();
+    const remaining = invitation.displayDeadline - performance.now();
     const timer = setTimeout(() => setInvitation(null), Math.max(0, Math.min(remaining, 30 * 60_000)));
     return () => clearTimeout(timer);
   }, [invitation]);
 
   async function mutate(input, form) {
     if (inFlight.current || reviewRequired || !data?.configurationReady) return;
-    const target = organisationId, controller = new AbortController(); active.current = controller;
+    const target = organisationId, controller = new AbortController(), requestStarted = performance.now(); active.current = controller;
     const current = () => alive.current && currentOrganisation.current === target;
     inFlight.current = true; setBusy(true); setMessage(""); setInvitation(null);
     const timer = setTimeout(() => controller.abort(), 45_000);
@@ -34,10 +34,12 @@ export default function UnpaidShopperPreparation({ organisationId, initialSnapsh
       const response = await request(endpoint, { method: "POST", credentials: "same-origin", redirect: "error", signal: controller.signal,
         headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...input, organisationId: target }) });
       if (!current()) return;
+      if (controller.signal.aborted) throw Error("Request expired");
       if ([401, 403].includes(response.status)) {
         setSnapshot(null); setReviewRequired(true); setMessage(unpaidShopperPreparationMessage(response.status === 401 ? "AUTH_REQUIRED" : "FORBIDDEN")); return;
       }
       const result = await response.json(); if (!current()) return;
+      if (controller.signal.aborted) throw Error("Request expired");
       if (!response.ok || result?.ok !== true) {
         const errorCode = typeof result?.code === "string" ? result.code : "UNAVAILABLE";
         setMessage(unpaidShopperPreparationMessage(errorCode));
@@ -54,8 +56,13 @@ export default function UnpaidShopperPreparation({ organisationId, initialSnapsh
         setMessage("Unpaid shopper prepared. The account is disabled, with no membership or payment. You can prepare its invitation separately below.");
       } else {
         const safe = safeUnpaidShopperInvitation(result, input.shopperId, target);
-        if (!safe || Date.parse(safe.invitationExpiresAt) <= Date.now() || Date.parse(safe.invitationExpiresAt) > Date.now() + 30 * 60_000) throw Error("Unverified invitation");
-        setInvitation(safe);
+        // Server timestamps bound the lifetime; a browser wall clock cannot
+        // invalidate a fresh full-duration response. Subtract the entire request
+        // duration conservatively, and hide the code using monotonic time only.
+        const receivedAt = performance.now(), elapsed = receivedAt - requestStarted;
+        const remaining = safe ? Date.parse(safe.invitationExpiresAt) - Date.parse(safe.checkedAt) - elapsed : 0;
+        if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed >= 45_000 || !safe || remaining <= 0) throw Error("Unverified invitation");
+        setInvitation({ ...safe, displayDeadline: receivedAt + remaining });
         setSnapshot({ ...data, shoppers: data.shoppers.map(row => row.shopperId === input.shopperId
           ? { ...row, invitationStatus: "PENDING", invitationExpiresAt: safe.invitationExpiresAt } : row) });
         setMessage("One-time invitation prepared. Rewards remains off; no membership has been granted.");
