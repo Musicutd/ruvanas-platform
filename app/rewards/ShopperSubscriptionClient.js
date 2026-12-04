@@ -19,6 +19,7 @@ const statusCopy = {
   OPEN: { label: "Ready to continue", title: "Your test checkout is ready", text: "Continue with the checkout you already started.", action: "Continue test checkout" },
   COMPLETE: { label: "Checkout completed", title: "Your test checkout completed", text: "Membership access is verified separately from Checkout. Return to your account to check your access. This test does not create a live paid subscription." },
   EXPIRED: { label: "Checkout expired", title: "Ready for a fresh test?", text: "The previous checkout has expired. You can start a new test checkout.", action: "Start a new test checkout" },
+  CLOSED_NO_SESSION: { label: "Previous attempt closed", title: "Ready for a fresh test?", text: "Ruvanas checked and closed the previous attempt. You can start a new test checkout when your private test access is open.", action: "Start a new test checkout" },
   REVIEW_REQUIRED: { label: "Needs a check", title: "We need to check this checkout", text: "Please contact Ruvanas support before trying another checkout. Your saved checkout is kept for review." }
 };
 const notStarted = { label: "Not started", title: "Ready when you are", text: "Your test checkout opens on Stripe. You’ll come back here to check its saved status.", action: "Start test checkout" };

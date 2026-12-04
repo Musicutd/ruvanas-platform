@@ -17,6 +17,16 @@ function fixture(initialData = overview(), handler, extra = {}) {
     fetchImpl: async (path, options) => { requests.push({ path, ...options }); return handler ? handler(requests.at(-1), requests) : Response.json(path === OVERVIEW ? initialData : reply()); }, ...extra });
   return { controller, requests, changes, navigations, get generated() { return generated; } };
 }
+test("reconciled no-session attempt needs an explicit new click and never reuses its key", async () => {
+  const initial=overview(attempt("CLOSED_NO_SESSION",{paymentStatus:null}));
+  const f=fixture(initial,r=>Response.json(r.path===OVERVIEW?initial:reply(attempt("OPEN",{id:"fresh-attempt"}))));
+  await f.controller.refresh();assert.equal(f.requests.length,1);assert.equal(f.generated,0);assert.equal(f.navigations.length,0);
+  await f.controller.continueCheckout();assert.equal(JSON.parse(f.requests.at(-1).body).requestKey,KEY);assert.equal(f.generated,1);
+});
+test("a disposition changing while clicking forces a review before a fresh checkout", async () => {
+  const f=fixture(overview(attempt("CREATING")),()=>Response.json(overview(attempt("CLOSED_NO_SESSION",{paymentStatus:null}))));
+  await f.controller.continueCheckout();assert.equal(f.requests.length,1);assert.equal(f.generated,0);assert.equal(f.controller.snapshot().error,"CONFLICT");
+});
 test("construction is read-only and strict projections reject foreign fields or invented money", () => {
   const f = fixture(); assert.deepEqual(f.controller.snapshot().overview, overview()); assert.equal(f.requests.length, 0); assert.equal(f.generated, 0);
   const malformed = [null, { ...overview(), customerId: "cus_other" }, overview(null, { testMode: false }), overview(null, { unitAmountMinor: 1.1 }),

@@ -70,6 +70,16 @@ function proof(f, { id = "evt_example", type = "checkout.session.completed", cus
   return verifyShopperStripeWebhook({rawBody,signature,secret,clock:()=>new Date(f.clock.at)});
 }
 
+test("closed no-session intent remains terminal under its old key while a fresh explicit key may start", async () => {
+  const f=fixture(); const created=await f.service.createCheckout({requestKey});
+  const old=f.attempts.get(created.attempt.id); Object.assign(old,{status:"CLOSED_NO_SESSION",providerSessionId:null,subscriptionId:null,paymentStatus:null});
+  f.calls.length=0; const retry=await f.service.createCheckout({requestKey});
+  assert.equal(retry.attempt.status,"CLOSED_NO_SESSION");assert.equal(retry.checkoutUrl,undefined);
+  assert.ok(!f.calls.some(c=>typeof c==='object'));
+  const fresh=await f.service.createCheckout({requestKey:"60000000-0000-4000-8000-000000000002"});
+  assert.equal(fresh.ok,true);assert.notEqual(fresh.attempt.id,old.id);assert.equal(old.status,"CLOSED_NO_SESSION");
+});
+
 test("sandbox billing flag defaults off and requires every parent", () => {
   assert.deepEqual(readShopperStripeBillingPolicy({}), { valid:true,enabled:false });
   for (const key of Object.keys(envEnabled())) { const env=envEnabled(); delete env[key]; assert.equal(readShopperStripeBillingPolicy(env).enabled,false); }
