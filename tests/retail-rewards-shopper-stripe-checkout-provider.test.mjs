@@ -27,6 +27,15 @@ function fixture(options = {}) {
   const calls = [], env = { ...ON, ...options.env };
   const fetchImpl = async (url, init) => {
     calls.push({ url, init });
+    // Endive rejects this legacy create parameter with HTTP 400. The response
+    // still exposes payment_method_types, independently of the request name.
+    if (init.method === "POST") {
+      const body = new URLSearchParams(init.body);
+      if (body.has("payment_method_types[0]") || body.get("allowed_payment_method_types[0]") !== "card") {
+        return new Response(JSON.stringify({ error: { type: "invalid_request_error", param: "payment_method_types" } }),
+          { status: 400, headers: { "content-type": "application/json" } });
+      }
+    }
     const path = new URL(url).pathname;
     const key = path === "/v1/account" ? "account" : path.startsWith("/v1/customers/") ? "customer" :
       path.startsWith("/v1/prices/") ? "price" : path === "/v1/subscriptions" ? "subscriptions" :
@@ -59,6 +68,8 @@ test("Checkout creation posts only a pinned monthly subscription with durable id
   const post = f.calls.find(c => c.init.method === "POST"), data = new URLSearchParams(post.init.body);
   assert.equal(post.init.headers["Idempotency-Key"], INPUT.idempotencyKey);
   assert.equal(data.get("mode"), "subscription"); assert.equal(data.get("customer"), "cus_One");
+  assert.equal(data.get("allowed_payment_method_types[0]"), "card");
+  assert.equal(data.has("payment_method_types[0]"), false);
   assert.equal(data.get("line_items[0][price]"), "price_One"); assert.equal(data.get("line_items[0][quantity]"), "1");
   assert.equal(data.get("metadata[ruvanasCheckoutAttempt]"), "attempt-one");
   assert.equal(data.get("subscription_data[metadata][ruvanasCheckoutAttempt]"), "attempt-one");
@@ -78,6 +89,14 @@ test("safe retry retains the same POST parameters even inside the initial30minut
   const posts = f.calls.filter(c => c.init.method === "POST");
   assert.equal(posts[0].init.body, posts[1].init.body); assert.equal(posts[0].init.headers["Idempotency-Key"], posts[1].init.headers["Idempotency-Key"]);
   assert.ok(f.calls.every(c => !c.url.includes("subscriptions?")));
+});
+
+test("Endive compatibility filtering must still return exactly card", async () => {
+  for (const paymentMethodTypes of [undefined, [], ["sepa_debit"], ["card", "link"]]) {
+    const f = fixture(); f.values.session.payment_method_types = paymentMethodTypes;
+    await unavailable(f.create());
+    assert.equal(f.calls.filter(c => c.init.method === "POST").length, 1);
+  }
 });
 
 test("server factory can use the existing Rewards page with fixed return/cancel markers", async () => {

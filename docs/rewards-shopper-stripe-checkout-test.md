@@ -52,6 +52,10 @@ When Browser Back restores the page from the back/forward cache, a persisted `pa
 
 ## Checkout and retry behaviour
 
+The pinned `2026-11-18.endive` API requires `allowed_payment_method_types[0]=card` when creating a session. The removed create parameter `payment_method_types` returns HTTP 400. The response still uses `payment_method_types`; the provider continues requiring exactly one returned method, `card`, before exposing a Checkout URL. See [Stripe's Endive migration](https://docs.stripe.com/changelog/endive/2026-09-30/remove-payment-method-types-checkout-sessions).
+
+A parameter migration must not rotate a saved attempt's idempotency key or silently retry an old ambiguous intent with changed parameters. An existing failed/expired `CREATING` attempt remains subject to review and duplicate-prevention rules. Reconcile its provider outcome separately before a newly approved rehearsal; a local provider fix alone does not clear a saved attempt or authorize another subscription.
+
 The service saves the exact immutable intent before making a provider write. Its Stripe idempotency key comes from that saved attempt, not a new random value for each retry. A lost provider reply leaves the attempt available for a retry using the same request key, price and expiry. Provider calls are outside retried database transactions. Authority is rechecked before provider work and within locked serializable database writes.
 
 Only one creating, open, complete or review-required attempt is allowed for each customer mapping. Concurrent different request keys cannot create parallel local intentions. A completed attempt blocks a new subscription until a future, explicit subscription lifecycle design handles replacement. A known expired session permits a later new attempt. A creating attempt whose outcome remains unknown past its one-hour expiry becomes `REVIEW_REQUIRED`; it does not silently roll over to a fresh subscription or idempotency key. That state requires a future reviewed reconciliation procedure, not deletion or manual rewriting of audit rows.
