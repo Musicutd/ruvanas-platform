@@ -8981,6 +8981,7 @@ model RewardShopperStripeCheckoutAttempt {
   events  RewardShopperStripeWebhookEvent[]
   memberships RewardShopperStripeMembership[]
   reconciliation RewardShopperStripeCheckoutReconciliation?
+  expiredRecovery RewardShopperStripeExpiredCheckoutRecovery?
 
   @@unique([bindingId, requestKey], map: "RewardStripeCheckout_binding_request_key")
   @@unique([id, bindingId, shopperId, subscriptionId], map: "RewardStripeCheckout_membership_scope_key")
@@ -8997,6 +8998,25 @@ model RewardShopperStripeCheckoutReconciliation {
   organisationId  String   @db.VarChar(191)
   accountId       String   @db.VarChar(191)
   customerId      String   @db.VarChar(191)
+  reasonCode      String   @db.VarChar(64)
+  evidenceDigest  String   @db.VarChar(64)
+  observedAt      DateTime @db.Timestamptz(3)
+  closedAt        DateTime @db.Timestamptz(3)
+  attempt RewardShopperStripeCheckoutAttempt @relation(fields: [attemptId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+}
+
+// Immutable verified expired-session recovery; never a payment or webhook receipt.
+model RewardShopperStripeExpiredCheckoutRecovery {
+  id              String   @id @default(cuid())
+  attemptId       String   @unique
+  attemptVersion  Int
+  actorUserId     String   @db.VarChar(191)
+  actorSessionId  String   @db.VarChar(191)
+  organisationId  String   @db.VarChar(191)
+  accountId       String   @db.VarChar(191)
+  customerId      String   @db.VarChar(191)
+  providerSessionId String @unique @db.VarChar(191)
+  intentDigest    String @db.VarChar(64)
   reasonCode      String   @db.VarChar(64)
   evidenceDigest  String   @db.VarChar(64)
   observedAt      DateTime @db.Timestamptz(3)
