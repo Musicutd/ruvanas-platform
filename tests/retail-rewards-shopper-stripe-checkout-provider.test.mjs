@@ -51,6 +51,19 @@ function fixture(options = {}) {
 }
 const unavailable = promise => assert.rejects(promise, error => error.message === "Stripe Checkout is unavailable.");
 
+test("verified g/pay Checkout replies retain the exact session, expiry and signed fragment", async () => {
+  const f = fixture();
+  f.values.session.url = "https://checkout.stripe.com/g/pay/cs_test_One#signed-fragment";
+  const result = await f.create();
+  assert.equal(result.url, f.values.session.url);
+  assert.equal(result.sessionId, "cs_test_One");
+  assert.deepEqual(result.expiresAt, INPUT.expiresAt);
+  assert.equal(result.paymentStatus, "unpaid");
+  assert.equal(f.calls.filter(c => c.init.method === "POST").length, 1);
+  f.values.session.url = "https://checkout.stripe.com/g/pay/cs_test_Other#signed-fragment";
+  await unavailable(f.retrieve());
+});
+
 test("Checkout provider is independently closed before any request", async () => {
   for (const key of Object.keys(ON)) for (const off of [undefined, "false", "TRUE"]) {
     const f = fixture({ env: { [key]: off } });

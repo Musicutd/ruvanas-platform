@@ -54,6 +54,23 @@ test("billing defaults off before body, authentication, rate limiting, database 
 });
 
 const inputKey = input.requestKey;
+
+test("HTTP retains a validated g/pay redirect and still denies unsafe variants", async () => {
+  const url = "https://checkout.stripe.com/g/pay/cs_test_example#fixture";
+  const h = fixture();
+  h.service.createCheckout = async () => ({ ok: true, attempt: attempt(), checkoutUrl: url });
+  const response = await h.http.createCheckout(request());
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).checkoutUrl, url);
+  for (const bad of [url.replace("stripe.com", "stripe.com.attacker.invalid"),
+    url.replace("cs_test_", "cs_live_"), url.replace("#fixture", "?redirect=private"),
+    url.replace("/g/pay/", "/g/other/")]) {
+    h.service.createCheckout = async () => ({ ok: true, attempt: attempt(), checkoutUrl: bad });
+    const denied = await h.http.createCheckout(request());
+    assert.equal(denied.status, 503);
+    assert.equal((await denied.json()).checkoutUrl, undefined);
+  }
+});
 test("overview is a private read with exact plan and saved retry key, never a caller selector or provider URL", async () => {
   const h=fixture(),response=await h.http.checkoutOverview(request(OVERVIEW,"GET"));
   assert.equal(response.status,200);assert.deepEqual(await response.json(),{ok:true,

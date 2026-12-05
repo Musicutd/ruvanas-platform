@@ -41,6 +41,17 @@ test("explicit start rechecks current price then posts only one request key to s
   for (const r of f.requests) { assert.equal(r.credentials, "same-origin"); assert.equal(r.cache, "no-store"); assert.equal(r.redirect, "error"); }
   assert.deepEqual(f.navigations, [URL]); assert.equal(f.controller.snapshot().action, "redirect"); assert.equal(f.generated, 1);
 });
+
+test("g/pay navigation uses one explicit request and preserves the saved retry identity", async () => {
+  const url = "https://checkout.stripe.com/g/pay/cs_test_example#fixture";
+  const initial = overview(attempt("CREATING"));
+  const f = fixture(initial, r => Response.json(r.path === OVERVIEW ? initial : reply(attempt(), url)));
+  assert.equal(await f.controller.continueCheckout(), true);
+  assert.deepEqual(f.navigations, [url]);
+  assert.deepEqual(f.requests.filter(r => r.method === "POST").map(r => JSON.parse(r.body)), [{ requestKey: OLD }]);
+  assert.equal(f.generated, 0);
+  assert.equal(f.controller.snapshot().overview.attempt.membershipChanged, false);
+});
 test("double clicks cannot issue parallel requests", async () => {
   const read = deferred(), f = fixture(overview(), r => r.path === OVERVIEW ? read.promise : Response.json(reply()));
   const first = f.controller.continueCheckout(); assert.equal(await f.controller.continueCheckout(), false); assert.equal(f.requests.length, 1);

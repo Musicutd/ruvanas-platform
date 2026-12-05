@@ -62,6 +62,10 @@ Only one creating, open, complete or review-required attempt is allowed for each
 
 The provider verifies the exact test account/customer and configured price/product. It supports one fixed, licensed monthly recurring card subscription without trials, promotions, tax, adaptive pricing, prorations or additional lines. Existing non-terminal subscriptions and incomplete subscription listings block a new checkout. Calls are restricted to `https://api.stripe.com`, pin API version `2026-11-18.endive`, do not follow redirects, and enforce response, time and request-count bounds. Provider errors are redacted.
 
+Hosted sandbox redirects use one shared validator in the provider, HTTP projection and browser. It accepts only HTTPS `checkout.stripe.com` URLs with `/c/pay/cs_test_…` or `/g/pay/cs_test_…` paths, no credentials, non-default port or query string, and at most 8192 characters. The provider also binds the path to the exact verified session ID. Stripe's signed fragment is retained unchanged. A sandbox response observed in December 2026 used `/g/pay/`; requiring `/c/pay/` alone rejected the response after the session had been created and its line items read. Regression tests cover this path at all three boundaries and retain the existing host, ownership, price and payment checks.
+
+A URL-validation correction does not itself reconcile an existing ambiguous intent. Preserve both the original no-session disposition and any later attempt with real expired provider history. Do not delete the attempt, rotate its request key, pretend it has no provider history, or automatically start another checkout. A known expired session requires a separately reviewed supported recovery operation before a new rehearsal.
+
 ## Webhook receipt and current-state processing
 
 The verifier checks HMAC-SHA256 against the unchanged bounded body using constant-time signature comparison and a five-minute timestamp tolerance. It rejects live-mode, Connect/context, unsupported API versions, malformed identities and forged proofs. A successful verification produces a short-lived, in-process capability; a plain object cannot substitute for it.
