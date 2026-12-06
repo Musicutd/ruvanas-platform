@@ -20,6 +20,7 @@ function fixture({ membershipService } = {}) {
     if (key === "OR") return value.some(w => match(row, w));
     if (value && typeof value === "object" && !Array.isArray(value)) {
       if (value.in) return value.in.includes(row[key]);
+      if (value.gte) return row[key] >= value.gte;
       return match(row, value); // Prisma compound unique input
     }
     return row[key] === value;
@@ -31,6 +32,12 @@ function fixture({ membershipService } = {}) {
       rows.sort((a,b) => { for (const order of orderBy) { const [key,direction] = Object.entries(order)[0];
         const result = a[key] < b[key] ? -1 : a[key] > b[key] ? 1 : 0; if (result) return direction === "desc" ? -result : result; } return 0; });
       return copy(rows[0] || null);
+    },
+    async findMany({ where, orderBy = [], take }) {
+      const rows = [...map.values()].filter(r => match(r, where));
+      rows.sort((a,b) => { for (const order of orderBy) { const [key,direction] = Object.entries(order)[0];
+        const result = a[key] < b[key] ? -1 : a[key] > b[key] ? 1 : 0; if (result) return direction === "desc" ? -result : result; } return 0; });
+      return copy(rows.slice(0, take));
     },
     async create({ data }) { const row = { id: `row_${++seq}`, providerSessionId: null, subscriptionId: null, paymentStatus: null,
       processedAt: null, ...copy(data) }; map.set(row.id, row); return copy(row); },
@@ -59,9 +66,9 @@ function fixture({ membershipService } = {}) {
     loadOperator: async () => ({ ok:true,userId:"owner_one",sessionId:"owner_session",role:"SUPER_ADMIN" }), clock: () => new Date(clock.at) });
   return { service, db, env, calls, bindings, attempts, events, access, provider, clock, revoke() { revoked = true; } };
 }
-function proof(f, { id = "evt_example", type = "checkout.session.completed", customer = config.customerId, session = "cs_test_example", status = "complete" } = {}) {
-  const object = type.startsWith("invoice.") ? { id: "in_example", object: "invoice", livemode: false, customer } :
-    type.startsWith("customer.subscription.") ? { id: "sub_example", object: "subscription", livemode: false, customer } :
+function proof(f, { id = "evt_example", type = "checkout.session.completed", customer = config.customerId, session = "cs_test_example", status = "complete", objectId } = {}) {
+  const object = type.startsWith("invoice.") ? { id: objectId || "in_example", object: "invoice", livemode: false, customer } :
+    type.startsWith("customer.subscription.") ? { id: objectId || "sub_example", object: "subscription", livemode: false, customer } :
     { id: session, object: "checkout.session", livemode: false, mode: "subscription", customer, status };
   const event = { id, object: "event", api_version: "2026-11-18.endive", livemode: false, created: Math.floor(f.clock.at.getTime()/1000),
     type, data: { object } };
@@ -295,4 +302,105 @@ test("delayed expiry chooses its exact old session while another intent is pendi
   const received=await f.service.ingestWebhook(proof(f,{type:"checkout.session.expired",status:"expired"}));
   assert.equal((await f.service.processWebhook({eventId:received.eventId})).ok,true);
   assert.equal(f.attempts.get(second.id).status,"CREATING");assert.equal([...f.events.values()][0].attemptId,old.id);
+});
+
+function catchUpFixture() {
+  const dispatched = [];
+  const membershipService = { async processWebhook({ eventId }) {
+    dispatched.push(eventId);
+    const attempt = [...f.attempts.values()][0];
+    if (attempt.status !== "COMPLETE") return { ok:false,code:"CONFLICT" };
+    const receipt = f.events.get(eventId);
+    Object.assign(receipt, { status:"PROCESSED", attemptId:attempt.id, reasonCode:"MEMBERSHIP_TEST_APPLIED", processedAt:new Date(f.clock.at) });
+    return { ok:true,processed:true };
+  } };
+  const f = fixture({ membershipService });
+  f.env.RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED = "true";
+  f.env.RUVANAS_RETAIL_REWARDS_STRIPE_MEMBERSHIP_TEST_ENABLED = "true";
+  return { ...f, dispatched, membershipService };
+}
+const queueInvoice = (f, id, options = {}) => f.service.ingestWebhook(proof(f, { id, type:"invoice.paid", ...options }));
+
+test("signed Checkout completion catches an earlier pending invoice without trusting its invoice ID", async () => {
+  const f=catchUpFixture(),created=await f.service.createCheckout({requestKey});
+  const invoice=await queueInvoice(f,"evt_beforecheckout",{objectId:"in_WakeUpOnly"});
+  assert.equal((await f.service.processWebhook({eventId:invoice.eventId})).code,"CONFLICT");
+  const before=copy(f.events.get(invoice.eventId));assert.equal(before.status,"PENDING");
+  const checkout=await f.service.ingestWebhook(proof(f));
+  assert.deepEqual(await f.service.processWebhook({eventId:checkout.eventId}),{ok:true,processed:true});
+  const after=f.events.get(invoice.eventId);assert.equal(after.status,"PROCESSED");assert.equal(after.attemptId,created.attempt.id);
+  assert.equal(after.payloadDigest,before.payloadDigest);assert.deepEqual(after.receivedAt,before.receivedAt);
+  assert.equal(after.objectId,"in_WakeUpOnly");assert.equal(f.events.size,2);
+  assert.deepEqual(f.dispatched,[invoice.eventId,invoice.eventId]);
+  const status=await f.service.checkoutStatus({attemptId:created.attempt.id});assert.equal(status.attempt.membershipChanged,false);
+});
+
+test("catch-up drains at most three oldest receipts and duplicate Checkout resumes the remainder", async () => {
+  const f=catchUpFixture();await f.service.createCheckout({requestKey});const invoices=[];
+  for(let i=0;i<4;i++){invoices.push(await queueInvoice(f,`evt_backlog${i}`));f.clock.at=new Date(f.clock.at.getTime()+1);}
+  const checkout=await f.service.ingestWebhook(proof(f));
+  assert.equal((await f.service.processWebhook({eventId:checkout.eventId})).code,"CONFLICT");
+  assert.equal(f.events.get(checkout.eventId).status,"PROCESSED");
+  assert.deepEqual(f.dispatched,invoices.slice(0,3).map(r=>r.eventId));
+  assert.equal(f.events.get(invoices[3].eventId).status,"PENDING");
+  const retrieves=f.calls.filter(c=>c==="retrieve").length;
+  assert.equal((await f.service.processWebhook({eventId:checkout.eventId})).ok,true);
+  assert.deepEqual(f.dispatched,invoices.map(r=>r.eventId));assert.equal(f.calls.filter(c=>c==="retrieve").length,retrieves);
+  await f.service.processWebhook({eventId:checkout.eventId});assert.equal(f.dispatched.length,4);
+});
+
+test("catch-up excludes foreign scope, older intent receipts, unrelated subscription and unsupported events", async () => {
+  const f=catchUpFixture();f.clock.at=new Date(at.getTime()-1);
+  const old=await queueInvoice(f,"evt_olderintent");f.clock.at=new Date(at);await f.service.createCheckout({requestKey});
+  const foreign=await queueInvoice(f,"evt_foreigncustomer",{customer:"cus_other"});
+  const otherAccount=await queueInvoice(f,"evt_otheraccount");f.events.get(otherAccount.eventId).accountId="acct_other";
+  const subscription=await f.service.ingestWebhook(proof(f,{id:"evt_othersubscription",type:"customer.subscription.updated",objectId:"sub_other"}));
+  const unsupported=await f.service.ingestWebhook(proof(f,{id:"evt_unsupportedcatchup",type:"customer.updated"}));
+  const exact=await queueInvoice(f,"evt_exactcatchup");
+  const checkout=await f.service.ingestWebhook(proof(f));assert.equal((await f.service.processWebhook({eventId:checkout.eventId})).ok,true);
+  assert.deepEqual(f.dispatched,[exact.eventId]);
+  for(const [name,receipt] of Object.entries({old,foreign,otherAccount,subscription,unsupported})){assert.equal(receipt.ok,true,`${name}: ${JSON.stringify(receipt)}`);assert.equal(f.events.get(receipt.eventId).status,"PENDING");}
+});
+
+test("failed or falsely acknowledged sibling remains pending and makes duplicate Checkout retryable", async () => {
+  for(const response of [{ok:false,code:"UNAVAILABLE"},{ok:true,processed:true}]){
+    const f=catchUpFixture();await f.service.createCheckout({requestKey});const invoice=await queueInvoice(f,"evt_failure");
+    const checkout=await f.service.ingestWebhook(proof(f)),good=f.membershipService.processWebhook;
+    f.membershipService.processWebhook=async()=>response;
+    const result=await f.service.processWebhook({eventId:checkout.eventId});assert.equal(result.ok,false);
+    assert.equal(f.events.get(invoice.eventId).status,"PENDING");assert.equal(f.events.get(checkout.eventId).status,"PROCESSED");
+    f.membershipService.processWebhook=good;assert.equal((await f.service.processWebhook({eventId:checkout.eventId})).ok,true);
+    assert.equal(f.events.get(invoice.eventId).status,"PROCESSED");
+  }
+});
+
+test("known pending sibling prevents Checkout acknowledgement while lifecycle gate is closed", async () => {
+  const f=catchUpFixture();await f.service.createCheckout({requestKey});const invoice=await queueInvoice(f,"evt_closedgate");
+  const checkout=await f.service.ingestWebhook(proof(f));f.env.RUVANAS_RETAIL_REWARDS_STRIPE_MEMBERSHIP_TEST_ENABLED="false";
+  assert.equal((await f.service.processWebhook({eventId:checkout.eventId})).code,"FEATURE_DISABLED");
+  assert.equal(f.events.get(checkout.eventId).status,"PROCESSED");assert.equal(f.events.get(invoice.eventId).status,"PENDING");
+  assert.deepEqual(f.dispatched,[]);
+  f.env.RUVANAS_RETAIL_REWARDS_STRIPE_MEMBERSHIP_TEST_ENABLED="true";
+  assert.equal((await f.service.processWebhook({eventId:checkout.eventId})).ok,true);
+  assert.deepEqual(f.dispatched,[invoice.eventId]);
+});
+
+test("policy closure or exhausted elapsed budget stops catch-up before another sibling", async () => {
+  for(const stop of [f=>{f.env.RUVANAS_RETAIL_REWARDS_STRIPE_MEMBERSHIP_TEST_ENABLED="false";},f=>{f.clock.at=new Date(f.clock.at.getTime()+30001);}]){
+    const f=catchUpFixture();await f.service.createCheckout({requestKey});const first=await queueInvoice(f,"evt_first"),second=await queueInvoice(f,"evt_second");
+    const checkout=await f.service.ingestWebhook(proof(f)),apply=f.membershipService.processWebhook;
+    f.membershipService.processWebhook=async input=>{const result=await apply(input);stop(f);return result;};
+    assert.equal((await f.service.processWebhook({eventId:checkout.eventId})).ok,false);
+    assert.deepEqual(f.dispatched,[first.eventId]);assert.equal(f.events.get(second.eventId).status,"PENDING");
+  }
+});
+
+test("catch-up rechecks exact saved subscription and customer scope before dispatch", async () => {
+  for(const change of [f=>{[...f.attempts.values()][0].subscriptionId="sub_changed";},f=>{f.bindings.get("binding_one").customerId="cus_changed";}]){
+    const f=catchUpFixture();await f.service.createCheckout({requestKey});const invoice=await queueInvoice(f,"evt_scopechange");
+    const checkout=await f.service.ingestWebhook(proof(f)),read=f.db.rewardShopperStripeWebhookEvent.findMany;
+    f.db.rewardShopperStripeWebhookEvent.findMany=async args=>{const rows=await read(args);change(f);return rows;};
+    assert.equal((await f.service.processWebhook({eventId:checkout.eventId})).ok,false);
+    assert.deepEqual(f.dispatched,[]);assert.equal(f.events.get(invoice.eventId).status,"PENDING");
+  }
 });

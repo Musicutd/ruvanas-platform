@@ -22,7 +22,7 @@ async function bounded(promise) {
   finally { clearTimeout(timer); }
 }
 
-async function fixture(db, hooks = {}) {
+async function fixture(db, hooks = {}, { openCheckout = false } = {}) {
   const suffix = tag(), p = stripeMembershipProviderFixture({ customerId: `cus_${suffix}`, subscriptionId: `sub_${suffix}`, ...hooks });
   Object.assign(p.env, { RUVANAS_RETAIL_REWARDS_CHECKOUT_ADMISSION_TEST_ENABLED: "true",
     RUVANAS_REWARDS_STRIPE_TEST_ACCOUNT_ID: p.config.accountId,
@@ -46,13 +46,18 @@ async function fixture(db, hooks = {}) {
   f.membershipService = createShopperStripeMembershipService({ db, env: p.env, config: p.config, provider: f.provider, clock: p.clock });
   f.checkoutAccess = client => createShopperCheckoutAccess({ db, env: p.env, shopperToken: f.shopperToken, clock: p.clock }).loadShopper(client);
   const checkoutProvider = { preflightCustomer: async () => {}, createSession: async input => ({
-    sessionId: `cs_test_${suffix}`, customerId: p.customerId, subscriptionId: p.subscriptionId,
-    expiresAt: input.expiresAt, status: "complete", paymentStatus: "paid", url: null }) };
+    sessionId: `cs_test_${suffix}`, customerId: p.customerId, subscriptionId: openCheckout ? null : p.subscriptionId,
+    expiresAt: input.expiresAt, status: openCheckout ? "open" : "complete", paymentStatus: openCheckout ? "unpaid" : "paid",
+    url: openCheckout ? `https://checkout.stripe.com/c/pay/cs_test_${suffix}` : null }),
+    retrieveSession: async () => ({ sessionId: `cs_test_${suffix}`, customerId: p.customerId, subscriptionId: p.subscriptionId,
+      expiresAt: (await db.rewardShopperStripeCheckoutAttempt.findUnique({ where: { id: f.attemptId } })).expiresAt,
+      status: "complete", paymentStatus: "paid", url: null }) };
   f.billing = createShopperStripeBillingService({ db, env: p.env, config: p.config, provider: checkoutProvider,
     membershipService: f.membershipService, loadShopper: f.checkoutAccess, clock: p.clock });
   const checkout = await f.billing.createCheckout({ requestKey: randomUUID() });
-  assert.equal(checkout.ok, true, JSON.stringify(checkout)); assert.equal(checkout.attempt.status, "COMPLETE");
+  assert.equal(checkout.ok, true, JSON.stringify(checkout)); assert.equal(checkout.attempt.status, openCheckout ? "OPEN" : "COMPLETE");
   assert.equal(checkout.attempt.membershipChanged, false); f.attemptId = checkout.attempt.id;
+  f.sessionId = `cs_test_${suffix}`;
   assert.equal(await db.rewardShopperMembership.findUnique({ where: { shopperId: shopper.id } }), null);
   f.readMember = () => db.rewardShopperMembership.findUnique({ where: { shopperId: shopper.id } });
   f.readState = () => db.rewardShopperStripeMembership.findUnique({ where: { bindingId: binding.id } });
@@ -64,11 +69,12 @@ async function fixture(db, hooks = {}) {
 
 function verified(f, type = "invoice.paid", { eventId = `evt_${tag()}`, customerId = f.p.customerId, objectId,
   createdAt = f.p.clock(), unsigned = false } = {}) {
-  const invoice = type.startsWith("invoice."), timestamp = Math.floor(f.p.clock().getTime() / 1000);
+  const invoice = type.startsWith("invoice."), checkout = type.startsWith("checkout.session."), timestamp = Math.floor(f.p.clock().getTime() / 1000);
   const rawBody = Buffer.from(JSON.stringify({ id: eventId, object: "event", type,
     created: Math.floor(createdAt.getTime() / 1000), livemode: false, api_version: SHOPPER_STRIPE_WEBHOOK_API_VERSION,
-    data: { object: { id: objectId || (invoice ? f.p.invoice.id : f.p.subscriptionId),
-      object: invoice ? "invoice" : "subscription", livemode: false, customer: customerId } } }));
+    data: { object: { id: objectId || (invoice ? f.p.invoice.id : checkout ? f.sessionId : f.p.subscriptionId),
+      object: invoice ? "invoice" : checkout ? "checkout.session" : "subscription", livemode: false, customer: customerId,
+      ...(checkout ? { mode: "subscription" } : {}) } } }));
   const signature = `t=${timestamp},v1=${createHmac("sha256", SIGNING_SECRET).update(String(timestamp)).update(".").update(rawBody).digest("hex")}`;
   const proof = verifyShopperStripeWebhook({ rawBody, signature: unsigned ? "missing" : signature, secret: SIGNING_SECRET, clock: f.p.clock });
   if (!unsigned) assert.ok(proof); return proof;
@@ -233,6 +239,125 @@ test("PostgreSQL16 Stripe membership lifecycle uses verified provider evidence a
       assert.equal(await db.rewardShopperMembership.count({ where: { shopperId: f.shopper.id } }), 1);
       assert.equal((await f.readEvents()).length, 1); assert.equal((await f.readState()).version, 0);
     });
+    await t.test("early invoice is picked up by Checkout completion without another invoice delivery", async () => {
+      const f = await fixture(db, {}, { openCheckout: true }), early = await queue(f);
+      const receiptBefore = await db.rewardShopperStripeWebhookEvent.findUnique({ where: { id: early.eventId } });
+      assert.equal((await f.billing.processWebhook({ eventId: early.eventId })).code, "CONFLICT");
+      assert.equal(await f.readMember(), null);
+      const checkout = await deliver(f, "checkout.session.completed");
+      const receiptAfter = await db.rewardShopperStripeWebhookEvent.findUnique({ where: { id: early.eventId } });
+      assert.equal(receiptAfter.status, "PROCESSED"); assert.equal(receiptAfter.attemptId, f.attemptId);
+      for (const key of ["id", "eventId", "payloadDigest", "receivedAt", "providerCreatedAt"]) assert.deepEqual(receiptAfter[key], receiptBefore[key]);
+      assert.equal((await f.readMember()).status, "ACTIVE");
+      assert.equal((await f.readEvents()).length, 1);
+      assert.equal((await f.billing.processWebhook({ eventId: checkout.eventId })).ok, true);
+      assert.equal((await f.billing.processWebhook({ eventId: early.eventId })).ok, true);
+      assert.equal((await f.readEvents()).length, 1, "Redelivery must not duplicate the activation audit");
+    });
+    await t.test("concurrent first invoice and subscription activation complete with a fresh proof", async () => {
+      const f = await fixture(db), invoice = await queue(f), started = latch(), release = latch();
+      let reads = 0;
+      const delayed = createShopperStripeMembershipService({ db, env: f.p.env, config: f.p.config, clock: f.p.clock,
+        provider: { inspectSubscription: async input => {
+          reads += 1; const proof = await f.provider.inspectSubscription(input);
+          if (reads === 1) { started.resolve(); await bounded(release.promise); } return proof;
+        } } });
+      const pending = delayed.processWebhook({ eventId: invoice.eventId });
+      try {
+        await bounded(started.promise); await deliver(f, "customer.subscription.created");
+        release.resolve(); assert.equal((await pending).ok, true); assert.equal(reads, 2);
+        assert.deepEqual((await f.readEvents()).map(row => [row.effect, row.previousVersion, row.nextVersion]),
+          [["ACTIVATED", -1, 0], ["NO_CHANGE", 0, 1]]);
+        assert.equal(await db.rewardShopperMembership.count({ where: { shopperId: f.shopper.id } }), 1);
+        assert.equal((await db.rewardShopperStripeWebhookEvent.findUnique({ where: { id: invoice.eventId } })).status, "PROCESSED");
+      } finally { release.resolve(); await pending; }
+    });
+    await t.test("Checkout redelivery picks up pending invoice after reopening the local gate without reviving a canceled subscription", async () => {
+      const f = await fixture(db, {}, { openCheckout: true }), invoice = await queue(f);
+      assert.equal((await f.billing.processWebhook({ eventId: invoice.eventId })).code, "CONFLICT");
+      f.p.env.RUVANAS_RETAIL_REWARDS_STRIPE_MEMBERSHIP_TEST_ENABLED = "false";
+      const checkout = await queue(f, "checkout.session.completed");
+      assert.equal((await f.billing.processWebhook({ eventId: checkout.eventId })).ok, false);
+      assert.equal((await db.rewardShopperStripeWebhookEvent.findUnique({ where: { id: checkout.eventId } })).status, "PROCESSED");
+      assert.equal((await db.rewardShopperStripeWebhookEvent.findUnique({ where: { id: invoice.eventId } })).status, "PENDING");
+      cancel(f); f.p.env.RUVANAS_RETAIL_REWARDS_STRIPE_MEMBERSHIP_TEST_ENABLED = "true";
+      assert.equal((await f.billing.processWebhook({ eventId: checkout.eventId })).ok, true);
+      const saved = await db.rewardShopperStripeWebhookEvent.findUnique({ where: { id: invoice.eventId } });
+      assert.equal(saved.status, "PROCESSED"); assert.equal(saved.reasonCode, "NO_PAID_MEMBERSHIP");
+      assert.equal(await f.readMember(), null); assert.equal((await f.readEvents()).length, 0);
+    });
+    await t.test("serialization rollback discards its decision and refetches provider proof before committing once", async () => {
+      const f = await fixture(db), event = await queue(f); let decisions = 0, reads = 0;
+      const wrappedDb = new Proxy(db, { get(target, key) {
+        if (key === "$transaction") return (callback, options) => target.$transaction(async tx => callback(new Proxy(tx, { get(client, property) {
+          if (property === "rewardShopperStripeMembershipEvent") return new Proxy(client[property], { get(delegate, method) {
+            if (method === "create") return async args => {
+              const row = await delegate.create(args); decisions += 1;
+              if (decisions === 1) throw Object.assign(new Error("synthetic serialization rollback after writes"), { code: "P2034" });
+              return row;
+            };
+            const value = delegate[method]; return typeof value === "function" ? value.bind(delegate) : value;
+          } });
+          const value = client[property]; return typeof value === "function" ? value.bind(client) : value;
+        } })), options);
+        const value = target[key]; return typeof value === "function" ? value.bind(target) : value;
+      } });
+      const service = createShopperStripeMembershipService({ db: wrappedDb, env: f.p.env, config: f.p.config, clock: f.p.clock,
+        provider: { inspectSubscription: async input => { reads += 1; return f.provider.inspectSubscription(input); } } });
+      assert.equal((await service.processWebhook({ eventId: event.eventId })).ok, true);
+      assert.equal(reads, 2); assert.equal(decisions, 2);
+      assert.equal((await f.readEvents()).length, 1); assert.equal((await f.readState()).version, 0);
+      assert.equal((await f.readMember()).version, 1);
+    });
+    await t.test("serialization retries fetch new evidence and stop after three attempts", async () => {
+      const f = await fixture(db), event = await queue(f); let transactions = 0, reads = 0;
+      const wrappedDb = new Proxy(db, { get(target, key) {
+        if (key === "$transaction") return async () => { transactions += 1; throw Object.assign(new Error("synthetic serialization failure"), { code: "P2034" }); };
+        const value = target[key]; return typeof value === "function" ? value.bind(target) : value;
+      } });
+      const service = createShopperStripeMembershipService({ db: wrappedDb, env: f.p.env, config: f.p.config, clock: f.p.clock,
+        provider: { inspectSubscription: async input => { reads += 1; return f.provider.inspectSubscription(input); } } });
+      assert.equal((await service.processWebhook({ eventId: event.eventId })).code, "CONFLICT");
+      assert.equal(transactions, 3); assert.equal(reads, 3);
+      assert.equal(await f.readMember(), null); assert.equal((await f.readEvents()).length, 0);
+      assert.equal((await db.rewardShopperStripeWebhookEvent.findUnique({ where: { id: event.eventId } })).status, "PENDING");
+      assert.equal((await f.billing.processWebhook({ eventId: event.eventId })).ok, true);
+      assert.equal((await f.readEvents()).length, 1);
+    });
+    await t.test("caller catch-up deadline expiring after writes rolls back membership, decision and receipt", async () => {
+      const f = await fixture(db), event = await queue(f); let expired = false;
+      const wrappedDb = new Proxy(db, { get(target, key) {
+        if (key === "$transaction") return (callback, options) => target.$transaction(async tx => callback(new Proxy(tx, { get(client, property) {
+          if (property === "rewardShopperStripeMembershipEvent") return new Proxy(client[property], { get(delegate, method) {
+            if (method === "create") return async args => {
+              const row = await delegate.create(args);
+              assert.equal(await client.rewardShopperMembership.count({ where: { shopperId: f.shopper.id } }), 1);
+              expired = true; return row;
+            };
+            const value = delegate[method]; return typeof value === "function" ? value.bind(delegate) : value;
+          } });
+          const value = client[property]; return typeof value === "function" ? value.bind(client) : value;
+        } })), options);
+        const value = target[key]; return typeof value === "function" ? value.bind(target) : value;
+      } });
+      const service = createShopperStripeMembershipService({ db: wrappedDb, env: f.p.env, config: f.p.config, clock: f.p.clock, provider: f.provider });
+      const result = await service.processWebhook({ eventId: event.eventId }, () => { if (expired) throw Error("Synthetic caller deadline expired"); });
+      assert.equal(expired, true); assert.equal(result.code, "UNAVAILABLE");
+      assert.equal(await f.readMember(), null); assert.equal(await f.readState(), null); assert.equal((await f.readEvents()).length, 0);
+      assert.equal((await db.rewardShopperStripeWebhookEvent.findUnique({ where: { id: event.eventId } })).status, "PENDING");
+    });
+    await t.test("caller closure between retries prevents another provider request", async () => {
+      const f = await fixture(db), event = await queue(f); let expired = false, reads = 0;
+      const wrappedDb = new Proxy(db, { get(target, key) {
+        if (key === "$transaction") return async () => { expired = true; throw Object.assign(new Error("synthetic serialization conflict"), { code: "P2034" }); };
+        const value = target[key]; return typeof value === "function" ? value.bind(target) : value;
+      } });
+      const service = createShopperStripeMembershipService({ db: wrappedDb, env: f.p.env, config: f.p.config, clock: f.p.clock,
+        provider: { inspectSubscription: async input => { reads += 1; return f.provider.inspectSubscription(input); } } });
+      const result = await service.processWebhook({ eventId: event.eventId }, () => { if (expired) throw Error("Synthetic caller closed"); });
+      assert.equal(result.code, "UNAVAILABLE"); assert.equal(reads, 1); assert.equal(await f.readMember(), null);
+      assert.equal((await db.rewardShopperStripeWebhookEvent.findUnique({ where: { id: event.eventId } })).status, "PENDING");
+    });
     await t.test("current provider state wins over reordered old deliveries", async () => {
       const f = await fixture(db); await activate(f);
       const oldCreatedAt = f.p.clock(); f.p.renew(); await deliver(f);
@@ -244,17 +369,19 @@ test("PostgreSQL16 Stripe membership lifecycle uses verified provider evidence a
     });
     await t.test("in-flight older renewal cannot overwrite a committed cancellation", async () => {
       const f = await fixture(db); await activate(f); f.p.renew();
-      const queued = await queue(f), started = latch(), release = latch();
+      const queued = await queue(f), started = latch(), release = latch(); let reads = 0;
       const delayedProvider = { inspectSubscription: async input => {
+        reads += 1;
         const proof = await f.provider.inspectSubscription(input); started.resolve(); await bounded(release.promise); return proof;
       } };
       const delayed = createShopperStripeMembershipService({ db, env: f.p.env, config: f.p.config, provider: delayedProvider, clock: f.p.clock });
       const pending = delayed.processWebhook({ eventId: queued.eventId });
       try {
         await bounded(started.promise); cancel(f); await deliver(f, "customer.subscription.deleted");
-        release.resolve(); assert.equal((await pending).code, "CONFLICT");
+        release.resolve(); assert.equal((await pending).ok, true); assert.equal(reads, 2);
         assert.equal((await f.readMember()).status, "DISABLED");
-        assert.equal((await db.rewardShopperStripeWebhookEvent.findUnique({ where: { id: queued.eventId } })).status, "PENDING");
+        assert.equal((await db.rewardShopperStripeWebhookEvent.findUnique({ where: { id: queued.eventId } })).status, "PROCESSED");
+        assert.equal((await f.readEvents()).at(-1).effect, "TERMINAL_IGNORED");
         assert.equal((await f.billing.processWebhook({ eventId: queued.eventId })).ok, true);
         assert.equal((await f.readMember()).status, "DISABLED");
       } finally { release.resolve(); await pending; }
