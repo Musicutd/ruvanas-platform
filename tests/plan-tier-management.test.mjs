@@ -53,7 +53,7 @@ test("Super Admin plan editing locks stable authority and audits commercial chan
     readFile(new URL("../app/api/admin/plans/[planId]/route.js", import.meta.url), "utf8"),
     readFile(new URL("../app/admin/plans/PlanCatalogueEditor.js", import.meta.url), "utf8"),
     readFile(new URL("../app/admin/plans/page.js", import.meta.url), "utf8"),
-    readFile(new URL("../app/page.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/public-homepage-source/legacy-page.jsx", import.meta.url), "utf8"),
     readFile(new URL("../app/register/page.js", import.meta.url), "utf8")
   ]);
   assert.match(route, /access\.user\.role !== "SUPER_ADMIN"/);

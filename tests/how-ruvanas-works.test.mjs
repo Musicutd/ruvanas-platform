@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { guideIdsForEntitlements, ruvanasProductGuides } from "../lib/how-ruvanas-works.mjs";
 import { buildSubscriberNavigation } from "../lib/user-experience-navigation.mjs";
+import { renderShopperHomepage } from "../lib/shopper-homepage.mjs";
 
 test("one How it works page is linked prominently from subscriber navigation", () => {
   const navigation = buildSubscriberNavigation({ entitlements: {}, firstStationId: null });
@@ -19,14 +20,18 @@ test("the How it works link is rendered without opening a menu section", async (
   assert.match(shell, /section\.items\.filter\(\(item\) => !item\.topLevel\)/);
 });
 
-test("the public homepage links to a no-login How it works guide", async () => {
-  const [home, publicPage, client] = await Promise.all([
-    readFile(new URL("../app/page.js", import.meta.url), "utf8"),
+test("the public homepage explains Rewards and optional Retail audio while the existing guide remains available", async () => {
+  const [publicPage, client] = await Promise.all([
     readFile(new URL("../app/how-it-works/page.js", import.meta.url), "utf8"),
     readFile(new URL("../app/dashboard/how-it-works/HowItWorksClient.js", import.meta.url), "utf8")
   ]);
-  assert.match(home, /href="\/how-it-works">How it works/);
-  assert.match(home, /href="\/how-it-works">See how it works/);
+  const { body: home } = renderShopperHomepage();
+  assert.match(home, /href="#for-businesses"/);
+  assert.match(home, /id="for-businesses"/);
+  assert.match(home, /href="#how-it-works"/);
+  assert.match(home, /id="how-it-works"/);
+  assert.match(home, /<summary>About Retail Radio<\/summary>/);
+  assert.doesNotMatch(home, /href="\/how-it-works/);
   assert.match(publicPage, /<HowItWorksClient publicView \/>/);
   assert.doesNotMatch(publicPage, /getActiveOrganisationContext|redirect\(/);
   assert.match(client, /publicView \? "\/register" : product\.startHref/);
