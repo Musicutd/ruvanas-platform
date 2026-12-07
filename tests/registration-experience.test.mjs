@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import { PUBLIC_PLAN_CATALOGUE } from "../lib/product-plan-catalogue.mjs";
+import { renderShopperHomepage } from "../lib/shopper-homepage.mjs";
 import {
   formatMonthlyPlanPrice,
   registrationPlanOptions,
@@ -113,11 +114,11 @@ test("database-backed Retail registration keeps the Focused policy and existing 
 });
 
 test("registration UI preserves a guided, accessible and product-aware submission", async () => {
-  const [page, journey, styles, homepage] = await Promise.all([
+  const [page, journey, styles, retainedHomepage] = await Promise.all([
     readFile(new URL("../app/register/page.js", import.meta.url), "utf8"),
     readFile(new URL("../app/register/RegisterJourney.js", import.meta.url), "utf8"),
     readFile(new URL("../app/register/register.module.css", import.meta.url), "utf8"),
-    readFile(new URL("../app/page.js", import.meta.url), "utf8")
+    readFile(new URL("../assets/public-homepage-source/legacy-page.jsx", import.meta.url), "utf8")
   ]);
 
   assert.match(page, /resolveRegistrationDeepLink/);
@@ -136,8 +137,9 @@ test("registration UI preserves a guided, accessible and product-aware submissio
   assert.match(styles, /:focus-visible|:focus-within/);
   assert.match(styles, /@media \(max-width: 680px\)/);
   assert.match(styles, /prefers-reduced-motion/);
-  assert.match(homepage, /registrationProducts/);
-  assert.match(homepage, /pricingFamilyDefinitions\.filter\(\(family\) => isHomepageProductVisible\(family\.productId\)\)/);
+  assert.match(retainedHomepage, /registrationProducts/);
+  assert.match(retainedHomepage, /pricingFamilyDefinitions\.filter\(\(family\) => isHomepageProductVisible\(family\.productId\)\)/);
+  const { html: homepage } = renderShopperHomepage();
   assert.match(homepage, /href="\/login"/);
   assert.doesNotMatch(homepage, /\/register(?:\/free-access|\?platform=)/);
   assert.doesNotMatch(homepage, /price: "9\.99"|price: "29"|price: "119"/);

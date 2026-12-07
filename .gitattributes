@@ -4,3 +4,5 @@
 /assets/private-preview-public-site/how-it-works/index.html text eol=lf
 /assets/public-homepage-source/index.html text eol=lf
 /prisma/migrations/20261208000000_private_preview_subscriber_testing/migration.sql text eol=lf
+# The homepage CSP pins the embedded initializer source.
+/lib/shopper-homepage.mjs text eol=lf

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { renderShopperHomepage } from "../lib/shopper-homepage.mjs";
 import {
   SELF_SERVICE_REGISTRATION_ENABLED,
   SELF_SERVICE_REGISTRATION_MESSAGE,
@@ -8,10 +9,9 @@ import {
 } from "../lib/registration-availability.mjs";
 
 test("paid and trial self-service registration is disabled until payments are ready", async () => {
-  const [route, page, homepage, login, publicGuide] = await Promise.all([
+  const [route, page, login, publicGuide] = await Promise.all([
     readFile(new URL("../app/api/auth/register/route.js", import.meta.url), "utf8"),
     readFile(new URL("../app/register/page.js", import.meta.url), "utf8"),
-    readFile(new URL("../app/page.js", import.meta.url), "utf8"),
     readFile(new URL("../app/login/page.js", import.meta.url), "utf8"),
     readFile(new URL("../app/how-it-works/page.js", import.meta.url), "utf8")
   ]);
@@ -37,10 +37,12 @@ test("paid and trial self-service registration is disabled until payments are re
   assert.match(page, /Plan registration is temporarily paused/);
   assert.match(page, /All paid and trial tiers remain unavailable/);
   assert.match(page, /\/register\/free-access/);
-  assert.match(homepage, /priceCtaDisabled/);
-  assert.match(homepage, /Registration paused/);
-  assert.match(homepage, /href="\/login">Log in with issued code/);
-  assert.doesNotMatch(homepage, /\/register(?:\/free-access|\?platform=)/);
+  const { html: homepage } = renderShopperHomepage();
+  assert.match(homepage, /href="#sign-in"/);
+  assert.match(homepage, /id="sign-in"/);
+  assert.match(homepage, /href="\/login"/);
+  assert.match(homepage, /(?:sign.?in|registration|accounts?)[^<.]{0,100}(?:not (?:available|open|live)|unavailable|disabled|paused)|(?:not (?:available|open|live)|unavailable|disabled|paused)[^<.]{0,100}(?:sign.?in|registration|accounts?)/i);
+  assert.doesNotMatch(homepage, /href="[^"#]*(?:register|sign-?up)|\/api\/|<form\b/i);
   assert.doesNotMatch(login, /href="\/register"/);
   assert.match(login, /href="\/register\/free-access"/);
   assert.match(publicGuide, /href="\/register\/free-access"/);

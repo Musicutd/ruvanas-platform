@@ -5,6 +5,7 @@ const nextConfig = {
   // Node's installed-package resolution instead of relocating it into a chunk.
   serverExternalPackages: ["ffprobe-static"],
   outputFileTracingIncludes: {
+    "/": ["./assets/shopper-homepage/*.webp"],
     "/public-marketing/[[...path]]": ["./assets/private-preview-public-site/**/*"]
   },
   experimental: {

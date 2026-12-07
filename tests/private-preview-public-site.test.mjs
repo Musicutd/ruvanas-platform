@@ -8,6 +8,8 @@ import { publicMarketingResponse } from "../lib/private-preview-public-site-resp
 import { publicPlansForProduct } from "../lib/product-plan-catalogue.mjs";
 import { ruvanasProductGuides } from "../lib/how-ruvanas-works.mjs";
 import { buildPublicHomepage, PUBLIC_HOMEPAGE_PRODUCT_FAMILIES } from "../lib/public-homepage-launch.mjs";
+import { SHOPPER_HOMEPAGE_REVISION } from "../lib/shopper-homepage.mjs";
+import { readShopperHomepage } from "../lib/shopper-homepage-document.mjs";
 
 const policy = { enabled: true, valid: true, publicSite: true };
 const root = resolve("assets/private-preview-public-site");
@@ -39,9 +41,7 @@ test("public manifest contains only the two frozen internal HTML documents, not 
     "/public-marketing/how-it-works/index.html/", "__proto__", null, undefined]) assert.equal(publicMarketingDocument(pathname), null);
 });
 
-test("reviewed homepage launch preserves full source, guide provenance and frozen page safety controls", async () => {
-  let maskedPrices = 0;
-  let loginLinks = 0;
+test("reviewed shopper homepage preserves full pillar source, guide provenance and frozen safety controls", async () => {
   for (const document of Object.values(PUBLIC_MARKETING_DOCUMENTS)) {
     const bytes = await readFile(join(root, document.file));
     const html = bytes.toString("utf8");
@@ -49,40 +49,62 @@ test("reviewed homepage launch preserves full source, guide provenance and froze
     assert.equal(hash(bytes), document.sha256);
     assert.doesNotMatch(html, /\r/, "manifest checks exact LF-normalized bytes");
     if (document.file === "index.html") {
-      assert.equal(document.reviewedRevision, "RETAIL_ONLY_HOMEPAGE_V1");
+      assert.equal(document.reviewedRevision, "REWARDS_PRELAUNCH_V1");
+      assert.equal(document.reviewedRevision, SHOPPER_HOMEPAGE_REVISION);
       const retained = await readFile(resolve("assets/public-homepage-source/index.html"));
       assert.equal(hash(retained), document.retainedHomepageSourceSha256LF);
       assert.equal(document.retainedHomepageSourceSha256LF, "a13287d77e4a9c8cc00dc230279256cf3dc891ea33720420f312fb1a83901c05");
-      assert.equal(buildPublicHomepage(retained.toString("utf8")), html);
+      assert.equal((await readShopperHomepage()).html, html);
+      const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(match => match[1]);
+      assert.equal(scripts.length, 1, "only the reviewed inline sample filters execute");
+      assert.equal((html.match(/<script\b/gi) || []).length, 1);
+      assert.equal(createHash("sha256").update(scripts[0]).digest("base64"), document.scriptSha256);
+      assert.doesNotMatch(scripts[0], /fetch\s*\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|serviceWorker|localStorage|sessionStorage|document\.cookie|navigator\.geolocation|https?:\/\/|\/api\//i);
+      const images = [...html.matchAll(/<img\b[^>]*\bsrc="([^"]+)"[^>]*>/gi)];
+      assert.ok(images.length >= 3, "sample offers use bundled lifestyle images");
+      for (const [, src] of images) assert.match(src, /^data:image\/webp;base64,[A-Za-z0-9+/]+=*$/);
+      assert.equal((html.match(/\bsrc=/gi) || []).length, images.length, "no other source requests are present");
+      assert.doesNotMatch(html, /<form\b|<(?:link|iframe|audio|video)\b|\bsrcset=|\son[a-z]+\s*=|url\(/i);
+      assert.match(html, /fictional/i);
+      assert.match(html, /(?:claiming|claims?|redemption)[^<.]{0,80}(?:unavailable|disabled|not (?:available|live))|(?:cannot|can(?:&apos;|&#39;|')t) (?:be )?claim/i);
+      assert.doesNotMatch(html, /class="maskedPrice"/);
     } else {
       assert.equal(document.reviewedRevision, "RETAIL_FOCUSED_AUDIO_ONLY_V1");
+      assert.equal(document.sha256, "8177e0132c0a8cace70b5421be52c8c456538437f337e878c008b12ff6cdcdd2",
+        "the frozen guide is byte-for-byte unchanged");
       assert.equal(hash(Buffer.from(unchangedOutsideRetail(html, document.file))), document.unchangedOutsideRetailSha256LF,
         "the existing product guides are unchanged by this homepage launch");
+      assert.doesNotMatch(html, /<form\b|<input\b|<script\b|<(?:link|img|iframe|audio|video)\b|\bsrc(?:set)?=|url\(/i);
+      assert.equal(document.scriptSha256, undefined);
+      assert.doesNotMatch(html, /[€£$]\s*\d/);
     }
     const masks = (html.match(/class="maskedPrice" aria-hidden="true"/g) || []).length;
     const links = (html.match(/href="\/login"/g) || []).length;
     assert.equal(masks, document.maskedPrices);
     assert.equal(links, document.loginLinks);
-    maskedPrices += masks;
-    loginLinks += links;
-    assert.doesNotMatch(html, /<form\b|<input\b|<script\b|<(?:link|img|iframe|audio|video)\b|\bsrc(?:set)?=|url\(/i);
     assert.doesNotMatch(html, /href="(?:https?:|\/api\/|[^"#]*(?:register|sign-?up|checkout))/i);
-    assert.doesNotMatch(html, /[€£$]\s*\d/);
   }
-  assert.equal(maskedPrices, 5);
-  assert.equal(loginLinks, 7);
 });
 
-test("only Retail is exposed on the homepage while all seven pillar structures remain available for later launches", async () => {
+test("the shopper homepage keeps business entry points subordinate and all seven pillar structures retained", async () => {
   assert.deepEqual(PUBLIC_HOMEPAGE_PRODUCT_FAMILIES, ["RETAIL"]);
   const html = await readFile(join(root, "index.html"), "utf8");
   const body = html.slice(html.indexOf("<body"));
-  assert.equal((body.match(/class="platformCard"/g) || []).length, 1);
-  assert.deepEqual([...body.matchAll(/id="pricing-([a-z]+)"/g)].map(m => m[1]), ["retail"]);
-  assert.doesNotMatch(body, /School|Ruvanas (?:Health|Faith|Organisations|Inside)|Complete Online Radio|pricing-(?:school|online|health|faith|organisations|corrections)|digital displays?|signage|Seven platforms|Six specialised/i);
-  assert.match(html, /<title>Ruvanas \| Retail Radio<\/title>/);
-  assert.match(body, /href="\/how-it-works\/#retail"/);
+  assert.equal((body.match(/class="platformCard"/g) || []).length, 0);
+  assert.deepEqual([...body.matchAll(/id="pricing-([a-z]+)"/g)].map(m => m[1]), []);
+  assert.doesNotMatch(body, /Ruvanas (?:School|Health|Faith|Organisations|Inside)|Complete Online Radio|pricing-(?:school|online|health|faith|organisations|corrections)|digital displays?|signage|Seven platforms|Six specialised/i);
+  assert.match(body, /href="#for-businesses"/);
+  assert.match(body, /id="for-businesses"/);
+  assert.match(body, /href="#sign-in"/);
+  assert.match(body, /id="sign-in"/);
+  assert.match(body, /href="\/login"/);
+  assert.match(body, /<summary>About Retail Radio<\/summary>/);
+  assert.doesNotMatch(body, /href="\/how-it-works/);
   const retained = await readFile(resolve("assets/public-homepage-source/index.html"), "utf8");
+  const retailOnly = buildPublicHomepage(retained);
+  assert.equal((retailOnly.match(/class="platformCard"/g) || []).length, 1);
+  assert.deepEqual([...retailOnly.matchAll(/id="pricing-([a-z]+)"/g)].map(match => match[1]), ["retail"]);
+  assert.match(retailOnly, /<title>Ruvanas \| Retail Radio<\/title>/);
   const all = ["RETAIL", "SCHOOL", "ONLINE", "HEALTH", "FAITH", "ORGANISATIONS", "CORRECTIONS"];
   const expanded = buildPublicHomepage(retained, all);
   assert.equal((expanded.match(/class="platformCard"/g) || []).length, 7);
@@ -91,10 +113,11 @@ test("only Retail is exposed on the homepage while all seven pillar structures r
   assert.throws(() => buildPublicHomepage(retained, ["UNKNOWN"]));
   assert.throws(() => buildPublicHomepage(retained.replace('class="platformCard"', 'class="changed"')));
   assert.equal(publicMarketingDocument("/public-homepage-source/index.html"), null);
+  assert.equal(publicMarketingDocument("/public-homepage-source/legacy-page.jsx"), null);
 });
 
-test("frozen Retail cards match the five canonical audio plans with Focused catalogue included and no display offering", async () => {
-  const html = await readFile(join(root, "index.html"), "utf8");
+test("retained Retail cards match the five canonical audio plans with Focused catalogue included and no display offering", async () => {
+  const html = buildPublicHomepage(await readFile(resolve("assets/public-homepage-source/index.html"), "utf8"));
   const section = html.match(retailPricing)?.[0];
   assert.ok(section, "Retail pricing is present");
   const cards = [...section.matchAll(/<article\b[\s\S]*?<\/article>/g)].map(match => match[0]);
@@ -148,7 +171,13 @@ test("GET and HEAD serve exact frozen bytes for public aliases and internal rewr
       assert.equal(response.headers.get("content-length"), String(document.bytes));
       assert.equal(response.headers.get("etag"), `"${document.sha256}"`);
       assert.match(response.headers.get("cache-control"), /^public, max-age=300/);
-      assert.match(response.headers.get("content-security-policy"), /script-src 'none'/);
+      const csp = response.headers.get("content-security-policy");
+      const directives = Object.fromEntries(csp.split(";").map(part => part.trim().split(/\s+/)).map(([key, ...values]) => [key, values.join(" ")]));
+      assert.equal(directives["default-src"], "'none'");
+      assert.equal(directives["script-src"], document.scriptSha256 ? `'sha256-${document.scriptSha256}'` : "'none'");
+      if (document.scriptSha256) assert.equal(directives["img-src"], "data:");
+      else assert.ok(!directives["img-src"] || directives["img-src"] === "'none'");
+      assert.equal(directives["connect-src"], "'none'");
       assert.match(response.headers.get("content-security-policy"), /form-action 'none'/);
       assert.match(response.headers.get("content-security-policy"), /frame-ancestors 'none'; base-uri 'none'/);
       assert.equal(response.headers.get("set-cookie"), null);

@@ -7,6 +7,7 @@ import { ORGANISATION_TEMPLATES, canTransitionOrganisationEvent, organisationNet
 import { subscriberProductAccess } from "../lib/product-access.mjs";
 import { studioDestinationAvailability, studioWorkflowPath } from "../lib/studio-product-handoff.mjs";
 import { BETA_PRODUCTS } from "../lib/beta-operations.mjs";
+import { renderShopperHomepage } from "../lib/shopper-homepage.mjs";
 
 test("ORG.0 dependency and ORG.1 catalogue preserve Organisations within seven products and 35 plans", async () => {
   assert.deepEqual(RUVANAS_PRODUCTS, ["RETAIL", "SCHOOL", "ONLINE", "HEALTH", "FAITH", "ORGANISATIONS", "CORRECTIONS"]);
@@ -82,15 +83,16 @@ test("ORG.6 Studio destinations and ORG.11 beta authority include Organisations"
 });
 
 test("ORG.12-ORG.13 public education and release boundaries are explicit", async () => {
-  const [homepage, howItWorks, navigation, workspace] = await Promise.all([
-    readFile(new URL("../app/page.js", import.meta.url), "utf8"),
+  const [retainedHomepage, howItWorks, navigation, workspace] = await Promise.all([
+    readFile(new URL("../assets/public-homepage-source/legacy-page.jsx", import.meta.url), "utf8"),
     readFile(new URL("../lib/how-ruvanas-works.mjs", import.meta.url), "utf8"),
     readFile(new URL("../lib/user-experience-navigation.mjs", import.meta.url), "utf8"),
     readFile(new URL("../app/dashboard/organisations/workspace/OrganisationsWorkspace.js", import.meta.url), "utf8")
   ]);
-  assert.match(homepage, /Built for Retail/);
-  assert.match(homepage, /isHomepageProductVisible\("ORGANISATIONS"\)/);
-  assert.match(homepage, /Ruvanas Organisations/);
+  assert.match(retainedHomepage, /Built for Retail/);
+  assert.match(retainedHomepage, /isHomepageProductVisible\("ORGANISATIONS"\)/);
+  assert.match(retainedHomepage, /Ruvanas Organisations/);
+  assert.doesNotMatch(renderShopperHomepage().body, /Ruvanas Organisations|pricing-organisations/);
   assert.match(howItWorks, /id: "organisations"/);
   assert.match(navigation, /organisationsHome|SUBSCRIBER_PRODUCT_LIST/);
   assert.match(workspace, /Publication surfaces/);
