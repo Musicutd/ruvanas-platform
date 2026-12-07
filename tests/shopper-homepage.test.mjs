@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { renderShopperHomepage } from "../lib/shopper-homepage.mjs";
+import { renderShopperHomepage, SHOPPER_HOMEPAGE_PUBLIC_IMAGES } from "../lib/shopper-homepage.mjs";
 
 test("homepage documents and CSP script bytes are identical across LF and CRLF source checkouts", async () => {
   const source = (await readFile(new URL("../lib/shopper-homepage.mjs", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
@@ -41,7 +41,7 @@ test("the live homepage uses the shared static renderer without a database, sess
     readFile(new URL("../app/components/ShopperHomepage.js", import.meta.url), "utf8"),
     readFile(new URL("../lib/shopper-homepage-document.mjs", import.meta.url), "utf8")
   ]);
-  assert.match(page, /readShopperHomepage\(\)/);
+  assert.match(page, /renderShopperHomepage\(\{ images: SHOPPER_HOMEPAGE_PUBLIC_IMAGES \}\)/);
   assert.match(page, /<ShopperHomepage body=\{body\} css=\{css\}/);
   assert.match(client, /initialiseShopperHomepage\(rootRef\.current\)/);
   assert.match(document, /renderShopperHomepage/);
@@ -59,7 +59,7 @@ test("shopper preview navigation stays within document anchors and the existing 
   assert.doesNotMatch(body, /href="[^"#]*(?:register|claim|redeem)|\/api\/|<form\b/i);
 });
 
-test("homepage photography accepts only embedded WebP data and cannot inject remote media or markup", () => {
+test("homepage photography accepts only reviewed WebP data or fixed public copies and cannot inject remote media or markup", () => {
   for (const key of ["hero", "fashion", "dining", "home"]) {
     for (const src of ["https://tracker.invalid/pixel.webp", "/unreviewed.webp", "data:image/svg+xml;base64,PHN2Zz4=", "data:text/html;base64,PHNjcmlwdD4=", 'data:image/webp;base64,eA==" onerror="alert(1)']) {
       assert.throws(() => renderShopperHomepage({ images: { [key]: src } }), /embedded reviewed WebP/);
@@ -68,6 +68,25 @@ test("homepage photography accepts only embedded WebP data and cannot inject rem
   assert.doesNotMatch(renderShopperHomepage().html, /<img\b/, "missing assets never fall back to an external source");
   const { body } = renderShopperHomepage({ images: { hero: "data:image/webp;base64,UklGRg==" } });
   assert.match(body, /src="data:image\/webp;base64,UklGRg=="/);
+});
+
+test("the React page uses byte-identical fixed public photographs without serializing embedded image payloads", async () => {
+  const { body } = renderShopperHomepage({ images: SHOPPER_HOMEPAGE_PUBLIC_IMAGES });
+  assert.doesNotMatch(body, /data:image/);
+  assert.ok(Buffer.byteLength(body) < 40_000, "image bytes must not be copied into Next's serialized component properties");
+  for (const [key, src] of Object.entries(SHOPPER_HOMEPAGE_PUBLIC_IMAGES)) {
+    assert.equal(src, `/images/shopper-homepage/${key}.webp`);
+    const [original, copy] = await Promise.all([
+      readFile(new URL(`../assets/shopper-homepage/${key}.webp`, import.meta.url)),
+      readFile(new URL(`../public${src}`, import.meta.url))
+    ]);
+    assert.deepEqual(copy, original, `${key} keeps the reviewed image bytes`);
+    assert.ok(body.includes(`src="${src}"`));
+    for (const unsafe of [`${src}?tracking=1`, `${src}#fragment`, `https://ruvanas.com${src}`,
+      `/images/shopper-homepage/${key === "hero" ? "home" : "hero"}.webp`]) {
+      assert.throws(() => renderShopperHomepage({ images: { [key]: unsafe } }), /embedded reviewed WebP/);
+    }
+  }
 });
 
 test("sample vouchers explain reuse and keep every claim control disabled", () => {

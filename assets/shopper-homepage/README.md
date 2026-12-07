@@ -2,6 +2,11 @@
 
 Created 2026-11-18 with the built-in image_gen tool (photorealistic-natural). These are AI-generated illustrative scenes, not photographs of actual partner businesses.
 
+The four files in `public/images/shopper-homepage/` are byte-identical copies for
+the standard Next.js page. This avoids embedding the photographs twice in HTML
+and React's serialized component properties. The frozen private-preview document
+continues embedding these original files; its CSP permits only data images.
+
 Original PNGs remain in the tool's generated_images directory. WebP files were produced only by resizing and format conversion; no compositing, retouching, or edits. Hero is 1672 × 941; category assets are 959 × 540. WebP quality 86.
 
 ## hero.webp

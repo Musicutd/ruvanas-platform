@@ -140,3 +140,19 @@ blocking issue. Rewards, registration, billing, schema, dependencies, middleware
 and encoder code remain unchanged. No migration is required. GitHub CI and live
 deployment evidence will be saved under
 `output/rewards-homepage-release-20261207/` outside the repository.
+
+CI identified two integration gaps before deployment: the release smoke test
+still expected the previous headline, and the standard Next.js response duplicated
+embedded photographs in HTML and serialized component properties (1,719,280
+bytes, above the unchanged 1,500,000-byte budget). The smoke expectation now
+matches the new heading. The Next page uses four fixed, byte-identical public
+image copies; the frozen document, its image embedding and CSP remain unchanged.
+Only those exact key-specific paths are accepted alongside reviewed data images.
+
+After this correction, 43 focused Node 20 checks, the production build, all 19
+built-application smoke checks and all seven performance targets passed locally.
+The full homepage HTML response was 88,782 bytes, with a local p95 of 60 ms.
+All four image URLs returned the original reviewed WebP bytes, and Chrome
+confirmed that they decoded and that filtering and the voucher dialog worked.
+These local timings are not production performance promises. Replacement CI
+must still pass all ten jobs before the exact corrected commit is deployed.
