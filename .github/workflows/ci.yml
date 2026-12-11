@@ -628,6 +628,61 @@ jobs:
           fi
           RUVANAS_FREE_MERCHANT_CI_SERVER_ADDRESS="$address" node --test --test-concurrency=1 tests/integration/retail-rewards-free-merchants-database.test.mjs
 
+  rewards-free-shopper-renewal-database:
+    # Dedicated disposable fixture for accepted free-shop shopper renewal.
+    # Retains synthetic history until teardown; no website or provider runs.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: free_shopper_renewal_ci
+          POSTGRES_PASSWORD: free_shopper_renewal_ci
+          POSTGRES_DB: ruvanas_free_shopper_renewal_ci
+          PGDATA: /var/lib/postgresql/data/free-shopper-renewal-ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U free_shopper_renewal_ci -d ruvanas_free_shopper_renewal_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://free_shopper_renewal_ci:free_shopper_renewal_ci@127.0.0.1:5432/ruvanas_free_shopper_renewal_ci?schema=public&connection_limit=6&pool_timeout=10
+      RUVANAS_REWARDS_DATABASE_URL: postgresql://free_shopper_renewal_ci:free_shopper_renewal_ci@127.0.0.1:5432/ruvanas_free_shopper_renewal_ci?schema=public&connection_limit=6&pool_timeout=10
+      RUN_DATABASE_TESTS: "1"
+      RUVANAS_REWARDS_FREE_SHOPPER_RENEWAL_CI_TEST: "1"
+      RUVANAS_RETAIL_REWARDS_ENABLED: "false"
+      RUVANAS_RETAIL_REWARDS_PUBLIC_CLAIMS_ENABLED: "false"
+      RUVANAS_RETAIL_REWARDS_STRIPE_WEBHOOK_ENABLED: "false"
+      RUVANAS_PUBLIC_REGISTRATION_ENABLED: "false"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+      - name: Generate Prisma client
+        run: npx prisma generate
+      - name: Replay migrations on dedicated PostgreSQL 16
+        run: npx prisma migrate deploy
+      - name: Verify migration history is clean
+        run: npx prisma migrate status
+      - name: Verify membership renewal, retained history, audit and concurrent authority changes
+        env:
+          FREE_SHOPPER_RENEWAL_CI_POSTGRES_CONTAINER_ID: ${{ job.services.postgres.id }}
+        run: |
+          address=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$FREE_SHOPPER_RENEWAL_CI_POSTGRES_CONTAINER_ID")
+          if [[ ! "$address" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Dedicated PostgreSQL container address could not be verified.'
+            exit 1
+          fi
+          RUVANAS_FREE_SHOPPER_RENEWAL_CI_SERVER_ADDRESS="$address" node --test --test-concurrency=1 tests/retail-rewards-free-shopper-renewal-database.test.mjs
+
   encoder-image:
     runs-on: ubuntu-latest
     timeout-minutes: 20
