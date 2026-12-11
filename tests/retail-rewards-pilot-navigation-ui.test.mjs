@@ -80,13 +80,13 @@ test("pilot denied offer management keeps cashier and fallback navigation within
   }
 });
 
-test("ordinary offer-management denial retains the existing Retail fallback", async () => {
+test("ordinary offer-management denial returns to its workspace without assuming a Retail Radio subscription", async () => {
   const Page = loadUi("app/dashboard/retail/rewards/page.js", {
     env: { RUVANAS_RETAIL_REWARDS_ENABLED: "true" }, checkout: true
   });
   const html = renderToStaticMarkup(await Page());
-  assert.match(html, /href="\/dashboard\/retail">Back to Retail/);
-  assert.doesNotMatch(html, /pilot-sign-in/);
+  assert.match(html, /href="\/dashboard">Back to your workspace/);
+  assert.doesNotMatch(html, /pilot-sign-in|href="\/dashboard\/retail"/);
   assert.match(html, /href="\/dashboard\/retail\/rewards\/redeem"/);
 });
 

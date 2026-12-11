@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createRewardReportingService } from "../lib/retail-rewards/reporting-service.mjs";
 import { readReportsPolicy, reportQuerySchema } from "../lib/retail-rewards/reports-contracts.mjs";
 import { fixture, clone, NOW, terms } from "./fixtures/rewards-checkout.mjs";
+import { freeMerchantParticipation } from "./fixtures/rewards-free-merchant.mjs";
 
 function setup() {
   const f = fixture();
@@ -35,6 +36,7 @@ function setup() {
         reversal: source.reversals.find(c => c.redemptionId === row.id) || null };
     }
     const delegate = key => ({
+      async findUnique(input) { return await this.findFirst(input) ?? null; },
       async findFirst({ where, select } = {}) { f.calls.push([key, "read", clone(where)]); return project(source[key].find(row => matches(row, where)), select); },
       async findMany({ where, select, orderBy = [], skip = 0, take } = {}) {
         f.calls.push([key, "list", clone(where), { take, skip }]);
@@ -45,7 +47,7 @@ function setup() {
         }).slice(skip, take === undefined ? undefined : skip + take).map(row => project(expand(key, row), select));
       }
     });
-    return { rewardProgram: delegate("programs"), rewardEntitlementGrant: delegate("grants"), rewardStaffGrant: delegate("staff"), location: delegate("locations"),
+    return { rewardProgram: delegate("programs"), rewardEntitlementGrant: delegate("grants"), rewardMerchantParticipation: delegate("participations"), rewardStaffGrant: delegate("staff"), location: delegate("locations"),
       rewardClaim: delegate("claims"), rewardRedemption: delegate("receipts") };
   }
   f.db = { ...client(f.data), async $transaction(fn, options) {
@@ -58,6 +60,28 @@ function setup() {
   f.query = { locationId: "shop-one", fromDate: "2026-11-08", toDate: "2026-11-14" };
   return f;
 }
+
+function freeMerchant(f) {
+  f.data.participations = [freeMerchantParticipation(f.data.grants[0])]; f.data.grants = [];
+  f.context.membership.organisation.subscription = null; f.data.organisations[0].subscription = null;
+  return f;
+}
+
+test("free merchant reports and export use own immutable receipts without a radio plan", async () => {
+  const f = freeMerchant(setup()), report = await f.service.report(f.query);
+  assert.equal(report.ok, true, JSON.stringify(report)); assert.equal(report.summary.successfulUses, 1);
+  assert.equal((await f.service.exportReport(f.query)).ok, true);
+  assert.equal((await f.service.report({ ...f.query, locationId: "foreign-shop" })).ok, false);
+  assert.equal(f.calls.some(row => row[0] === "grants"), false);
+  f.data.participations[0].status = "SUSPENDED";
+  assert.equal((await f.service.report(f.query)).ok, false);
+});
+
+test("free participation revision changes after a report snapshot prevent disclosure", async () => {
+  const f = freeMerchant(setup());
+  f.afterTransaction = () => { f.data.participations[0].version += 1; };
+  const result = await f.service.report(f.query); assert.equal(result.ok, false); assert.equal(result.receipts, undefined);
+});
 
 test("reports are strictly default off before auth, time or DB and independent of checkout", async () => {
   const no = () => { throw new Error("Forbidden access"); };

@@ -1,5 +1,9 @@
 # Ruvanas account roles and Rewards shopper journey
 
+## Current commercial decision, 10 December 2026
+
+Shoppers pay for monthly or annual Rewards membership; participating shops are free. Retail Radio is an optional separate business subscription. Rewards redemptions carry no platform commission or percentage fee. The local free-merchant candidate supplies an independent shop entitlement; no hosted conversion or activation is implied. [The continuation brief](CODEX_BRIEF.md) supersedes the older add-on/unspecified-pricing assumptions below while preserving their implementation history.
+
 ## Confirmed product direction
 
 On 14 November 2026, the project owner clarified three account categories: Super Admin, Client Admin and Shopper / Subscriber. In Rewards product language, a subscriber is the shopper using coupons. A business using Ruvanas is a client, with its own Client Admin and client plan.
@@ -20,7 +24,7 @@ These categories describe access contexts, not a rule that every person must hav
 
 ## Shopper experience
 
-The required target journey is: category (for example Fashion, Restaurants or Home) → participating shop → that shop's available coupons → offer terms → claim or save → redemption.
+The required target journey is: location → category (for example Fashion, Restaurants or Home) → participating shop → that shop's available coupon cards and terms → saved wallet → checkout code → authorised shop confirmation → savings and uses left. Saving is not claiming; claiming or viewing a code does not consume a use.
 
 One shop can publish multiple offers. Examples include 15% off everything, a separate 10% offer, or 10% off a purchase of at least €50. Each offer defines its eligible items and shops, minimum spend, validity and usage rules. A repeat-use benefit may permit repeated qualifying purchases, but each redemption is separately validated and recorded. Frequency, total uses and per-shopper limits must be explicit; repeated use must not mean replaying an already-consumed redemption credential.
 
@@ -30,10 +34,10 @@ Categories and approved public shop/offer information can support discovery acro
 
 Keep two distinct concepts in product screens and future services:
 
-- **Client plan:** the organisation's Ruvanas products, features and allowances, including any business Rewards add-on.
-- **Shopper membership:** the consumer's Rewards access and coupon eligibility.
+- **Client media plan:** the organisation's separately purchased media products, features and allowances. Free Rewards participation has its own entitlement and does not require this plan.
+- **Shopper membership:** the consumer's paid monthly or annual Rewards access and coupon eligibility; current private fixtures may use explicitly granted test access.
 
-The existing Prisma `Subscription` model represents an organisation's client plan. Do not rename, repurpose or attach shopper billing to it as a terminology fix. Shopper identity, membership and any future billing need their own reviewed contracts. This clarification establishes shopper accounts and memberships but does not set free versus paid access, prices, tiers, payment handling or launch dates.
+The existing Prisma `Subscription` model represents an organisation's client media plan. Do not rename, repurpose or attach shopper billing to it as a terminology fix. Shopper identity, membership and billing use their separate reviewed contracts. The current model is subscription-only revenue; EUR prices remain unapproved and February 2027 remains a conditional launch target. The following dated sections preserve the earlier implementation stages.
 
 ## Implementation boundary
 

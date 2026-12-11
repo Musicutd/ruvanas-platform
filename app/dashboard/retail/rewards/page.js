@@ -10,7 +10,7 @@ import { readPilotPreviewPolicy } from "@/lib/retail-rewards/pilot-preview-polic
 import RewardOffersClient from "./RewardOffersClient";
 
 export const dynamic = "force-dynamic";
-export const metadata = { title: "Retail Rewards · Client Admin | Ruvanas", robots: { index: false, follow: false } };
+export const metadata = { title: "Shop Rewards · Client Admin | Ruvanas", robots: { index: false, follow: false } };
 
 export default async function RetailRewardsPage() {
   if (!readRewardsFeaturePolicy(process.env).enabled) notFound();
@@ -46,10 +46,10 @@ export default async function RetailRewardsPage() {
   const result = await (await loadRewardOfferService()).list({});
   if (!result.ok) {
     const pilotPreview = readPilotPreviewPolicy(process.env).enabled;
-    return <section style={{ padding: 32 }}><h1>Retail Rewards</h1>
+    return <section style={{ padding: 32 }}><h1>Shop Rewards</h1>
       <p>{canCheckout ? "Open checkout to validate coupons at your assigned shops." : result.error}</p>
       <p>{checkoutLink}</p><p>{reportsLink}</p><p>{staffLink}</p>
-      <a href={pilotPreview ? "/rewards/pilot-sign-in" : "/dashboard/retail"}>{pilotPreview ? "Back to Rewards pilot sign-in" : "Back to Retail"}</a></section>;
+      <a href={pilotPreview ? "/rewards/pilot-sign-in" : "/dashboard"}>{pilotPreview ? "Back to Rewards pilot sign-in" : "Back to your workspace"}</a></section>;
   }
   let canCorrect = false;
   if (readReversalPolicy(process.env).enabled) {

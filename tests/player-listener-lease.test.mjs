@@ -33,7 +33,7 @@ function player(streamLimit = 1, id = "player-1") {
   };
 }
 
-function memoryDatabase() {
+function memoryDatabase(participation = null) {
   const leases = [];
   const listenerModel = {
     async deleteMany({ where }) {
@@ -75,9 +75,13 @@ function memoryDatabase() {
   return {
     leases,
     playerListenerLease: listenerModel,
+    rewardMerchantParticipation: { async findUnique({ where }) { assert.equal(where.organisationId, "organisation-1"); return participation; } },
     async $transaction(operation, options) {
       assert.equal(options.isolationLevel, "Serializable");
-      return operation({ playerListenerLease: listenerModel });
+      return operation({ playerListenerLease: listenerModel,
+        rewardMerchantParticipation: { async findUnique({ where }) { assert.equal(where.organisationId, "organisation-1"); return participation; } },
+        async $queryRaw(parts, ...values) { assert.match(parts.join("?"), /FROM "Organisation".*FOR SHARE/); return [{ id: values[0] }]; }
+      });
     }
   };
 }
@@ -86,6 +90,23 @@ test("player instance IDs are strict and media listener tokens are signed", () =
   assert.equal(normalizePlayerInstanceId(` ${firstInstance.toUpperCase()} `), firstInstance);
   assert.equal(normalizePlayerInstanceId("shared-link"), null);
   assert.equal(appendPlayerListenerToken("/api/player/media/track-1", "signed.token"), "/api/player/media/track-1?listener=signed.token");
+});
+
+test("free-only Rewards cannot obtain or reuse a legacy null-subscription listening lease", async () => {
+  const instant = new Date("2026-12-07T10:00:00Z"), current = player(); current.organisation.subscription = null;
+  const legacy = memoryDatabase(), valid = await claimPlayerListenerLease(legacy, { player: current, instanceId: firstInstance, instant, secret });
+  assert.equal(valid.ok, true); assert.equal(valid.limit, 1);
+  for (const participation of [{ id: "free-1" }, { status: "CLOSED" }, {}, "malformed"]) {
+    const database = memoryDatabase(participation);
+    const result = await claimPlayerListenerLease(database, { player: current, instanceId: firstInstance, instant, secret });
+    assert.equal(result.code, "PLAYER_SERVICE_UNAVAILABLE"); assert.equal(database.leases.length, 0);
+    assert.equal(await isPlayerListenerTokenActive(database, { player: current, token: valid.listenerToken, instant, secret }), false);
+    const projected = { ...current, organisation: { ...current.organisation, rewardMerchantParticipation: participation } };
+    assert.equal((await claimPlayerListenerLease({}, { player: projected, instanceId: firstInstance, instant, secret })).code, "PLAYER_SERVICE_UNAVAILABLE");
+    assert.equal(await isPlayerListenerTokenActive({}, { player: projected, token: valid.listenerToken, instant, secret }), false);
+  }
+  const mixed = player(); mixed.organisation.rewardMerchantParticipation = { id: "free-1" };
+  assert.equal((await claimPlayerListenerLease(memoryDatabase({ id: "free-1" }), { player: mixed, instanceId: firstInstance, instant, secret })).ok, true);
 });
 
 test("approved Retail devices use their verified listener cap and never an undefined allowance", async () => {

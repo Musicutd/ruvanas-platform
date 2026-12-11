@@ -17,7 +17,7 @@ export function fixture() {
   const member = { id: "member-one", userId: "user-one", organisationId: "org-one", role: "OWNER" };
   f.context = { user: { id: "user-one", role: "OWNER" }, session: { id: "staff-session", userId: "user-one", activeOrganisationId: "org-one", authMethod: "PASSWORD", expiresAt: END, revokedAt: null },
     membership: { ...member, organisation: { id: "org-one", subscription } }, memberships: [member] };
-  f.data = { organisations: [{ id: "org-one", subscription }], programs: [{ id: "program-one", organisationId: "org-one", status: "ACTIVE", networkOptIn: true }],
+  f.data = { organisations: [{ id: "org-one", subscription }], programs: [{ id: "program-one", organisationId: "org-one", status: "ACTIVE", networkOptIn: true }], participations: [],
     grants: [{ id: "grant-one", organisationId: "org-one", subscriptionId: "sub-one", capability: "RETAIL_REWARDS", source: "MANUAL_INTERNAL", tier: "REWARDS_STARTER", status: "ACTIVE",
       startsAt: START, expiresAt: END, revokedAt: null, limitsVersion: 1, activeOffers: 10, locations: 10, staffSeats: 5, monthlyRedemptions: 100, analyticsRetentionDays: 30, exportEnabled: false, brandingEnabled: false }],
     staff: [{ id: "staff-grant", organisationId: "org-one", organisationMemberId: "member-one", scope: "LOCATIONS", locationId: "shop-one", capabilities: ["REDEEM"], startsAt: START, expiresAt: END, revokedAt: null }],
@@ -75,13 +75,15 @@ export function fixture() {
           if (row) Object.assign(row, clone(update)); else source[key].push(clone(create)); f.calls.push([key, "write"]); f.afterWrite?.(key); return clone(row || create); }
       };
     }
-    return { rewardPilotShopperEnrollment: delegate("enrollments"), organisation: delegate("organisations"), rewardProgram: delegate("programs"), rewardEntitlementGrant: delegate("grants"), rewardStaffGrant: delegate("staff"),
+    return { rewardPilotShopperEnrollment: delegate("enrollments"), organisation: delegate("organisations"), rewardProgram: delegate("programs"), rewardEntitlementGrant: delegate("grants"), rewardMerchantParticipation: delegate("participations"), rewardStaffGrant: delegate("staff"),
       location: delegate("locations"), rewardShopper: delegate("shoppers"), rewardOffer: delegate("offers"), rewardOfferUsagePolicy: delegate("policies"),
       rewardShopperStripeMembership: delegate("stripeMemberships"), rewardShopperStripeCustomerBinding: delegate("stripeBindings"),
       rewardShopperStripeCheckoutAttempt: delegate("stripeAttempts"),
       rewardClaim: delegate("claims"), rewardClaimToken: delegate("tokens"), rewardClaimRequest: delegate("requests"), rewardRedemption: delegate("receipts"), rewardRedemptionReversal: delegate("reversals"),
       async $queryRaw(parts, ...values) {
         const sql = parts.join("?"); f.calls.push(["raw", sql]);
+        if (sql.includes('FROM "RewardEntitlementGrant"')) return source.grants.filter(row => row.organisationId === values[0] && row.id === values[1] && row.subscriptionId === values[2]).map(({ id }) => ({ id }));
+        if (sql.includes('FROM "RewardMerchantParticipation"')) return source.participations.filter(row => row.organisationId === values[0] && row.id === values[1] && row.version === values[2]).map(({ id, version }) => ({ id, version }));
         if (sql.includes('FROM "RewardProgram"')) return source.programs.filter(r => r.organisationId === values[0]).map(({ id }) => ({ id }));
         if (sql.includes('FROM "RewardOffer"')) return source.offers.filter(r => r.organisationId === values[0] && r.id === values[1]).map(({ id }) => ({ id }));
         if (sql.includes('FROM "Subscription"')) return source.organisations.filter(r => r.id === values[0]).map(r => ({ id: r.subscription.id }));

@@ -23,11 +23,13 @@ function subscription(limit = 1, status = "ACTIVE") {
   };
 }
 
-function memoryDatabase({ limit = 1, configured = 0, zoneOrganisationId = "organisation-1" } = {}) {
+function memoryDatabase({ limit = 1, configured = 0, zoneOrganisationId = "organisation-1", subscriptionValue, participation = null } = {}) {
   const players = Array.from({ length: configured }, (_, index) => ({ id: `player-${index + 1}`, organisationId: "organisation-1", status: "ONLINE" }));
   const audits = [];
   const tx = {
-    subscription: { async findUnique() { return subscription(limit); } },
+    subscription: { async findUnique() { return subscriptionValue === undefined ? subscription(limit) : subscriptionValue; } },
+    rewardMerchantParticipation: { async findUnique({ where }) { assert.equal(where.organisationId, "organisation-1"); return participation; } },
+    async $queryRaw(parts, ...values) { assert.match(parts.join("?"), /FROM "Organisation".*FOR SHARE/); return [{ id: values[0] }]; },
     zone: {
       async findFirst({ where }) {
         return where.id === "zone-1" && where.location.organisationId === zoneOrganisationId
@@ -66,6 +68,19 @@ test("player setup input is bounded and requires a zone", () => {
 
 test("legacy organisations retain one controlled setup slot", () => {
   assert.deepEqual(subscriberPlayerAllowance(null), { enabled: true, limit: 1, legacy: true });
+});
+
+test("free Rewards-only organisations never inherit legacy player capacity, including inactive or malformed participation", async () => {
+  const instant = new Date("2026-12-07T10:00:00Z"), request = { organisationId: "organisation-1", actorUserId: "user-1",
+    input: { name: "Historical zone", zoneId: "zone-1" }, enrolmentTokenHash: "synthetic-hash", enrolmentExpiresAt: new Date(+instant + 60000), instant };
+  for (const participation of [{ id: "participation-1" }, { status: "CLOSED" }, {}, "malformed"]) {
+    assert.deepEqual(subscriberPlayerAllowance(null, instant, participation), { enabled: false, limit: 0, legacy: false, physicalProduct: false });
+    const database = memoryDatabase({ subscriptionValue: null, participation });
+    assert.equal((await createSubscriberPlayer(database, request)).status, 403); assert.equal(database.players.length, 0); assert.equal(database.audits.length, 0);
+  }
+  assert.equal((await createSubscriberPlayer(memoryDatabase({ subscriptionValue: null }), request)).ok, true);
+  assert.equal((await createSubscriberPlayer(memoryDatabase({ participation: { id: "free-1" } }), request)).ok, true);
+  assert.equal(subscriberPlayerAllowance(subscription(), instant, { id: "free-1" }).enabled, true);
 });
 
 test("Online-only subscriptions cannot create a physical area player", () => {

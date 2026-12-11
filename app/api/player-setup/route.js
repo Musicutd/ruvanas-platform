@@ -24,7 +24,8 @@ export const dynamic = "force-dynamic";
 
 export async function GET() {
   try {
-    const context = await getActiveOrganisationContext({ subscription: { include: { plan: true, billingContract: true } } });
+    const context = await getActiveOrganisationContext({ subscription: { include: { plan: true, billingContract: true } },
+      rewardMerchantParticipation: { select: { id: true } } });
     if (!context) return NextResponse.json({ error: "Not authenticated." }, { status: 401 });
     if (!context.membership) return NextResponse.json({ error: "No active organisation is available." }, { status: 403 });
 
@@ -32,7 +33,7 @@ export async function GET() {
     const organisation = context.membership.organisation;
     const players = await annotateRetailTestPlayerReadiness(prisma,
       await listSubscriberPlayers(prisma, { organisationId: organisation.id, instant: now }), { now });
-    const allowance = subscriberPlayerAllowance(organisation.subscription, now);
+    const allowance = subscriberPlayerAllowance(organisation.subscription, now, organisation.rewardMerchantParticipation);
     const setupAccessEnabled = subscriberWorkflowRequestAllowed(context, { pathname: "/api/player-setup", method: "POST", now });
     return NextResponse.json({
       ok: true,

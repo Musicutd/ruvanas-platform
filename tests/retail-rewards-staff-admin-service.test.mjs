@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createRewardStaffAdminService } from "../lib/retail-rewards/staff-admin-service.mjs";
 import { readStaffAdminPolicy, staffAdminSchemas } from "../lib/retail-rewards/staff-admin-contracts.mjs";
+import { freeMerchantParticipation } from "./fixtures/rewards-free-merchant.mjs";
 const NOW = new Date("2026-11-14T12:00:00.000Z"), END = new Date("2026-11-30T12:00:00.000Z"), START = new Date("2026-11-01T00:00:00.000Z");
 const ENV = { RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_STAFF_ADMIN_ENABLED: "true" };
 const clone = value => structuredClone(value);
@@ -24,7 +25,7 @@ function fixture() {
     organisationMember: ["owner", "cashier", "editor", "manager", "second"].map((userId, i) => ({ id: `member-${userId}`, userId, organisationId: "org", role: ["OWNER", "VIEWER", "CONTENT_EDITOR", "MANAGER", "VIEWER"][i] })),
     organisation: [{ id: "org", name: "Synthetic merchant" }],
     subscription: { id: "subscription", organisationId: "org", status: "ACTIVE", plan: { id: "plan", active: true, code: "RETAIL_START", productFamily: "RETAIL", retailRadioEnabled: true } },
-    rewardProgram: [{ id: "program", organisationId: "org", status: "ACTIVE" }],
+    rewardProgram: [{ id: "program", organisationId: "org", status: "ACTIVE" }], rewardMerchantParticipation: [],
     rewardEntitlementGrant: [{ id: "grant", organisationId: "org", subscriptionId: "subscription", capability: "RETAIL_REWARDS", source: "MANUAL_INTERNAL", tier: "REWARDS_STARTER", status: "TRIAL",
       startsAt: START, expiresAt: END, revokedAt: null, limitsVersion: 1, activeOffers: 5, locations: 2, staffSeats: 2, monthlyRedemptions: 20, analyticsRetentionDays: 30, exportEnabled: true, brandingEnabled: false }],
     location: [{ id: "shop-one", organisationId: "org", name: "First shop", status: "ACTIVE" }, { id: "shop-two", organisationId: "org", name: "Second shop", status: "ACTIVE" },
@@ -44,6 +45,8 @@ function fixture() {
     };
     db.$queryRaw = async (parts, ...values) => {
       const sql = parts.join("?"); calls.push({ sql });
+      if (sql.includes('FROM "RewardEntitlementGrant"')) return data.rewardEntitlementGrant.filter(row => row.organisationId === values[0] && row.id === values[1] && row.subscriptionId === values[2]).map(({ id }) => ({ id }));
+      if (sql.includes('FROM "RewardMerchantParticipation"')) return data.rewardMerchantParticipation.filter(row => row.organisationId === values[0] && row.id === values[1] && row.version === values[2]).map(({ id, version }) => ({ id, version }));
       if (sql.includes('FROM "RewardProgram"')) return data.rewardProgram.filter(row => row.organisationId === values[0]).map(row => ({ id: row.id }));
       if (sql.includes('FROM "Session"')) return [{ id: data.session.id }];
       if (sql.includes('FROM "OrganisationMember"')) return data.organisationMember.filter(row => row.organisationId === values[0]).slice(0, 101).map(row => ({ id: row.id }));
@@ -71,6 +74,39 @@ async function request(f, memberId = "member-cashier", values = {}) {
   const member = overview.members.find(row => row.id === memberId); assert.ok(member);
   return { memberId, expectedVersion: member.version, locationIds: ["shop-one"], capabilities: ["REDEEM"], expiresAt: END.toISOString(), confirm: true, ...values };
 }
+
+function freeMerchant(f, patch = {}) {
+  f.data.rewardMerchantParticipation = [freeMerchantParticipation(f.data.rewardEntitlementGrant[0], patch)];
+  f.data.subscription = null; f.data.rewardEntitlementGrant = [];
+  return f;
+}
+
+test("ongoing free merchant can assign finite cashier grants without a Retail subscription deadline", async () => {
+  const f = freeMerchant(fixture());
+  const overview = await f.service.overview({}); assert.equal(overview.ok, true, JSON.stringify(overview));
+  assert.equal(overview.grantExpiresAt, null);
+  const expiresAt = "2026-12-10T12:00:00.000Z";
+  const saved = await f.service.save(await request(f, "member-cashier", { expiresAt }));
+  assert.equal(saved.ok, true, JSON.stringify(saved)); assert.equal(f.data.rewardStaffGrant[0].expiresAt.toISOString(), expiresAt);
+  assert.equal(f.data.rewardAuditEvent.length, 1);
+  assert.equal(f.calls.some(row => /"Subscription"|"BillingContract"|"Plan"/.test(row.sql ?? "")), false);
+});
+
+test("finite free merchant access bounds staff expiry and a suspended merchant cannot grant staff", async () => {
+  const f = freeMerchant(fixture(), { expiresAt: END });
+  assert.equal((await f.service.save(await request(f, "member-cashier", { expiresAt: "2026-12-10T12:00:00.000Z" }))).ok, false);
+  const input = await request(f); f.data.rewardMerchantParticipation[0].status = "SUSPENDED";
+  assert.equal((await f.service.save(input)).ok, false);
+  assert.equal(f.data.rewardStaffGrant.length, 0); assert.equal(f.data.rewardAuditEvent.length, 0);
+});
+
+test("free merchant version changes during staff writes roll back grants and audit history", async () => {
+  const f = freeMerchant(fixture()), input = await request(f);
+  f.afterWrite = (data, model) => { if (model === "rewardStaffGrant") data.rewardMerchantParticipation[0].version += 1; };
+  assert.equal((await f.service.save(input)).ok, false);
+  assert.equal(f.data.rewardStaffGrant.length, 0); assert.equal(f.data.rewardAuditEvent.length, 0);
+  assert.equal(f.data.rewardMerchantParticipation[0].version, 1);
+});
 
 test("strict independent flags fail closed without loading anything", async () => {
   for (const value of [undefined, true, "TRUE", " true", "false", "1"]) assert.equal(readStaffAdminPolicy({ ...ENV, RUVANAS_RETAIL_REWARDS_STAFF_ADMIN_ENABLED: value }).enabled, false);
@@ -191,6 +227,7 @@ test("bounded authority reads fail rather than truncate", async () => {
 });
 test("locks follow programme, actor authority, membership and grant order", async () => {
   const f = fixture(); await f.service.overview({}); const sql = f.calls.filter(row => row.sql).map(row => row.sql);
-  assert.match(sql[0], /RewardProgram.*FOR UPDATE/); assert.match(sql[1], /FOR SHARE OF s, u, m, sub, p, g/);
+  assert.match(sql[0], /RewardProgram.*FOR UPDATE/); assert.match(sql[1], /FOR SHARE OF s, u, m/);
+  assert.match(sql[2], /RewardEntitlementGrant.*FOR SHARE OF g, sub, p/s);
   assert.ok(sql.find(row => /OrganisationMember.*JOIN "User"/s.test(row))); assert.ok(sql.find(row => /RewardStaffGrant.*FOR UPDATE/s.test(row)));
 });

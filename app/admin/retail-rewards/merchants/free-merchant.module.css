@@ -1,0 +1,15 @@
+.page { max-width: 860px; padding: 32px 20px 70px; margin: auto; color: #172033; }
+.page h1 { font-size: clamp(1.7rem, 3vw, 2.4rem); margin: 10px 0; }
+.page p { line-height: 1.6; }.eyebrow { font-weight: 800; font-size: .75rem; letter-spacing: .08em; color: #795300; }
+.page a { color: #795300; }.notice { border-left: 4px solid #e8ab25; background: #fff8df; border-radius: 6px; padding: 14px; }
+.panel { margin: 24px 0; padding: 24px; border: 1px solid #cbd5e1; border-radius: 14px; background: #fff; }
+.panel summary { cursor: pointer; font-weight: 800; }.fields { display: grid; gap: 18px; border: 0; padding: 20px 0 0; min-width: 0; }
+.fields legend { font-weight: 800; padding-top: 20px; }.fields label { display: grid; gap: 8px; font-weight: 700; }
+.fields input:not([type=checkbox]) { box-sizing: border-box; width: 100%; padding: 12px; border: 1px solid #94a3b8; border-radius: 8px; font: inherit; background: white; color: #172033; }
+.page button { padding: 11px 16px; border: 1px solid #d69a16; border-radius: 8px; color: #172033; background: #f7be45; font: inherit; font-weight: 750; cursor: pointer; }
+.page button:disabled { opacity: .6; cursor: default; }.page button.secondary { background: white; border-color: #94a3b8; }
+.page :focus-visible { outline: 3px solid #2563eb; outline-offset: 3px; }.row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: flex-start; }
+.row h2 { flex: 1; }.small { font-size: .85rem; color: #475569; overflow-wrap: anywhere; }
+.shops { list-style: none; padding: 0; }.shops li { padding: 16px 0; border-top: 1px solid #e2e8f0; }.shops h3 { margin: 0; }
+.confirm, .fields .confirm { display: flex; align-items: flex-start; gap: 10px; padding: 15px 0; line-height: 1.5; }
+.confirm input { margin-top: 5px; }@media(max-width: 520px) { .panel { padding: 18px; }.row button { width: 100%; } }

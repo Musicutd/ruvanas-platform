@@ -2064,6 +2064,8 @@ model Organisation {
   generatedPlaylists                 GeneratedPlaylist[]
   rewardProgram                      RewardProgram?
   rewardEntitlementGrant             RewardEntitlementGrant?
+  rewardMerchantParticipation        RewardMerchantParticipation?
+  rewardMerchantParticipationAudits  RewardMerchantParticipationAudit[]
   rewardStaffGrants                   RewardStaffGrant[]
   rewardAuditEvents                   RewardAuditEvent[]
   rewardShopperSetups                  RewardShopperSetup[]
@@ -8579,7 +8581,8 @@ model StudioBroadcastSessionDestination {
 }
 
 // Retail Rewards is optional. These tables grant no access without the existing
-// server feature, Retail subscription and explicit Rewards policy checks.
+// server feature and explicit Rewards authority checks. Free shop participation
+// is independent of Radio subscriptions; legacy grants remain intact.
 enum RewardProgramStatus {
   DISABLED
   ACTIVE
@@ -8601,6 +8604,61 @@ enum RewardTier {
   REWARDS_PRO
   REWARDS_BUSINESS
   REWARDS_ENTERPRISE
+}
+
+enum RewardMerchantStatus {
+  PENDING
+  ACTIVE
+  SUSPENDED
+  CLOSED
+}
+
+// Free merchant authority. A present row takes precedence over legacy grants,
+// including when pending, expired, suspended or closed. No migration grants it.
+model RewardMerchantParticipation {
+  id                     String               @id @default(cuid())
+  organisationId         String               @unique
+  status                 RewardMerchantStatus @default(PENDING)
+  policyVersion          Int                  @default(1)
+  version                Int                  @default(1)
+  startsAt               DateTime             @db.Timestamptz(3)
+  expiresAt              DateTime?            @db.Timestamptz(3)
+  revokedAt              DateTime?            @db.Timestamptz(3)
+  activeOffers           Int
+  locations              Int
+  staffSeats             Int
+  monthlyRedemptions     Int
+  analyticsRetentionDays Int
+  exportEnabled          Boolean
+  brandingEnabled        Boolean
+  createdAt              DateTime             @default(now()) @db.Timestamptz(3)
+  updatedAt              DateTime             @updatedAt @db.Timestamptz(3)
+
+  organisation Organisation @relation(fields: [organisationId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "RewardMerchantParticipation_org_fkey")
+  audits RewardMerchantParticipationAudit[]
+
+  @@unique([id, organisationId])
+  @@index([organisationId, status])
+}
+
+// Append-only participation transitions. Actor identifiers are historical,
+// not cascading user FKs; no credentials or arbitrary metadata are stored.
+model RewardMerchantParticipationAudit {
+  id              String               @id @default(cuid())
+  organisationId  String
+  participationId String
+  actorUserId     String               @db.VarChar(191)
+  action          String               @db.VarChar(32)
+  fromStatus      RewardMerchantStatus?
+  toStatus        RewardMerchantStatus
+  version         Int
+  createdAt       DateTime             @default(now()) @db.Timestamptz(3)
+
+  organisation Organisation @relation(fields: [organisationId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "RewardMerchantAudit_org_fkey")
+  participation RewardMerchantParticipation @relation(fields: [participationId, organisationId], references: [id, organisationId], onDelete: Restrict, onUpdate: Restrict, map: "RewardMerchantAudit_participation_fkey")
+
+  @@unique([participationId, version])
+  @@index([organisationId, createdAt, id], map: "RewardMerchantAudit_org_time_idx")
 }
 
 enum RewardStaffScope {

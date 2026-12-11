@@ -17,6 +17,7 @@ const NOW = "2026-11-18T12:00:00.000Z", END = "2026-11-25T12:00:00.000Z";
 class TestDate extends Date { constructor(...args) { super(...(args.length ? args : [NOW])); } }
 const limits = { activeOffers: 3, locations: 2, staffSeats: 1, monthlyRedemptions: 10, analyticsRetentionDays: 30, exportEnabled: false, brandingEnabled: false };
 function fixture() { return { ok: true, organisation: { id: "org-one", name: "Synthetic test shop" },
+  participation: null,
   program: { id: "program-one", status: "ACTIVE", timezone: "Europe/Malta", networkOptIn: true },
   grant: { id: "grant-one", tier: "REWARDS_STARTER", status: "TRIAL", expiresAt: END, limits },
   locations: [{ id: "draft-shop", name: "Draft shop", status: "DRAFT", profile: null }, { id: "active-shop", name: "Active shop", status: "ACTIVE", profile: null }],
@@ -32,7 +33,7 @@ function text(tree) {
   return typeof tree === "string" || typeof tree === "number" ? String(tree) : "";
 }
 const settle = () => new Promise(resolve => setImmediate(resolve));
-function mount({ expired = false } = {}) {
+function mount({ expired = false, freeMerchant = false, discoveryConsent = true } = {}) {
   const cells = []; let cursor = 0;
   const hookReact = { ...React,
     useState(initial) { const slot = cursor++; if (!(slot in cells)) cells[slot] = typeof initial === "function" ? initial() : initial;
@@ -40,6 +41,12 @@ function mount({ expired = false } = {}) {
     useRef(initial) { const slot = cursor++; if (!(slot in cells)) cells[slot] = { current: initial }; return cells[slot]; }, useEffect() {}
   };
   const module = { exports: {} }, data = fixture(), requests = [];
+  if (freeMerchant) {
+    data.participation = { id: "free-one", status: "ACTIVE", version: 2, startsAt: "2026-11-01T00:00:00.000Z", expiresAt: null, limits };
+    data.grant = null; data.program.networkOptIn = discoveryConsent;
+    data.offers = [{ id: "offer-one", title: "Free shop coupon", revision: 1, startsAt: "2026-11-01T00:00:00.000Z", endsAt: END,
+      locationIds: ["active-shop"], discovery: null }];
+  }
   if (expired) {
     data.grant.expiresAt = "2026-11-17T12:00:00.000Z";
     data.preparedShoppers = [];
@@ -49,6 +56,8 @@ function mount({ expired = false } = {}) {
     requests.push({ path, method: options.method, body: options.body ? JSON.parse(options.body) : null });
     if (path.includes("/readiness?")) return Response.json({ ok: false, code: "FEATURE_DISABLED" }, { status: 403 });
     if (path.includes("/overview?")) return Response.json(data);
+    if (path.endsWith("/publishShop")) return Response.json({ ok: true, profileId: "profile-one" });
+    if (path.endsWith("/approveOffer")) return Response.json({ ok: true, offerId: "offer-one", revision: 1 });
     if (path.endsWith("/activateLocation")) {
       const body = JSON.parse(options.body); data.locations.find(l => l.id === body.locationId).status = "ACTIVE";
       return Response.json({ ok: true, locationId: body.locationId, status: "ACTIVE" });
@@ -81,6 +90,40 @@ function mount({ expired = false } = {}) {
   async function open() { render(); change(label("Test organisation"), "org-one"); await button("Review pilot").props.onClick(); render(); }
   return { open, render, find, label, button, form, change, requests, get tree() { return tree; } };
 }
+
+test("free merchant UI publishes shop and coupon without trial, renewal, invitation or audio setup", async () => {
+  const h = mount({ freeMerchant: true }); await h.open();
+  assert.ok(text(h.tree).includes("Free Rewards access")); assert.ok(text(h.tree).includes("No scheduled expiry"));
+  assert.equal(nodes(h.tree).some(n => n.props.organisationId && n.props.shoppers), false);
+  assert.equal(nodes(h.tree).some(n => n.type === "button" && ["4 · Shoppers", "Prepare pilot access"].includes(text(n))), false);
+  assert.equal(h.requests.some(r => r.path.includes("/readiness?")), false);
+  h.button("2 · Shops").props.onClick(); h.render();
+  assert.equal(nodes(h.tree).some(n => n.type === "button" && text(n) === "Activate shop for Rewards"), false);
+  h.change(h.label("Existing shop"), "active-shop");
+  for (const [label, value] of [["Shop display name", "Public free shop"], ["Shop URL name", "free-shop"], ["Town or locality", "Valletta"]]) {
+    const field = h.find(n => n.type === "label" && text(n).startsWith(label));
+    h.change(nodes(field).find(n => n.type === "input"), value);
+  }
+  h.change(nodes(h.form("Publish shop profile")).find(n => n.type === "input" && n.props.type === "checkbox"), true);
+  h.form("Publish shop profile").props.onSubmit({ preventDefault() {} }); await settle(); h.render();
+  h.button("3 · Coupons").props.onClick(); h.render(); h.change(h.label("Published coupon"), "offer-one");
+  const slug = h.find(n => n.type === "label" && text(n).startsWith("Coupon URL name"));
+  h.change(nodes(slug).find(n => n.type === "input"), "free-coupon");
+  h.change(nodes(h.form("Approve coupon discovery")).find(n => n.type === "input" && n.props.type === "checkbox"), true);
+  h.form("Approve coupon discovery").props.onSubmit({ preventDefault() {} }); await settle(); h.render();
+  const writes = h.requests.filter(r => r.method === "POST");
+  assert.deepEqual(writes.map(r => r.path.split("/").at(-1)), ["publishShop", "approveOffer"]);
+  assert.deepEqual(writes[1].body, { organisationId: "org-one", offerId: "offer-one", revision: 1, publicSlug: "free-coupon", confirm: true });
+});
+
+test("free shop without discovery consent links to its separate preparation and shows no publication form", async () => {
+  const h = mount({ freeMerchant: true, discoveryConsent: false }); await h.open();
+  assert.ok(text(h.tree).includes("approve shopper discovery in Free Rewards shops"));
+  assert.ok(nodes(h.tree).some(n => n.type === "a" && n.props.href === "/admin/retail-rewards/merchants"));
+  h.button("2 · Shops").props.onClick(); h.render();
+  assert.equal(nodes(h.tree).some(n => n.type === "form"), false);
+  assert.equal(h.requests.some(r => r.method === "POST"), false);
+});
 
 test("pilot UI activates only the selected draft and exposes no audio fields", async () => {
   const h = mount(); await h.open(); h.button("2 · Shops").props.onClick(); h.render();

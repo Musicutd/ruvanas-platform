@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createShopperDiscoveryService } from "../lib/retail-rewards/shopper-discovery-service.mjs";
 import { pilotPreviewEnvironment } from "./fixtures/rewards-pilot-preview.mjs";
+import { freeMerchantParticipation } from "./fixtures/rewards-free-merchant.mjs";
 
 const NOW = new Date("2026-11-14T12:00:00Z"), START = new Date("2026-11-01T00:00:00Z"), END = new Date("2026-12-01T00:00:00Z");
 const ENV = { RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true" };
@@ -17,6 +18,7 @@ function terms(patch = {}) {
 }
 function fixture() {
   const data = {
+    participation: null,
     organisation: { id: "private-org", name: "Secret legal name", email: "private@example.invalid",
       subscription: { id: "private-subscription", organisationId: "private-org", status: "ACTIVE",
         plan: { code: "RETAIL_START", active: true, retailRadioEnabled: true } } },
@@ -80,6 +82,7 @@ function fixture() {
     return { ...row, offer: { ...row.offer, discovery: row, publishedSnapshot: currentSnapshot } };
   }
   const db = {
+    rewardMerchantParticipation: { async findUnique(query) { calls.push(["participation", query]); return matches(data.participation, query.where) ? project(data.participation, query.select) : null; } },
     organisation: { async findUnique(query) { calls.push(["organisation", query]); return query.where.id === data.organisation.id ? project(data.organisation, query.select) : null; } },
     rewardProgram: { async findFirst(query) { calls.push(["program", query]); return matches(data.program, query.where) ? project(data.program, query.select) : null; } },
     rewardEntitlementGrant: { async findFirst(query) { calls.push(["grant", query]); return matches(data.grant, query.where) ? project(data.grant, query.select) : null; } },
@@ -97,6 +100,25 @@ function fixture() {
     loadShopper: async passedDb => { assert.equal(passedDb, db); authCount++; const result = afterAuth?.(authCount); return result || clone(ACCESS); } });
   return { data, calls, service, env, db, setAfterAuth: value => { afterAuth = value; }, setClock: value => { time = value; } };
 }
+
+test("free merchant discovery requires explicit publication consent without any radio subscription", async () => {
+  const f = fixture(); f.data.participation = freeMerchantParticipation(f.data.grant);
+  f.data.grant = null; f.data.organisation.subscription = null;
+  assert.equal((await f.service.shops({})).shops.length, 1);
+  assert.equal((await f.service.offer("home-shop", "home-coupon")).ok, true);
+  assert.equal(f.calls.some(row => row[0] === "grant"), false);
+  f.data.program.networkOptIn = false;
+  assert.equal((await f.service.offer("home-shop", "home-coupon")).ok, false);
+});
+
+test("free participation controls discovery independently of radio status and never falls back", async () => {
+  const f = fixture(); f.data.participation = freeMerchantParticipation(f.data.grant);
+  f.data.organisation.subscription.status = "CANCELLED";
+  assert.equal((await f.service.offer("home-shop", "home-coupon")).ok, true);
+  f.data.organisation.subscription.status = "ACTIVE"; f.data.participation.status = "SUSPENDED";
+  assert.equal((await f.service.shops({})).shops.length, 0);
+  assert.equal((await f.service.offer("home-shop", "home-coupon")).ok, false);
+});
 
 test("discovery disabled and invalid input never load shopper or database", async () => {
   const f = fixture(); f.env.RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED = "false";

@@ -18,14 +18,16 @@ const replacementSchema = z.object({
 
 export async function POST(request, { params }) {
   try {
-    const context = await getActiveOrganisationContext({ subscription: { include: { plan: true, billingContract: true } } });
+    const context = await getActiveOrganisationContext({ subscription: { include: { plan: true, billingContract: true } },
+      rewardMerchantParticipation: { select: { id: true } } });
     if (!context) return NextResponse.json({ error: "Not authenticated." }, { status: 401 });
     if (!context.membership || !canManageSubscriberPlayers(context.membership.role)) {
       return NextResponse.json({ error: "Only organisation owners and managers can replace shop players." }, { status: 403 });
     }
     const { playerId } = await params;
     if (!subscriberWorkflowRequestAllowed(context, { pathname: `/api/player-setup/${playerId}/replace`, method: "POST" })) return NextResponse.json({ error: "Shop setup is unavailable for this session. Ask your administrator to check tester access." }, { status: 403 });
-    const allowance = subscriberPlayerAllowance(context.membership.organisation.subscription);
+    const allowance = subscriberPlayerAllowance(context.membership.organisation.subscription, new Date(),
+      context.membership.organisation.rewardMerchantParticipation);
     if (!allowance.enabled || allowance.limit < 1) {
       return NextResponse.json({ error: "Shop-player replacement is unavailable for this subscription." }, { status: 403 });
     }
@@ -63,6 +65,7 @@ export async function POST(request, { params }) {
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
+    if (message === "Player replacement is unavailable for a Rewards-only shop.") return NextResponse.json({ error: message }, { status: 403 });
     if (["This player has already been disabled.", "A replacement already exists for this player.", "The player changed while this action was being completed."].includes(message)) {
       return NextResponse.json({ error: message }, { status: 409 });
     }

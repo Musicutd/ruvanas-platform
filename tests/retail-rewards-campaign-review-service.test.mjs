@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createRewardCampaignReviewService } from "../lib/retail-rewards/campaign-review-service.mjs";
 import { reviewCampaignHash } from "../lib/retail-rewards/campaign-review-adapter.mjs";
 import { safeCampaignReviewResult } from "../lib/retail-rewards/campaign-review-dtos.mjs";
+import { freeMerchantParticipation } from "./fixtures/rewards-free-merchant.mjs";
 
 // Deliberately synthetic read adapters: these exercise the actual service and
 // policies, not PostgreSQL execution or production data. No write method exists.
@@ -73,7 +74,7 @@ function fixture({ role = "OWNER" } = {}) {
   const data = {
     context: { user: { id: "user-one", role }, session: { id: "session-one", userId: "user-one", activeOrganisationId: "org-one", authMethod: "PASSWORD", expiresAt: END, revokedAt: null },
       membership: { ...member, organisation: { id: "org-one", subscription: { id: "sub-one", organisationId: "org-one", status: "ACTIVE", plan: { code: "RETAIL_START", active: true, retailRadioEnabled: true } } } }, memberships: [{ ...member }] },
-    programs: [{ id: "program-one", organisationId: "org-one", status: "ACTIVE" }],
+    programs: [{ id: "program-one", organisationId: "org-one", status: "ACTIVE" }], participations: [],
     grants: [{ id: "grant-one", organisationId: "org-one", subscriptionId: "sub-one", capability: "RETAIL_REWARDS", source: "MANUAL_INTERNAL", tier: "REWARDS_STARTER",
       status: "ACTIVE", startsAt: START, expiresAt: END, revokedAt: null, limitsVersion: 1, activeOffers: 100, locations: 10, staffSeats: 3, monthlyRedemptions: 100,
       analyticsRetentionDays: 30, exportEnabled: false, brandingEnabled: false }],
@@ -89,11 +90,12 @@ function fixture({ role = "OWNER" } = {}) {
   function client(source, inTransaction = false) {
     function delegate(model) {
       return {
+        async findUnique(input) { return this.findFirst(input); },
         async findFirst(args = {}) { calls.push({ model, method: "findFirst", inTransaction, ...copy(args) }); return project(source[model].find(row => matches(row, args.where)), args.select); },
         async findMany(args = {}) { calls.push({ model, method: "findMany", inTransaction, ...copy(args) }); return sorted(source[model].filter(row => matches(row, args.where)), args.orderBy).slice(0, args.take).map(row => project(row, args.select)); }
       };
     }
-    return { source, rewardProgram: delegate("programs"), rewardEntitlementGrant: delegate("grants"), rewardStaffGrant: delegate("staff"),
+    return { source, rewardProgram: delegate("programs"), rewardMerchantParticipation: delegate("participations"), rewardEntitlementGrant: delegate("grants"), rewardStaffGrant: delegate("staff"),
       location: delegate("locations"), rewardOffer: delegate("offers"), campaign: delegate("campaigns") };
   }
   const db = { ...client(data), async $transaction(operation, options) {
@@ -108,6 +110,15 @@ function fixture({ role = "OWNER" } = {}) {
     addCampaign: (id, locations) => { const row = campaign(id, locations); hash(row); data.campaigns.push(row); } };
 }
 const input = { offerId: "offer-one", revision: 1 };
+
+test("free merchant can review an existing campaign without gaining any audio control", async () => {
+  const f = fixture(); f.data.participations = [freeMerchantParticipation(f.data.grants[0])];
+  f.data.grants = []; f.data.context.membership.organisation.subscription = null;
+  const before = copy(f.data), result = await f.service.review(input);
+  assert.equal(result.ok, true, JSON.stringify(result)); assert.equal(result.campaigns.length, 1); assert.deepEqual(f.data, before);
+  f.setAfterTransaction(number => { if (number === 3) f.data.participations[0].version += 1; });
+  assert.equal((await f.service.review(input)).ok, false);
+});
 
 test("service reviews published immutable terms through two read-only bounded snapshots", async () => {
   const f = fixture(); f.data.offers[0].draft.title = "Unpublished private text"; const before = copy(f.data);

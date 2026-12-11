@@ -13,6 +13,9 @@ import SkipLink from "@/app/components/SkipLink";
 import OrganisationSwitcher from "./OrganisationSwitcher";
 import DashboardHomeTabs from "./DashboardHomeTabs";
 import styles from "./dashboard.module.css";
+import { freeMerchantWorkspace } from "@/lib/retail-rewards/free-merchant-navigation.mjs";
+import { rewardMerchantParticipationSelect } from "@/lib/retail-rewards/merchant-authority.mjs";
+import { FreeRewardsMerchantHome } from "./FreeRewardsMerchantShell";
 
 export const dynamic = "force-dynamic";
 
@@ -33,6 +36,8 @@ const quickActionSymbols = {
 export default async function DashboardPage() {
   const context = await getActiveOrganisationContext({
     subscription: { include: { plan: true, billingContract: true } },
+    rewardMerchantParticipation: { select: rewardMerchantParticipationSelect },
+    rewardProgram: { select: { organisationId: true, status: true } },
     stations: { orderBy: { createdAt: "asc" } },
     locations: { select: { id: true, status: true } }
   });
@@ -44,6 +49,9 @@ export default async function DashboardPage() {
   if (!membership) redirect("/register");
 
   const organisation = membership.organisation;
+  const freeWorkspace = freeMerchantWorkspace(membership, user, process.env);
+  if (freeWorkspace) return <FreeRewardsMerchantHome name={organisation.name} workspace={freeWorkspace}
+    organisations={memberships.map(item => ({ id: item.organisation.id, name: item.organisation.name }))} />;
   const subscription = organisation.subscription;
   const plan = resolveEffectivePlan(subscription);
   const entitlements = resolveEntitlements(subscription);

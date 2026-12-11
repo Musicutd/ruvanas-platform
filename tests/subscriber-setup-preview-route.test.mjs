@@ -3,7 +3,7 @@ import test from "node:test";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import { canManageSubscriberLocations } from "../lib/subscriber-locations.mjs";
-import { canManageSubscriberPlayers } from "../lib/subscriber-player-setup.mjs";
+import { canManageSubscriberPlayers, subscriberPlayerAllowance } from "../lib/subscriber-player-setup.mjs";
 import { subscriberWorkflowRequestAllowed } from "../lib/private-preview-subscriber-testing.mjs";
 import { subscriberTestingContext, SUBSCRIBER_TESTING_NOW, testCuid } from "./fixtures/private-preview-subscriber-testing.mjs";
 
@@ -20,7 +20,7 @@ const sources = Object.fromEntries(await Promise.all(Object.entries(files).map(a
     .replace(/^import[\s\S]*?from ["'][^"']+["'];\r?\n/gm, "").replace(/^export /gm, "")])));
 
 function harness({ allowed = true, role = "OWNER", contextPresent = true, membershipPresent = true, quotaEnabled = true,
-  contextOverride, realGuard = false, routeIds = { locationId: "own-location", zoneId: "own-area", playerId: "own-player" } } = {}) {
+  contextOverride, realGuard = false, realPlayerAllowance = false, routeIds = { locationId: "own-location", zoneId: "own-area", playerId: "own-player" } } = {}) {
   const calls = [];
   let bodyReads = 0;
   const context = contextOverride || (contextPresent ? { user: { id: "own-user" },
@@ -34,7 +34,7 @@ function harness({ allowed = true, role = "OWNER", contextPresent = true, member
     subscriberWorkflowRequestAllowed: (received, request) => { assert.equal(received, context); calls.push({ name: "previewGate", request }); return realGuard ? subscriberWorkflowRequestAllowed(received, { ...request, now: SUBSCRIBER_TESTING_NOW }) : allowed; },
     canManageSubscriberLocations, canManageSubscriberPlayers,
     subscriberLocationAllowance: () => ({ enabled: quotaEnabled, limit: 1 }),
-    subscriberPlayerAllowance: () => ({ enabled: quotaEnabled, limit: 1 }),
+    subscriberPlayerAllowance: realPlayerAllowance ? subscriberPlayerAllowance : () => ({ enabled: quotaEnabled, limit: 1 }),
     listSubscriberPlayers: async () => [], subscriberPlayerReadiness: () => ({}),
     annotateRetailTestPlayerReadiness: async (_db, players) => { calls.push({ name: "annotateReadiness" }); return players; },
     createSubscriberLocation: operation("createLocation"), renameSubscriberLocation: operation("renameLocation"),
@@ -116,6 +116,31 @@ test("replacement still requires subscription capacity before reading submitted 
   assert.equal(response.status, 403);
   assert.equal(h.bodyReads(), 0);
   assert.deepEqual(h.calls.map(call => call.name), ["previewGate"]);
+});
+
+test("player GET and replacement deny device allowance for a Rewards-only shop with a historical player", async () => {
+  for (const participation of [{ id: "free-shop" }, { status: "CLOSED" }, {}, "malformed"]) {
+    const h = harness({ realPlayerAllowance: true, contextOverride: { user: { id: "own-user" },
+      membership: { organisationId: "own-org", role: "OWNER", organisation: {
+        id: "own-org", subscription: null, rewardMerchantParticipation: participation
+      } } } });
+    const body = await (await h.routes.player.GET()).json();
+    assert.equal(body.limit, 0); assert.equal(body.canManage, false);
+    h.calls.length = 0;
+    const response = await h.routes.replace.POST(h.request({ note: "Replace old device", confirmReplacement: true }), { params: h.params });
+    assert.equal(response.status, 403); assert.equal(h.bodyReads(), 0);
+    assert.deepEqual(h.calls.map(call => call.name), ["previewGate"]);
+  }
+});
+
+test("legacy nonparticipating player replacement retains its existing allowance", async () => {
+  const h = harness({ realPlayerAllowance: true, contextOverride: { user: { id: "own-user" },
+    membership: { organisationId: "own-org", role: "OWNER", organisation: {
+      id: "own-org", subscription: null, rewardMerchantParticipation: null
+    } } } });
+  assert.equal((await (await h.routes.player.GET()).json()).canManage, true);
+  const response = await h.routes.replace.POST(h.request({ note: "Replace legacy device", confirmReplacement: true }), { params: h.params });
+  assert.equal(response.status, 200); assert.ok(h.calls.some(call => call.name === "replacePlayer"));
 });
 
 test("actual routes integrate the trusted enabled, disabled and expired tester capability", async () => {

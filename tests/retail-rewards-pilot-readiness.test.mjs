@@ -163,6 +163,7 @@ function database(f) {
   for (const [model, rows] of Object.entries(tables)) db[model] = { findMany: async ({ select }) => { calls.push({ kind: "read", model }); return rows.map(row => project(row, select)); },
     findFirst: async ({ select }) => project(rows[0], select), findUnique: async ({ select }) => project(rows[0], select),
     create: async () => { throw Error("Readiness attempted write"); }, update: async () => { throw Error("Readiness attempted write"); } };
+  db.rewardMerchantParticipation = { findUnique: async () => null };
   return { db, calls };
 }
 test("pilot service readiness uses serializable read-only projections and exact existing Super Admin guard", async () => {

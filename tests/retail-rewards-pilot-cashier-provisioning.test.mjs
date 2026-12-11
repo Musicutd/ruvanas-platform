@@ -9,7 +9,7 @@ const input = extra => ({ organisationId: "org-one", name: "Synthetic Cashier", 
 const clone = value => structuredClone(value);
 function fixture() {
   return {
-    now: NOW,
+    now: NOW, participations: [],
     env: { NODE_ENV: "production", RUVANAS_PRIVATE_PREVIEW_ENABLED: "1", RUVANAS_PRIVATE_PREVIEW_ALLOWED_EMAILS: "admin@example.invalid",
       RUVANAS_PRIVATE_PREVIEW_ADMIN_EMAIL: "admin@example.invalid", RUVANAS_PUBLIC_URL: "https://preview.example.invalid",
       RUVANAS_PUBLIC_COMING_SOON_URL: "https://public.example.invalid/", RUVANAS_RETAIL_REWARDS_ENABLED: "false" },
@@ -77,6 +77,7 @@ function harness(options = {}) {
     return {
       session: table("session", "sessions"), organisation: table("organisation", "organisations"), rewardProgram: table("rewardProgram", "programs"),
       rewardEntitlementGrant: table("rewardEntitlementGrant", "grants"), rewardShopperSetup: table("rewardShopperSetup", "setups"),
+      rewardMerchantParticipation: table("rewardMerchantParticipation", "participations"),
       auditLog: table("auditLog", "audits"), organisationMember: table("organisationMember", "members"), user: table("user", "users"),
       rewardPilotShopperEnrollment: table("rewardPilotShopperEnrollment", "enrollments"), rewardShopperCredential: table("rewardShopperCredential", "credentials"),
       rewardShopperInvitation: table("rewardShopperInvitation", "shopperInvitations"), organisationInvitation: table("organisationInvitation", "teamInvitations"),

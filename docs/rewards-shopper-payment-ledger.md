@@ -4,7 +4,7 @@ Local candidate, 29 November 2026, based on website commit `7cb9507`. This compl
 
 ## What this adds
 
-Three additive models keep consumer fees separate from organisation subscriptions and merchant billing:
+Three additive models keep consumer fees separate from organisation subscriptions and optional business-media billing. Participating Rewards shops are free; there is no per-redemption platform charge:
 
 - `RewardShopperBillingBinding` maps exactly one existing shopper to one source account. Identity, source, history start and recording actor are immutable. A source account cannot belong to two shoppers. This foundation supports one source per shopper; changing providers requires a later reviewed migration, not overwriting a binding.
 - `RewardShopperPaymentEvent` records a settled membership payment or a linked partial/full refund. Events retain their source references, canonical digest and recording actor. They cannot be edited, deleted or truncated. Each insert advances the binding's ledger version in the same transaction.

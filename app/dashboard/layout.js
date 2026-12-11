@@ -14,12 +14,17 @@ import { resolveRetailSubscriberWorkspace } from "@/lib/retail-subscriber-access
 import { isPrivatePreviewSubscriberTestingSession } from "@/lib/private-preview-subscriber-testing.mjs";
 import { loadPilotPreviewBusinessSession } from "@/lib/retail-rewards/pilot-preview-server";
 import PilotBusinessShell from "../rewards/PilotBusinessShell";
+import { freeMerchantWorkspace } from "@/lib/retail-rewards/free-merchant-navigation.mjs";
+import { rewardMerchantParticipationSelect } from "@/lib/retail-rewards/merchant-authority.mjs";
+import FreeRewardsMerchantShell from "./FreeRewardsMerchantShell";
 
 export const dynamic = "force-dynamic";
 
 export default async function DashboardLayout({ children }) {
   const context = await getActiveOrganisationContext({
     subscription: { include: { plan: true, billingContract: true } },
+    rewardMerchantParticipation: { select: rewardMerchantParticipationSelect },
+    rewardProgram: { select: { organisationId: true, status: true } },
     enterpriseSecurityPolicy: true,
     stations: { select: { id: true, status: true, productFamily: true, streamConfig: { select: { streamUrl: true } } }, orderBy: { createdAt: "asc" } },
     betaParticipations: {
@@ -40,6 +45,8 @@ export default async function DashboardLayout({ children }) {
   if (!context.membership) redirect("/register");
 
   const organisation = context.membership.organisation;
+  const freeWorkspace = freeMerchantWorkspace(context.membership, context.user, process.env);
+  if (freeWorkspace) return <FreeRewardsMerchantShell name={organisation.name} workspace={freeWorkspace}>{children}</FreeRewardsMerchantShell>;
   const previewTester = isPrivatePreviewTester(context.user, readPrivatePreviewPolicy());
   const subscriberTesting = isPrivatePreviewSubscriberTestingSession(context.session);
   const previewDraftOnly = previewTester && isPreviewOnlineDraftAccessMode(previewTesterAccessMode(organisation.subscription?.plan));

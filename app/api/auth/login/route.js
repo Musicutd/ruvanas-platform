@@ -8,6 +8,8 @@ import { readPrivatePreviewPolicy } from "@/lib/private-preview-policy.mjs";
 import { clearRateLimit, consumeRateLimit, createRateLimitKey } from "@/lib/rate-limit";
 import { securityLog } from "@/lib/security-log";
 import { previewPasswordLogin } from "@/lib/private-preview-password-route";
+import { freeMerchantWorkspace } from "@/lib/retail-rewards/free-merchant-navigation.mjs";
+import { rewardMerchantParticipationSelect } from "@/lib/retail-rewards/merchant-authority.mjs";
 
 const LOGIN_LIMIT = 10;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
@@ -73,7 +75,9 @@ export async function POST(request) {
       include: {
         organisation: {
           include: {
-            subscription: { include: { plan: true, billingContract: true } }
+            subscription: { include: { plan: true, billingContract: true } },
+            rewardMerchantParticipation: { select: rewardMerchantParticipationSelect },
+            rewardProgram: { select: { organisationId: true, status: true } }
           }
         }
       }
@@ -81,6 +85,7 @@ export async function POST(request) {
     const recommendedDashboardRoute = loginLandingRoute({
       role: user.role,
       hasMembership: Boolean(membership),
+      freeRewardsMerchant: Boolean(freeMerchantWorkspace(membership, user, process.env)),
       entitlements: membership
         ? resolveEntitlements(membership.organisation.subscription)
         : {}

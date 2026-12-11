@@ -16,6 +16,7 @@ export const dynamic = "force-dynamic";
 export default async function SubscriberPlayersPage() {
   const context = await getActiveOrganisationContext({
     subscription: { include: { plan: true, billingContract: true } },
+    rewardMerchantParticipation: { select: { id: true } },
     locations: { orderBy: { name: "asc" }, include: { zones: { orderBy: { name: "asc" } } } }
   });
   if (!context) redirect("/login");
@@ -23,9 +24,10 @@ export default async function SubscriberPlayersPage() {
 
   const now = new Date();
   const organisation = context.membership.organisation;
+  const allowance = subscriberPlayerAllowance(organisation.subscription, now, organisation.rewardMerchantParticipation);
+  if (!organisation.subscription && organisation.rewardMerchantParticipation != null) redirect("/dashboard");
   const players = await annotateRetailTestPlayerReadiness(prisma,
     await listSubscriberPlayers(prisma, { organisationId: organisation.id, instant: now }), { now });
-  const allowance = subscriberPlayerAllowance(organisation.subscription, now);
   if (allowance.physicalProduct === false) redirect("/dashboard/account?reason=not-included");
   const configured = players.filter((player) => player.status !== "DISABLED").length;
   const zones = organisation.locations.flatMap((location) => location.zones.map((zone) => ({ id: zone.id, name: zone.name, locationName: location.name })));
