@@ -8711,6 +8711,7 @@ enum RewardPilotAuditAction {
   INVITATION_REISSUED
   INVITATION_REVOKED
   PILOT_ACCESS_RENEWED
+  FREE_SHOPPER_ACCESS_RENEWED
 }
 
 enum RewardPilotAuditTargetType {

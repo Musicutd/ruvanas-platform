@@ -53,6 +53,7 @@ export default function FreeMerchantSetup({ initialData }) {
           {shop.status === "ACTIVE" && <button disabled={busy} onClick={() => { setReview({ shop, status: "SUSPENDED" }); setConfirmed(false); }}>Review suspension</button>}
           {shop.status === "ACTIVE" && <button disabled={busy} onClick={() => { setReview({ shop, networkOptIn: !shop.networkOptIn }); setConfirmed(false); }}>Review discovery consent</button>}
           {shop.status !== "CLOSED" && <button className={styles.secondary} disabled={busy} onClick={() => { setReview({ shop, status: "CLOSED" }); setConfirmed(false); }}>Review closure</button>}
+          <a href={`/admin/retail-rewards/merchants/shopper-renewal?organisationId=${encodeURIComponent(shop.organisationId)}`}>Review existing shopper renewal</a>
         </div></li>)}</ul>}
       <p className={styles.small}>Shows the most recent 100 prepared shops. Saved history is retained when participation is suspended or closed.</p>
     </section>

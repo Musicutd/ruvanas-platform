@@ -1,0 +1,7 @@
+.select { box-sizing: border-box; width: 100%; padding: 12px; border: 1px solid #94a3b8; border-radius: 8px; font: inherit; background: white; color: #172033; }
+.summary { display: grid; gap: 16px; }
+.summary div { display: grid; grid-template-columns: minmax(140px, 1fr) 2fr; gap: 14px; }
+.summary dt { color: #475569; }
+.summary dd { margin: 0; overflow-wrap: anywhere; }
+.success { border-color: #17804c; background: #f0fdf4; }
+@media (max-width: 520px) { .summary div { grid-template-columns: 1fr; gap: 4px; } }

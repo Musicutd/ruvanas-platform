@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { pilotOrganisations, pilotOverview, pilotPublishingReady, pilotMutationResult, pilotExpiry, pilotFormLimits } from "../lib/retail-rewards/pilot-admin-ui.mjs";
+import { safePilotAdminResult } from "../lib/retail-rewards/pilot-admin-dtos.mjs";
 
 const until = "2026-11-30T12:00:00.000Z";
 const limits = { activeOffers: 5, locations: 2, staffSeats: 2, monthlyRedemptions: 100, analyticsRetentionDays: 30, exportEnabled: false, brandingEnabled: false };
@@ -25,6 +26,22 @@ test("pilot overview is bound to its requested organisation and rejects secrets 
   const secret = structuredClone(valid); secret.shoppers[0].emailCanonical = "private@example.test"; assert.equal(pilotOverview(secret, "pilot-one"), null);
   const duplicate = structuredClone(valid); duplicate.locations.push(duplicate.locations[0]); assert.equal(pilotOverview(duplicate, "pilot-one"), null);
   const badDate = structuredClone(valid); badDate.checkedAt = "11/14/2026"; assert.equal(pilotOverview(badDate, "pilot-one"), null);
+});
+
+test("pilot overview accepts distinct free-shopper and legacy renewal audits without exposing metadata", () => {
+  const value = overview();
+  value.audit = [
+    { id: "free-shopper-renewal", action: "FREE_SHOPPER_ACCESS_RENEWED", targetType: "SHOPPER", targetId: "shopper-one", createdAt: value.checkedAt },
+    { id: "legacy-pilot-renewal", action: "PILOT_ACCESS_RENEWED", targetType: "PROGRAM", targetId: "program-one", createdAt: value.checkedAt }
+  ];
+  assert.deepEqual(safePilotAdminResult("overview", value), value);
+  assert.equal(pilotOverview(value, "pilot-one"), value);
+  for (const change of [v => v.audit[0].metadataJson = { requestHash: "a".repeat(64) },
+    v => v.audit[0].passwordHash = "private", v => v.audit[0].action = "UNRECOGNIZED_RENEWAL"]) {
+    const changed = structuredClone(value); change(changed);
+    assert.equal(safePilotAdminResult("overview", changed), null);
+    assert.equal(pilotOverview(changed, "pilot-one"), null);
+  }
 });
 test("organisation choices reject unbounded, duplicate and extra authority fields", () => {
   assert.equal(pilotOrganisations([{ id: "one", name: "One" }]).length, 1);
