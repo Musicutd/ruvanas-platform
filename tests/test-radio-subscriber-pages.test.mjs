@@ -5,6 +5,8 @@ import { createRequire } from "node:module";
 import vm from "node:vm";
 import * as accountPolicy from "../lib/private-preview-account-policy.mjs";
 import * as subscriberTesting from "../lib/private-preview-subscriber-testing.mjs";
+import * as freeMerchantNavigation from "../lib/retail-rewards/free-merchant-navigation.mjs";
+import * as merchantAuthority from "../lib/retail-rewards/merchant-authority.mjs";
 
 const require = createRequire(import.meta.url), React = require("react"), h = React.createElement;
 const { renderToStaticMarkup } = require("react-dom/server"), babel = require("next/dist/compiled/babel/core");
@@ -27,6 +29,9 @@ function setup(file, { resolved = workspace, requestedStationId = stationId } = 
     ...props.quickTasks.map(task => h("a", { key: task.label, href: task.href }, task.label, task.description)),
     JSON.stringify(props.metrics), JSON.stringify(props.sections));
   const mock = {
+    "@/lib/retail-rewards/free-merchant-navigation.mjs": freeMerchantNavigation,
+    "@/lib/retail-rewards/merchant-authority.mjs": merchantAuthority,
+    "./FreeRewardsMerchantShell": () => { throw new Error("Test Radio must not use the free-only merchant shell"); },
     "@/lib/auth": { getActiveOrganisationContext: async include => { assert.equal(include.enterpriseSecurityPolicy, true); return context; } },
     "@/lib/prisma": { prisma: db },
     "@/lib/retail-rewards/pilot-preview-server": { loadPilotPreviewBusinessSession: async () => {
@@ -63,7 +68,7 @@ function setup(file, { resolved = workspace, requestedStationId = stationId } = 
   if (!compiled.has(file)) compiled.set(file, babel.transformSync(readFileSync(new URL(`../${file}`, import.meta.url), "utf8"), {
     filename: file, babelrc: false, configFile: false, envName: "test", presets: [require.resolve("next/babel")] }).code);
   const module = { exports: {} };
-  vm.runInNewContext(compiled.get(file), { module, exports: module.exports, require: name => {
+  vm.runInNewContext(compiled.get(file), { module, exports: module.exports, process: { env: { NODE_ENV: "test" } }, require: name => {
     if (Object.hasOwn(mock, name)) return mock[name];
     if (name.endsWith(".module.css")) return css;
     if (name.startsWith("./") || name.startsWith("../") || name.startsWith("@/app/")) return () => h("div", null, "Legacy component");

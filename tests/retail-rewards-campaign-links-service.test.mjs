@@ -4,6 +4,7 @@ import { reviewCampaignHash } from "../lib/retail-rewards/campaign-review-adapte
 import { readCampaignLinkPolicy, campaignLinkReviewSchema, campaignLinkSaveSchema } from "../lib/retail-rewards/campaign-link-contracts.mjs";
 import { safeCampaignLinkResult } from "../lib/retail-rewards/campaign-link-dtos.mjs";
 import { createRewardOfferService } from "../lib/retail-rewards/offer-service.mjs";
+import { freeMerchantParticipation } from "./fixtures/rewards-free-merchant.mjs";
 
 const NOW = new Date("2026-11-14T12:00:00Z"), START = new Date("2026-11-01T00:00:00Z"), END = new Date("2027-01-01T00:00:00Z");
 const clone = value => structuredClone(value);
@@ -23,7 +24,7 @@ function fixture({ role = "OWNER", env = { RUVANAS_RETAIL_REWARDS_ENABLED: "true
     session: { id: "session-one", userId: "user-one", activeOrganisationId: "org-one", authMethod: "PASSWORD", expiresAt: END, revokedAt: null },
     membership: { ...member, organisation: { id: "org-one", subscription } }, memberships: [{ ...member }] };
   const data = {
-    programs: [{ id: "program-one", organisationId: "org-one", status: "ACTIVE" }],
+    programs: [{ id: "program-one", organisationId: "org-one", status: "ACTIVE" }], participations: [],
     grants: [{ id: "grant-one", organisationId: "org-one", subscriptionId: "sub-one", capability: "RETAIL_REWARDS",
       source: "MANUAL_INTERNAL", tier: "REWARDS_STARTER", status: "ACTIVE", startsAt: START, expiresAt: END, revokedAt: null,
       limitsVersion: 1, activeOffers: 2, locations: 2, staffSeats: 3, monthlyRedemptions: 100,
@@ -70,6 +71,7 @@ function fixture({ role = "OWNER", env = { RUVANAS_RETAIL_REWARDS_ENABLED: "true
   function client(source, inside = false) {
     function delegate(key) {
       return {
+        async findUnique(input) { return this.findFirst(input); },
         async findFirst({ where, select } = {}) { calls.push([inside, key, "findFirst", clone(where)]); return project(source[key].find(row => matches(row, where, source)), select); },
         async findMany({ where, select, take, skip = 0, orderBy } = {}) {
           calls.push([inside, key, "findMany", clone(where)]);
@@ -105,7 +107,7 @@ function fixture({ role = "OWNER", env = { RUVANAS_RETAIL_REWARDS_ENABLED: "true
       return { ...row, locations: clone(source.offerLocations.filter(location => location.offerId === row.id)),
         revisions: clone(source.revisions.filter(revision => revision.offerId === row.id).sort((a, b) => b.revision - a.revision).slice(0, 1)) };
     }
-    return { rewardProgram: delegate("programs"), rewardEntitlementGrant: delegate("grants"), rewardStaffGrant: delegate("staff"),
+    return { rewardProgram: delegate("programs"), rewardMerchantParticipation: delegate("participations"), rewardEntitlementGrant: delegate("grants"), rewardStaffGrant: delegate("staff"),
       location: delegate("locations"), rewardOfferLocation: delegate("offerLocations"), rewardOfferRevision: delegate("revisions"),
       campaign: delegate("campaigns"), rewardOfferCampaignDraft: delegate("campaignDrafts"), rewardOfferCampaignRevision: delegate("campaignPins"), rewardAuditEvent: delegate("audits"), rewardOffer: { ...offers,
         findFirst: async input => expand(await offers.findFirst(input)),
@@ -113,6 +115,8 @@ function fixture({ role = "OWNER", env = { RUVANAS_RETAIL_REWARDS_ENABLED: "true
       async $queryRaw(strings, ...values) {
         calls.push([inside, "raw", strings.join("?")]);
         const query = strings.join("");
+        if (query.includes('FROM "RewardEntitlementGrant"')) return source.grants.filter(row => row.organisationId === values[0] && row.id === values[1] && row.subscriptionId === values[2]).map(({ id }) => ({ id }));
+        if (query.includes('FROM "RewardMerchantParticipation"')) return source.participations.filter(row => row.organisationId === values[0] && row.id === values[1] && row.version === values[2]).map(({ id, version }) => ({ id, version }));
         if (query.includes('FROM "RewardProgram"')) return source.programs.filter(row => row.organisationId === values[0]).map(({ id }) => ({ id }));
         if (query.includes('FROM "RewardOfferCampaignDraft"')) return source.campaignDrafts.filter(d => d.offerId === values[0] && d.organisationId === values[1]).map(d => ({ offerId:d.offerId }));
         if (query.includes('FROM "CampaignTarget"')) return source.campaigns.find(c => c.id === values[0])?.targets.map((_,i) => ({id: String(i)})) || [];
@@ -163,6 +167,18 @@ function campaign(id = "campaign-one", locationIds = ["shop-one"]) {
 }
 const inputFor = offer => ({ offerId: offer.id, expectedVersion: offer.version });
 const choose = (offer, patch = {}) => ({ ...inputFor(offer), campaignId: "campaign-one", campaignPublicationRevision: 1, ...patch });
+
+test("free merchant links only its existing campaign while leaving audio state unchanged", async () => {
+  const f = fixture(); f.data.participations = [freeMerchantParticipation(f.data.grants[0])];
+  f.data.grants = []; f.context.membership.organisation.subscription = null;
+  const originalCampaigns = clone(f.data.campaigns), draft = await f.create();
+  const saved = await f.service.saveCampaignLink(choose(draft)); assert.equal(saved.ok, true, JSON.stringify(saved));
+  const published = await f.service.transition(draft.id, "PUBLISH", { expectedVersion: saved.offer.version });
+  assert.equal(published.ok, true, JSON.stringify(published)); assert.equal(f.data.campaignPins.length, 1);
+  assert.deepEqual(f.data.campaigns, originalCampaigns);
+  f.data.participations[0].status = "SUSPENDED";
+  assert.equal((await f.service.campaignLinks(inputFor(published.offer))).ok, false);
+});
 
 test("campaign linking flags and strict contracts fail closed before auth or queries", async () => {
   for (const value of [undefined, "false", "TRUE", true, " true"]) {

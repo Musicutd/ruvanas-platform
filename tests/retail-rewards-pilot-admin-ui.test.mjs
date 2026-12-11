@@ -1,10 +1,23 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { pilotOrganisations, pilotOverview, pilotMutationResult, pilotExpiry, pilotFormLimits } from "../lib/retail-rewards/pilot-admin-ui.mjs";
+import { pilotOrganisations, pilotOverview, pilotPublishingReady, pilotMutationResult, pilotExpiry, pilotFormLimits } from "../lib/retail-rewards/pilot-admin-ui.mjs";
 
 const until = "2026-11-30T12:00:00.000Z";
 const limits = { activeOffers: 5, locations: 2, staffSeats: 2, monthlyRedemptions: 100, analyticsRetentionDays: 30, exportEnabled: false, brandingEnabled: false };
-function overview() { return { ok: true, organisation: { id: "pilot-one", name: "Sample shop" }, program: { id: "program-one", status: "ACTIVE", timezone: "Europe/Malta", networkOptIn: true }, grant: { id: "grant-one", tier: "REWARDS_STARTER", status: "TRIAL", expiresAt: until, limits }, locations: [{ id: "shop-one", name: "Sample shop", status: "ACTIVE", profile: null }], offers: [{ id: "offer-one", title: "Save 10%", revision: 2, startsAt: "2026-11-14T00:00:00.000Z", endsAt: until, locationIds: ["shop-one"], discovery: null }], shoppers: [{ shopperId: "shopper-one", displayName: "Test shopper", status: "DISABLED", invitationStatus: "PENDING", invitationExpiresAt: "2026-11-15T08:00:00.000Z", membershipExpiresAt: until }], preparedShoppers: [], audit: [], checkedAt: "2026-11-14T08:00:00.000Z" }; }
+function overview() { return { ok: true, participation: null, organisation: { id: "pilot-one", name: "Sample shop" }, program: { id: "program-one", status: "ACTIVE", timezone: "Europe/Malta", networkOptIn: true }, grant: { id: "grant-one", tier: "REWARDS_STARTER", status: "TRIAL", expiresAt: until, limits }, locations: [{ id: "shop-one", name: "Sample shop", status: "ACTIVE", profile: null }], offers: [{ id: "offer-one", title: "Save 10%", revision: 2, startsAt: "2026-11-14T00:00:00.000Z", endsAt: until, locationIds: ["shop-one"], discovery: null }], shoppers: [{ shopperId: "shopper-one", displayName: "Test shopper", status: "DISABLED", invitationStatus: "PENDING", invitationExpiresAt: "2026-11-15T08:00:00.000Z", membershipExpiresAt: until }], preparedShoppers: [], audit: [], checkedAt: "2026-11-14T08:00:00.000Z" }; }
+
+test("free publishing readiness needs active participation and separate discovery consent", () => {
+  const value = overview(), now = new Date(value.checkedAt); value.grant = null;
+  value.participation = { id: "free-one", status: "ACTIVE", version: 2, startsAt: "2026-11-01T00:00:00.000Z", expiresAt: null, limits };
+  assert.equal(pilotOverview(value, "pilot-one"), value); assert.equal(pilotPublishingReady(value, now), true);
+  for (const change of [v => v.participation.status = "PENDING", v => v.participation.status = "SUSPENDED",
+    v => v.participation.startsAt = until, v => v.participation.expiresAt = v.checkedAt,
+    v => v.program.networkOptIn = false, v => v.program.status = "PAUSED"]) {
+    const changed = structuredClone(value); change(changed); assert.equal(pilotPublishingReady(changed, now), false);
+  }
+  assert.equal(pilotOverview({ ...value, grant: overview().grant }, "pilot-one"), null);
+  assert.equal(pilotOverview({ ...value, participation: { ...value.participation, version: 0 } }, "pilot-one"), null);
+});
 
 test("pilot overview is bound to its requested organisation and rejects secrets or duplicate rows", () => {
   const valid = overview(); assert.equal(pilotOverview(valid, "pilot-one"), valid);

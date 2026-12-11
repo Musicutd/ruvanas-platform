@@ -45,6 +45,7 @@ export async function POST(request, { params }) {
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
+    if (message === "Player replacement is unavailable for a Rewards-only shop.") return NextResponse.json({ error: message }, { status: 403 });
     if (message === "Player not found.") return NextResponse.json({ error: message }, { status: 404 });
     if ([
       "This player has already been disabled.",

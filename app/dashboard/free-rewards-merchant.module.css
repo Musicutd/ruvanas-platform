@@ -1,0 +1,16 @@
+.page { min-height: 100vh; background: #f3f6fa; color: #172a43; }
+.header { display: flex; flex-wrap: wrap; align-items: center; gap: 24px; padding: 20px max(24px, calc((100vw - 1100px) / 2)); background: #101c2c; color: #fff; }
+.header form { margin-left: auto; }
+.header button { padding: 10px 18px; border: 1px solid #8a9db7; color: #fff; background: transparent; border-radius: 8px; cursor: pointer; }
+.brand { color: #ffca54; text-decoration: none; font-weight: 900; letter-spacing: .08em; }
+.brand span { display: block; color: #fff; font-size: .75rem; letter-spacing: .03em; }
+.navigation { display: flex; flex-wrap: wrap; gap: 24px; padding: 16px max(24px, calc((100vw - 1100px) / 2)); border-bottom: 1px solid #cdd7e3; background: #fff; }
+.navigation a { color: #193f68; font-weight: 700; }
+.main { max-width: 900px; margin: auto; padding: 64px 24px; }
+.eyebrow { color: #805300; font-weight: 800; font-size: .8rem; letter-spacing: .1em; }
+.main h1 { font-size: clamp(2rem, 5vw, 3.2rem); line-height: 1.15; }
+.lead { font-size: 1.15rem; line-height: 1.7; max-width: 700px; }
+.card { margin-top: 32px; border: 1px solid #c8d6e5; border-radius: 20px; padding: 28px; background: #fff; line-height: 1.6; }
+.primary { display: inline-block; padding: 13px 20px; color: #172a43; background: #ffc64b; border-radius: 10px; font-weight: 800; text-decoration: none; }
+.detail { font-size: .9rem; color: #4a6078; }
+.page a:focus-visible, .page button:focus-visible { outline: 3px solid #007bb4; outline-offset: 4px; }

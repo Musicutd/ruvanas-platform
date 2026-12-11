@@ -66,6 +66,15 @@ test("Grant state distinguishes revoked, expired, future and current", () => {
   assert.equal(staffGrantState({ ...grant(), expiresAt: now.toISOString() }, now), "Expired");
   assert.equal(staffGrantState({ ...grant(), startsAt: "2026-11-15T00:00:00.000Z" }, now), "Starts later");
 });
+
+test("ongoing free participation has no expiry but every staff grant still needs an explicit future expiry", () => {
+  const data = { ...overview(), grantExpiresAt: null };
+  assert.equal(staffOverview(data), data);
+  assert.equal(staffSaveInput(data, "member-a", { ...form(), expiresAt: "2027-01-20T12:00" }, now).expiresAt, "2027-01-20T11:00:00.000Z");
+  assert.throws(() => staffSaveInput(data, "member-a", { ...form(), expiresAt: "" }, now));
+  assert.throws(() => staffSaveInput(data, "member-a", { ...form(), expiresAt: "2026-11-14T10:59" }, now), /future expiry/);
+  assert.equal(staffOverview({ ...data, grantExpiresAt: "invalid" }), null);
+});
 test("Mutation acknowledgement must match the selected member and safe DTO", () => {
   const value = { ok: true, memberId: "member-a", version: "b".repeat(64), changedRows: 2, checkedAt: now.toISOString() };
   assert.equal(staffMutationResult(value, "member-a"), value);

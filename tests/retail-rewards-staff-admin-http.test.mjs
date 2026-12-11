@@ -47,6 +47,15 @@ test("overview accepts no tenant/member query and no mutation body", async () =>
   assert.equal((await http.run(req(null, { method: "GET", query: "?organisationId=foreign" }), "overview")).status, 400);
   assert.equal((await http.run(req(), "overview")).status, 405);
 });
+
+test("ongoing free merchant overview has no merchant expiry but staff saves still require a date", async () => {
+  const ongoing = { ...overview, grantExpiresAt: null };
+  const { http } = setup({ loadService: async () => ({ overview: async () => ongoing }) });
+  const response = await http.run(req(null, { method: "GET" }), "overview");
+  assert.equal(response.status, 200); assert.deepEqual(await response.json(), ongoing);
+  assert.equal((await http.run(req({ ...input, expiresAt: null }), "save")).status, 400);
+  assert.equal(safeStaffAdminResult("overview", { ...overview, grantExpiresAt: "not-a-date" }), null);
+});
 test("auth errors, rate limits and implementation failures reveal no private details", async () => {
   const { http, seen } = setup({ authorize: async () => ({ ok: false, code: "FORBIDDEN", email: "private@example.invalid" }) });
   const r = await http.run(req(), "save"); assert.equal(r.status, 403); assert.ok(!(await r.text()).includes("private")); assert.ok(!seen.includes("load"));

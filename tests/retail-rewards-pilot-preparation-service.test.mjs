@@ -55,6 +55,7 @@ function harness(change, hook) {
   });
   const db = { session: table("session", () => f.session ? [f.session] : []), organisation: table("organisation", () => [f.organisation]),
     rewardProgram: table("rewardProgram", () => [f.program]), rewardEntitlementGrant: table("rewardEntitlementGrant", () => [f.grant]),
+    rewardMerchantParticipation: table("rewardMerchantParticipation", () => []),
     rewardShopperSetup: table("rewardShopperSetup", () => f.setups), auditLog: table("auditLog", () => f.audits),
     organisationMember: table("organisationMember", () => f.members), location: table("location", () => f.locations),
     rewardPublicShopProfile: table("rewardPublicShopProfile", () => f.profiles), rewardOffer: table("rewardOffer", () => f.offers),

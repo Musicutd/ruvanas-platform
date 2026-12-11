@@ -6,6 +6,7 @@ import { readPilotAdminPolicy, pilotAdminSchemas } from "../lib/retail-rewards/p
 import { hashShopperInvitationToken } from "../lib/retail-rewards/shopper-auth-service.mjs";
 import { pilotPreviewEnvironment } from "./fixtures/rewards-pilot-preview.mjs";
 import { pilotPreviewOwnerContext } from "./fixtures/rewards-pilot-preview-admin.mjs";
+import { safePilotAdminResult } from "../lib/retail-rewards/pilot-admin-dtos.mjs";
 
 const NOW = new Date("2026-11-14T12:00:00.000Z"), END = new Date("2026-11-30T12:00:00.000Z"), START = new Date("2026-11-01T00:00:00.000Z");
 const copy = value => structuredClone(value);
@@ -57,7 +58,7 @@ function project(row, select) {
 // behavior; PostgreSQL migration/concurrency is checked separately.
 function fixture({ prepared = true } = {}) {
   let source = {
-    context: context(), user: [], rewardShopperSetup: [],
+    context: context(), user: [], rewardShopperSetup: [], rewardMerchantParticipation: [],
     organisation: [{ id: "org-one", name: "Test shop business", subscription: { id: "sub-one", organisationId: "org-one", status: "ACTIVE",
       plan: { active: true, code: "RETAIL_START", productFamily: "RETAIL", retailRadioEnabled: true } } }, { id: "other-org", name: "Foreign private business" }],
     location: [{ id: "shop-one", organisationId: "org-one", name: "Private shop name", status: "ACTIVE" }, { id: "shop-two", organisationId: "org-one", name: "Second shop", status: "ACTIVE" },
@@ -114,6 +115,7 @@ function fixture({ prepared = true } = {}) {
       if (sql.includes('FROM "Subscription"')) { const sub = data.organisation.find(o => o.id === values[0])?.subscription; return sub ? [{ id: sub.id }] : []; }
       if (sql.includes('FROM "RewardProgram"')) return data.rewardProgram.filter(p => p.organisationId === values[0]).map(p => ({ id: p.id }));
       if (sql.includes('FROM "RewardEntitlementGrant"')) return data.rewardEntitlementGrant.filter(g => g.organisationId === values[0]).map(g => ({ id: g.id }));
+      if (sql.includes('FROM "RewardMerchantParticipation"')) return data.rewardMerchantParticipation.filter(p => p.organisationId === values[0] && p.id === values[1] && p.version === values[2]).map(p => ({ id: p.id, version: p.version }));
       if (sql.includes('FROM "RewardStaffGrant"')) return data.rewardStaffGrant.filter(g => g.organisationId === values[0]).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0).slice(0, 1001).map(g => ({ id: g.id }));
       if (sql.includes('FROM "AuditLog"')) return data.auditLog.filter(row => row.organisationId === values[0] && row.entityId === values[1]).map(row => ({ id: row.id }));
       if (sql.includes('FROM "BillingContract"') || sql.includes('FROM "EnterpriseSecurityPolicy"')) return [];
@@ -147,6 +149,59 @@ function fixture({ prepared = true } = {}) {
       locations: [{ organisationId: "org-one", offerId: "offer-one", locationId: "shop-one", scope: "PUBLISHED" }] }); }
   };
 }
+
+function freeMerchant(f, status = "ACTIVE") {
+  f.data.organisation[0].subscription = null;
+  f.data.rewardMerchantParticipation.push({ id: "merchant-one", organisationId: "org-one", status,
+    policyVersion: 1, version: 2, startsAt: START, expiresAt: null,
+    revokedAt: status === "ACTIVE" ? null : NOW, ...LIMITS });
+  return f;
+}
+
+test("free merchant shop and offer discovery approval does not require radio billing or alter its legacy grant", async () => {
+  const f = freeMerchant(fixture()); f.addOffer();
+  const legacy = copy(f.data.rewardEntitlementGrant);
+  assert.equal((await f.service.publishShop(SHOP)).ok, true);
+  assert.equal((await f.service.approveOffer({ organisationId: "org-one", offerId: "offer-one", revision: 1,
+    publicSlug: "free-coupon", confirm: true })).ok, true);
+  assert.equal(f.data.rewardPublicShopProfile.length, 1);
+  assert.equal(f.data.rewardOfferDiscovery[0].revision, 1);
+  assert.deepEqual(f.data.rewardEntitlementGrant, legacy);
+  assert.equal(f.data.organisation[0].subscription, null);
+  assert.equal(f.calls.some(c => c.model === "lock" && /FROM "(?:Subscription|BillingContract|RewardEntitlementGrant)"/.test(c.sql)), false);
+});
+
+test("free merchant overview identifies its own authority without suggesting a Retail trial", async () => {
+  const f = freeMerchant(fixture()); f.addOffer(); f.data.rewardProgram[0].networkOptIn = false;
+  const before = copy(f.data), result = await f.service.overview({ organisationId: "org-one" });
+  assert.equal(result.ok, true, JSON.stringify(result)); assert.equal(result.grant, null);
+  assert.equal(result.participation.status, "ACTIVE"); assert.equal(result.participation.expiresAt, null);
+  assert.equal(result.program.networkOptIn, false); assert.equal(result.offers.length, 1);
+  assert.ok(safePilotAdminResult("overview", result)); assert.deepEqual(f.data, before);
+  assert.equal((await f.service.overview({ organisationId: "other-org" })).code, "FORBIDDEN");
+  f.env.RUVANAS_RETAIL_REWARDS_ENABLED = "false";
+  assert.equal((await f.service.overview({ organisationId: "org-one" })).code, "FEATURE_DISABLED");
+});
+
+test("free merchant discovery requires explicit active participation, programme consent and exact shop scope", async () => {
+  for (const change of [f => f.data.rewardMerchantParticipation[0].status = "SUSPENDED",
+    f => f.data.rewardMerchantParticipation[0].expiresAt = NOW,
+    f => f.data.rewardProgram[0].networkOptIn = false,
+    f => f.data.rewardMerchantParticipation[0].organisationId = "other-org"]) {
+    const f = freeMerchant(fixture()); change(f);
+    assert.equal((await f.service.publishShop(SHOP)).ok, false);
+    assert.equal(f.data.rewardPublicShopProfile.length, 0);
+  }
+  const f = freeMerchant(fixture());
+  assert.equal((await f.service.publishShop({ ...SHOP, locationId: "foreign-shop" })).code, "LOCATION_UNAVAILABLE");
+});
+
+test("legacy pilot preparation and shopper invitation cannot overwrite or extend free merchant authority", async () => {
+  const f = freeMerchant(fixture()), before = copy(f.data);
+  assert.equal((await f.service.prepare(PREPARE)).ok, false);
+  assert.equal((await f.service.invite(INVITE)).ok, false);
+  assert.deepEqual(f.data, before);
+});
 
 test("pilot policy requires explicit default-off gate and exact bounded unique organisation allowlist", () => {
   assert.equal(readPilotAdminPolicy().enabled, false);

@@ -4,6 +4,7 @@ import { createHmac, randomUUID } from "node:crypto";
 import { createRewardReversalService } from "../lib/retail-rewards/reversal-service.mjs";
 import { safeReversalResult } from "../lib/retail-rewards/reversal-dtos.mjs";
 import { fixture, clone, NOW, SECRET } from "./fixtures/rewards-checkout.mjs";
+import { freeMerchantParticipation } from "./fixtures/rewards-free-merchant.mjs";
 
 async function setup() {
   const f = fixture();
@@ -14,6 +15,20 @@ async function setup() {
   f.correction = { redemptionId: result.receipt.id, locationId: "shop-one", reason: "WRONG_COUPON", idempotencyKey: randomUUID(), correctionConfirmed: true };
   f.calls.length = 0; return f;
 }
+
+test("free merchant corrections retain original evidence and need the same owner or scoped manager", async () => {
+  const f = await setup(); f.data.participations = [freeMerchantParticipation(f.data.grants[0])];
+  f.data.grants = []; f.context.membership.organisation.subscription = null; f.data.organisations[0].subscription = null;
+  const original = clone(f.data.receipts);
+  f.context.membership.role = f.context.memberships[0].role = "VIEWER";
+  assert.equal((await f.corrections.reverse(f.correction)).code, "FORBIDDEN");
+  f.context.membership.role = f.context.memberships[0].role = "OWNER";
+  assert.equal((await f.corrections.reverse({ ...f.correction, locationId: "shop-two" })).ok, false);
+  const result = await f.corrections.reverse(f.correction); assert.equal(result.ok, true, JSON.stringify(result));
+  assert.deepEqual(f.data.receipts, original); assert.equal(f.data.reversals.length, 1);
+  f.data.participations[0].status = "SUSPENDED";
+  assert.equal((await f.corrections.reverse(f.correction)).ok, false);
+});
 
 test("reversals default off before every dependency and reject malformed authority input before reads", async () => {
   const no = () => { throw new Error("Forbidden effect"); };

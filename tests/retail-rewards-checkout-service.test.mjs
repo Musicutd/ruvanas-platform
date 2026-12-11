@@ -5,8 +5,45 @@ import { createRewardCheckoutService, hashRewardCheckoutToken } from "../lib/ret
 import { safeCheckoutResult } from "../lib/retail-rewards/checkout-dtos.mjs";
 
 import { fixture, clone, ENV, ACCESS, NOW, SECRET, CODE } from "./fixtures/rewards-checkout.mjs";
+import { freeMerchantParticipation } from "./fixtures/rewards-free-merchant.mjs";
 import { pilotPreviewEnvironment } from "./fixtures/rewards-pilot-preview.mjs";
 import { STRIPE_MEMBER_ENV, stripeMemberRecords } from "./fixtures/rewards-stripe-membership-access.mjs";
+
+function freeMerchant(f, keepLegacy = false) {
+  f.data.participations = [freeMerchantParticipation(f.data.grants[0])];
+  if (!keepLegacy) { f.data.grants = []; f.context.membership.organisation.subscription = null; f.data.organisations[0].subscription = null; }
+  return f;
+}
+
+test("free merchant supports issued wallet codes, exact-shop redemption and idempotent receipts", async () => {
+  const f = freeMerchant(fixture());
+  assert.equal((await f.service.wallet()).claims[0].status, "READY");
+  const credential = await f.service.credential("claim-one"); assert.equal(credential.ok, true, JSON.stringify(credential));
+  const input = { ...f.input, token: credential.token };
+  assert.equal((await f.service.redeem({ ...input, locationId: "shop-two" })).ok, false);
+  const result = await f.service.redeem(input); assert.equal(result.ok, true, JSON.stringify(result));
+  assert.deepEqual(await f.service.redeem(input), result); assert.equal(f.data.receipts.length, 1);
+  const sql = f.calls.filter(row => row[0] === "raw").map(row => row[1]);
+  assert.ok(sql.some(value => value.includes('"RewardMerchantParticipation"')));
+  assert.equal(sql.some(value => /"Subscription"|"BillingContract"|"Plan"/.test(value)), false);
+});
+
+test("free cashier scope and participation revocation remain effective with a legacy subscription", async () => {
+  const f = freeMerchant(fixture(), true);
+  f.context.membership.role = f.context.memberships[0].role = "VIEWER";
+  assert.equal((await f.service.validate({ token: CODE, locationId: "shop-one" })).ok, true);
+  assert.equal((await f.service.redeem({ ...f.input, locationId: "shop-two" })).ok, false);
+  f.data.participations[0].status = "SUSPENDED";
+  assert.equal((await f.service.redeem(f.input)).ok, false);
+  assert.equal((await f.service.credential("claim-one")).ok, false);
+  assert.equal(f.data.receipts.length, 0);
+});
+
+test("free merchant version change before redemption rejects the stale authority without a receipt", async () => {
+  const f = freeMerchant(fixture());
+  f.beforeTransaction = () => { f.data.participations[0].version += 1; };
+  assert.equal((await f.service.redeem(f.input)).ok, false); assert.equal(f.data.receipts.length, 0);
+});
 
 test("checkout token hashes are domain separated and never accept IDs or malformed codes", () => {
   const hash = hashRewardCheckoutToken(CODE, SECRET);

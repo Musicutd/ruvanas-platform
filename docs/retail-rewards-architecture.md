@@ -1,5 +1,9 @@
 # Ruvanas Retail Rewards: disabled policy and database foundation
 
+## Current direction, 10 December 2026
+
+[The continuation brief](CODEX_BRIEF.md) records the current commercial and launch decisions. Revenue scope is subscriptions only: paid shopper membership and optional, separate business media subscriptions. Participating Rewards shops are free and do not require Retail Radio. There is no redemption commission. The local [free-merchant candidate](rewards-free-merchant-access.md) introduces independent participation while preserving legacy radio-linked grants; it has not been deployed. The radio prerequisite and proposed business Rewards tiers below describe the historical foundation, not the current commercial offer. Read dated release evidence for actual deployment status; the older RR07 status paragraphs are historical.
+
 ## Latest status and account terminology
 
 The cumulative verified local candidate reaches RR07e. It includes Client Admin offer management; invitation-only Shopper discovery, claiming and repeat-use checkout; corrections; QR presentation; reports and campaign associations; Super Admin pilot preparation; owner-managed staff access with cashier navigation; a read-only pilot readiness checklist; and scoped private-preview pilot sign-in. [RR07b pilot setup](retail-rewards-rr07b-contract.md), [RR07c staff setup](retail-rewards-rr07c-contract.md), [RR07d readiness](retail-rewards-rr07d-contract.md) and [RR07e sign-in compatibility](retail-rewards-rr07e-contract.md) describe those steps. [RR07f integrated browser acceptance](retail-rewards-rr07f-contract.md) is the next local verification milestone; its checks are pending until recorded in its acceptance evidence. These additions have not been published or enabled on the hosted application. The historical RR-01a/RR-01b sections below describe the foundation at that time, not the cumulative local feature set.

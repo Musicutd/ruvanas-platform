@@ -8,6 +8,8 @@ import * as productAccess from "../lib/product-access.mjs";
 import * as entitlementPolicy from "../lib/entitlements.mjs";
 import * as radioWorkspace from "../lib/online-radio-workspace.mjs";
 import * as subscriberTesting from "../lib/private-preview-subscriber-testing.mjs";
+import * as freeMerchantNavigation from "../lib/retail-rewards/free-merchant-navigation.mjs";
+import * as merchantAuthority from "../lib/retail-rewards/merchant-authority.mjs";
 import { subscriberTestingContext } from "./fixtures/private-preview-subscriber-testing.mjs";
 
 const require = createRequire(import.meta.url);
@@ -34,6 +36,9 @@ function loadUI(file, context = fixture(accountPolicy.PREVIEW_ONLINE_DRAFT_CATAL
   const module = { exports: {} };
   const unavailable = () => { throw new Error("UNEXPECTED_TEST_SIDE_EFFECT"); };
   const mocked = {
+    "@/lib/retail-rewards/free-merchant-navigation.mjs": freeMerchantNavigation,
+    "@/lib/retail-rewards/merchant-authority.mjs": merchantAuthority,
+    "./FreeRewardsMerchantShell": unavailable,
     "@/lib/private-preview-account-policy.mjs": accountPolicy,
     "@/lib/private-preview-subscriber-testing.mjs": subscriberTesting,
     "@/lib/retail-rewards/pilot-preview-server": { loadPilotPreviewBusinessSession: async () => { pilot.calls += 1; return pilot.session; } },

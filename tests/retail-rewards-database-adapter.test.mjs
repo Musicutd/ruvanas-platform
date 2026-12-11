@@ -5,6 +5,7 @@ import test from "node:test";
 import vm from "node:vm";
 import { createRewardsDatabaseAdapter } from "../lib/retail-rewards/database-adapter.mjs";
 import { requireRetailRewardsAccess } from "../lib/retail-rewards/access.mjs";
+import { rewardMerchantParticipationSelect } from "../lib/retail-rewards/merchant-authority.mjs";
 
 const NOW = new Date("2026-11-13T10:00:00Z");
 const START = new Date("2000-01-01T00:00:00Z"), END = new Date("2099-01-01T00:00:00Z");
@@ -21,6 +22,7 @@ function fixture(role = "OWNER") {
     authMethod: "PASSWORD", revokedAt: null, expiresAt: END }, user: { id: "user-one", role },
     membership: { ...member, organisation: { id: "org-one", subscription } }, memberships: [member] };
   const data = {
+    participation: null,
     program: { id: "program-one", organisationId: "org-one", status: "ACTIVE" },
     grant: { id: "grant-one", ...stateScope, capability: "RETAIL_REWARDS", source: "MANUAL_INTERNAL",
       tier: "REWARDS_STARTER", status: "ACTIVE", startsAt: START, expiresAt: END, revokedAt: null,
@@ -32,6 +34,7 @@ function fixture(role = "OWNER") {
   };
   const calls = [];
   const db = {
+    rewardMerchantParticipation: { findUnique: async query => { calls.push(["participation", query]); return data.participation; } },
     rewardProgram: { findFirst: async query => { calls.push(["program", query]); return data.program; } },
     rewardEntitlementGrant: { findFirst: async query => { calls.push(["grant", query]); return data.grant; } },
     rewardStaffGrant: { findMany: async query => { calls.push(["staff", query]); return data.staff; } },
@@ -72,6 +75,7 @@ test("state reads use exact tenant and subscription filters with explicit narrow
   const f = fixture();
   const result = await f.adapter.loadRewardsState(stateScope);
   assert.deepEqual(f.calls, [
+    ["participation", { where: { organisationId: "org-one" }, select: rewardMerchantParticipationSelect }],
     ["program", { where: { organisationId: "org-one" }, select: { id: true, organisationId: true, status: true } }],
     ["grant", { where: stateScope, select: {
       id: true, organisationId: true, subscriptionId: true, capability: true, source: true, tier: true,
@@ -98,7 +102,7 @@ test("missing Rewards rows confer no authority and are never provisioned by read
     assert.equal(state.program === null, missing !== "grant");
     assert.equal(state.grant === null, missing !== "program");
     assert.equal((await requireRetailRewardsAccess({ action: "READ" }, f.dependencies)).code, "NOT_ENTITLED");
-    assert.equal(f.calls.every(([name]) => ["context", "program", "grant"].includes(name)), true);
+    assert.equal(f.calls.every(([name]) => ["context", "participation", "program", "grant"].includes(name)), true);
   }
 });
 
@@ -252,7 +256,7 @@ test("server wrapper uses existing current context, preserves its subscription, 
   assert.equal(result.ok, true);
   assert.equal(result.organisationId, "org-one");
   assert.equal(on.context.membership.organisation.subscription, subscription);
-  assert.deepEqual(on.calls.map(([name]) => name), ["context", "program", "grant"]);
+  assert.deepEqual(on.calls.map(([name]) => name), ["context", "participation", "program", "grant"]);
   const forged = fixture();
   assert.equal((await serverWrapper(forged, env)({ action: "READ", organisationId: "org-two" })).code, "INVALID_REQUEST");
   assert.deepEqual(forged.calls, []);

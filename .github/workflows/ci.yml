@@ -553,6 +553,81 @@ jobs:
           fi
           RUVANAS_UNPAID_CI_SERVER_ADDRESS="$address" node --test --test-concurrency=1 tests/retail-rewards-unpaid-shopper-preparation-database.test.mjs
 
+  rewards-free-merchants-database:
+    # The full free-shop suite owns this service, including concurrency,
+    # immutable audit history, old-client reads and logical backup/restore.
+    # It never uses hosted credentials or starts a website or encoder.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: free_merchants_ci
+          POSTGRES_PASSWORD: free_merchants_ci
+          POSTGRES_DB: ruvanas_free_merchants_ci
+          PGDATA: /var/lib/postgresql/data/free-merchants-ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U free_merchants_ci -d ruvanas_free_merchants_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://free_merchants_ci:free_merchants_ci@127.0.0.1:5432/ruvanas_free_merchants_ci?connection_limit=6
+      RUVANAS_REWARDS_DATABASE_URL: postgresql://free_merchants_ci:free_merchants_ci@127.0.0.1:5432/ruvanas_free_merchants_ci?connection_limit=6
+      RUN_DATABASE_TESTS: "1"
+      RUVANAS_REWARDS_FREE_MERCHANT_CI_TEST: "1"
+      RUVANAS_RETAIL_REWARDS_ENABLED: "false"
+      RUVANAS_RETAIL_REWARDS_PUBLIC_CLAIMS_ENABLED: "false"
+      RUVANAS_RETAIL_REWARDS_STRIPE_WEBHOOK_ENABLED: "false"
+      PG_BINDIR: /usr/lib/postgresql/16/bin
+    steps:
+      - name: Check out candidate
+        uses: actions/checkout@v4
+      - name: Check out the exact pre-merchant application for rollback reads
+        uses: actions/checkout@v4
+        with:
+          ref: 51452a520f365d1b2480a890d5d7684b2b367f1a
+          path: free-merchant-baseline
+          persist-credentials: false
+      - name: Verify the rollback source
+        working-directory: free-merchant-baseline
+        run: test "$(git rev-parse HEAD)" = "51452a520f365d1b2480a890d5d7684b2b367f1a"
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install PostgreSQL 16 backup tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes postgresql-client-16
+      - name: Install candidate dependencies
+        run: npm ci --ignore-scripts
+      - name: Install baseline dependencies
+        working-directory: free-merchant-baseline
+        run: npm ci --ignore-scripts
+      - name: Generate candidate Prisma client
+        run: npx prisma generate
+      - name: Generate baseline Prisma client
+        working-directory: free-merchant-baseline
+        run: npx prisma generate
+      - name: Replay migrations on dedicated PostgreSQL 16
+        run: npx prisma migrate deploy
+      - name: Verify migration history is clean
+        run: npx prisma migrate status
+      - name: Verify free-shop access, audit, races, restore and rollback
+        env:
+          FREE_MERCHANT_CI_POSTGRES_CONTAINER_ID: ${{ job.services.postgres.id }}
+        run: |
+          address=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$FREE_MERCHANT_CI_POSTGRES_CONTAINER_ID")
+          if [[ ! "$address" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Dedicated PostgreSQL container address could not be verified.'
+            exit 1
+          fi
+          RUVANAS_FREE_MERCHANT_CI_SERVER_ADDRESS="$address" node --test --test-concurrency=1 tests/integration/retail-rewards-free-merchants-database.test.mjs
+
   encoder-image:
     runs-on: ubuntu-latest
     timeout-minutes: 20

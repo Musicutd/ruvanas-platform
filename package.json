@@ -54,6 +54,9 @@
     "prisma": "6.12.0"
   },
   "overrides": {
+    "exceljs": {
+      "unzipper": "0.12.5"
+    },
     "postcss": "8.5.26",
     "sharp": "0.35.5",
     "source-map-js": "1.2.2",

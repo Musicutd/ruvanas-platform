@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createRewardOfferService } from "../lib/retail-rewards/offer-service.mjs";
+import { freeMerchantParticipation } from "./fixtures/rewards-free-merchant.mjs";
 
 const NOW = new Date("2026-11-14T12:00:00Z"), START = new Date("2026-11-01T00:00:00Z"), END = new Date("2027-01-01T00:00:00Z");
 const clone = value => structuredClone(value);
@@ -20,7 +21,7 @@ function fixture({ role = "OWNER", env = { RUVANAS_RETAIL_REWARDS_ENABLED: "true
     session: { id: "session-one", userId: "user-one", activeOrganisationId: "org-one", authMethod: "PASSWORD", expiresAt: END, revokedAt: null },
     membership: { ...member, organisation: { id: "org-one", subscription } }, memberships: [{ ...member }] };
   const data = {
-    programs: [{ id: "program-one", organisationId: "org-one", status: "ACTIVE" }],
+    programs: [{ id: "program-one", organisationId: "org-one", status: "ACTIVE" }], participations: [],
     grants: [{ id: "grant-one", organisationId: "org-one", subscriptionId: "sub-one", capability: "RETAIL_REWARDS",
       source: "MANUAL_INTERNAL", tier: "REWARDS_STARTER", status: "ACTIVE", startsAt: START, expiresAt: END, revokedAt: null,
       limitsVersion: 1, activeOffers: 2, locations: 2, staffSeats: 3, monthlyRedemptions: 100,
@@ -65,6 +66,7 @@ function fixture({ role = "OWNER", env = { RUVANAS_RETAIL_REWARDS_ENABLED: "true
   function client(source, inside = false) {
     function delegate(key) {
       return {
+        async findUnique(input) { return this.findFirst(input); },
         async findFirst({ where, select } = {}) { calls.push([inside, key, "findFirst", clone(where)]); return project(source[key].find(row => matches(row, where, source)), select); },
         async findMany({ where, select, take, skip = 0, orderBy } = {}) {
           calls.push([inside, key, "findMany", clone(where)]);
@@ -100,7 +102,7 @@ function fixture({ role = "OWNER", env = { RUVANAS_RETAIL_REWARDS_ENABLED: "true
       return { ...row, locations: clone(source.offerLocations.filter(location => location.offerId === row.id)),
         revisions: clone(source.revisions.filter(revision => revision.offerId === row.id).sort((a, b) => b.revision - a.revision).slice(0, 1)) };
     }
-    return { rewardProgram: delegate("programs"), rewardEntitlementGrant: delegate("grants"), rewardStaffGrant: delegate("staff"),
+    return { rewardProgram: delegate("programs"), rewardEntitlementGrant: delegate("grants"), rewardMerchantParticipation: delegate("participations"), rewardStaffGrant: delegate("staff"),
       location: delegate("locations"), rewardOfferLocation: delegate("offerLocations"), rewardOfferRevision: delegate("revisions"),
       rewardOfferCampaignDraft: delegate("campaignDrafts"), rewardAuditEvent: delegate("audits"), rewardOffer: { ...offers,
         findFirst: async input => expand(await offers.findFirst(input)),
@@ -108,6 +110,8 @@ function fixture({ role = "OWNER", env = { RUVANAS_RETAIL_REWARDS_ENABLED: "true
       async $queryRaw(strings, ...values) {
         calls.push([inside, "raw", strings.join("?")]);
         const query = strings.join("");
+        if (query.includes('FROM "RewardEntitlementGrant"')) return source.grants.filter(row => row.organisationId === values[0] && row.id === values[1] && row.subscriptionId === values[2]).map(({ id }) => ({ id }));
+        if (query.includes('FROM "RewardMerchantParticipation"')) return source.participations.filter(row => row.organisationId === values[0] && row.id === values[1] && row.version === values[2]).map(({ id, version }) => ({ id, version }));
         if (query.includes("FOR UPDATE")) return source.programs.filter(row => row.organisationId === values[0]).map(({ id }) => ({ id }));
         if (query.includes('FROM "Session"')) return [{ id: context.session.id }];
         if (query.includes('FROM "Location"')) return source.locations.filter(row => row.organisationId === values[0] && JSON.parse(values[1]).includes(row.id)).map(({ id }) => ({ id }));
@@ -136,6 +140,29 @@ function fixture({ role = "OWNER", env = { RUVANAS_RETAIL_REWARDS_ENABLED: "true
     async create(patch = {}) { const result = await service.create({ terms: terms(patch) }); assert.equal(result.ok, true, JSON.stringify(result)); return result.offer; }
   };
 }
+
+test("free merchant can create, edit and publish its own offers without any radio subscription", async () => {
+  const f = fixture(); f.data.participations = [freeMerchantParticipation(f.data.grants[0])];
+  f.data.grants = []; f.context.membership.organisation.subscription = null;
+  const draft = await f.create(), published = await f.service.transition(draft.id, "PUBLISH", { expectedVersion: draft.version });
+  assert.equal(published.ok, true, JSON.stringify(published));
+  const edited = await f.service.update(draft.id, { expectedVersion: published.offer.version, terms: terms({ percentBps: 1500 }) });
+  assert.equal(edited.ok, true, JSON.stringify(edited)); assert.equal(edited.offer.publishedTerms.percentBps, 1000);
+  assert.equal((await f.service.list({})).offers.length, 1);
+  assert.equal((await f.service.create({ terms: terms({ locationIds: ["foreign-shop"] }) })).code, "LOCATION_UNAVAILABLE");
+  assert.deepEqual(f.data.audits.map(row => row.action), ["OFFER_CREATED", "OFFER_PUBLISHED", "OFFER_DRAFT_SAVED"]);
+  const sql = f.calls.filter(row => row[1] === "raw").map(row => row[2]);
+  assert.ok(sql.some(value => value.includes('"RewardMerchantParticipation"')));
+  assert.equal(sql.some(value => /"Subscription"|"BillingContract"|"Plan"/.test(value)), false);
+});
+
+test("inactive free participation cannot fall back to active legacy radio access", async () => {
+  for (const patch of [{ status: "SUSPENDED" }, { revokedAt: NOW }, { expiresAt: NOW }, { version: 0 }]) {
+    const f = fixture(); f.data.participations = [freeMerchantParticipation(f.data.grants[0], patch)];
+    assert.equal((await f.service.create({ terms: terms() })).ok, false);
+    assert.equal(f.data.offers.length, 0); assert.equal(f.data.audits.length, 0);
+  }
+});
 
 test("disabled offer service has zero auth, query or transaction calls", async () => {
   const f = fixture({ env: {} });
