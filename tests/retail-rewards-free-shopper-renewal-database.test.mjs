@@ -4,6 +4,7 @@ import { realpathSync } from "node:fs";
 import { isIP } from "node:net";
 import path from "node:path";
 import test from "node:test";
+import { pilotWindowFixture } from "./fixtures/rewards-pilot-preview.mjs";
 
 const CI_JOB = "rewards-free-shopper-renewal-database";
 const CI_URL = "postgresql://free_shopper_renewal_ci:free_shopper_renewal_ci@127.0.0.1:5432/ruvanas_free_shopper_renewal_ci?schema=public&connection_limit=6&pool_timeout=10";
@@ -219,7 +220,7 @@ async function fixture(db, { media = true, participationExpiresAt = null } = {})
     RUVANAS_PUBLIC_COMING_SOON_URL: "https://public.example.invalid/", RUVANAS_ENVIRONMENT: "LOCAL_SYNTHETIC_PRIVATE_PREVIEW",
     RUVANAS_RETAIL_REWARDS_ENABLED: "false", RUVANAS_RETAIL_REWARDS_STRIPE_WEBHOOK_ENABLED: "false", RUVANAS_PUBLIC_REGISTRATION_ENABLED: "false",
     RUVANAS_RETAIL_REWARDS_PUBLIC_CLAIMS_ENABLED: "false", RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS: JSON.stringify([organisation.id]), SESSION_SECRET: SECRET };
-  const authEnv = { ...env, RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true",
+  const authEnv = { ...pilotWindowFixture(), ...env, RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true",
     RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED: "true", RUVANAS_RETAIL_REWARDS_PILOT_PREVIEW_ENABLED: "true", RUVANAS_RETAIL_REWARDS_PILOT_ADMIN_ENABLED: "true" };
   const accepted = allowed(await createShopperAuthService({ db, env: authEnv, clock: () => BEFORE }).acceptInvite({ token: oldInvitationToken, password }));
   // Prisma @updatedAt uses wall time, so pin the owned fixture's timestamps to
@@ -407,6 +408,46 @@ test("owned PostgreSQL 16 free shopper renewal migration, preservation and race 
       assert.equal((await current.credential(issued.claim.id)).code, "CLAIM_EXPIRED");
       assert.equal((await current.redeem({ token: credential.token, locationId: f.location.id, idempotencyKey: randomUUID(), eligibleSpendMinor: 6000, currency: "EUR", termsConfirmed: true })).code, "CLAIM_EXPIRED");
       assert.deepEqual(await state(db, f), beforeDenied);
+    });
+    await t.test("a short pilot caps stored sessions and checkout tokens, then refuses redemption with history intact", async sub => {
+      const f = await fixture(db, { media: false }), scope = await history(db, f, { live: true, receipts: 0 });
+      const api = await service(db, f), owner = await checkoutOwner(db, f);
+      allowed(await api.renew(await inputFor(api, f)));
+      const end = +NOW + 15_000;
+      let at = +NOW;
+      sub.mock.method(Date, "now", () => at);
+      Object.assign(f.authEnv, pilotWindowFixture(+NOW, end - NOW));
+      const { createShopperAuthService } = await import("../lib/retail-rewards/shopper-auth-service.mjs");
+      const login = allowed(await createShopperAuthService({ db, env: f.authEnv, clock: () => NOW })
+        .login({ email: f.email, password: f.password }));
+      assert.equal(+login.expiresAt, end);
+      const current = await checkout(db, f, login.rawSessionToken, owner);
+      const claim = allowed(await current.claim(claimInput(scope))).claim;
+      assert.equal(Date.parse(claim.expiresAt), end);
+      assert.equal(+(await db.rewardClaim.findUnique({ where: { id: claim.id } })).expiresAt, end);
+      const credential = allowed(await current.credential(claim.id));
+      assert.equal(Date.parse(credential.tokenExpiresAt), end);
+      assert.equal(+(await db.rewardClaimToken.findUnique({ where: { claimId: claim.id } })).expiresAt, end);
+      assert.equal(await db.rewardShopperSession.count({ where: { shopperId: f.shopperId, expiresAt: new Date(end) } }), 1);
+      const input = { token: credential.token, locationId: f.location.id };
+      allowed(await current.validate(input));
+      const before = await state(db, f);
+      at = end;
+      assert.equal((await current.redeem({ ...input, idempotencyKey: randomUUID(), eligibleSpendMinor: 6000,
+        currency: "EUR", termsConfirmed: true })).code, "FEATURE_DISABLED");
+      assert.equal((await current.credential(claim.id)).code, "FEATURE_DISABLED");
+      assert.deepEqual(await state(db, f), before);
+      Object.assign(f.authEnv, pilotWindowFixture(end));
+      const reopened = await checkout(db, f, login.rawSessionToken, owner, new Date(end));
+      denied(await reopened.wallet());
+      denied(await reopened.validate(input));
+      const newSession = allowed(await createShopperAuthService({ db, env: f.authEnv, clock: () => new Date(end) })
+        .login({ email: f.email, password: f.password }));
+      const next = await checkout(db, f, newSession.rawSessionToken, owner, new Date(end));
+      assert.equal((await next.credential(claim.id)).code, "CLAIM_EXPIRED");
+      const after = await state(db, f);
+      assert.deepEqual(after.history, before.history);
+      assert.deepEqual(after.claimTokens, before.claimTokens);
     });
     await t.test("free authority works without media and applies exact two-hour and finite merchant bounds", async () => {
       const f = await fixture(db, { media: false }), api = await service(db, f), input = await inputFor(api, f, { expiresAt: new Date(+NOW + 7200000).toISOString() });

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createPilotAdminHttp } from '../lib/retail-rewards/pilot-admin-http.mjs';
 import { safePilotAdminResult } from '../lib/retail-rewards/pilot-admin-dtos.mjs';
 import { pilotPreviewRoute } from '../lib/retail-rewards/pilot-preview-routes.mjs';
+import { pilotWindowFixture } from './fixtures/rewards-pilot-preview.mjs';
 const env={NODE_ENV:'production',RUVANAS_PUBLIC_URL:'https://rewards.example.invalid',RUVANAS_RETAIL_REWARDS_ENABLED:'true',RUVANAS_RETAIL_REWARDS_PILOT_ADMIN_ENABLED:'true',RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS:'["org-one"]'};
 const input={organisationId:'org-one',email:'shopper@example.invalid',displayName:'Pilot shopper',expiresAt:'2026-11-20T12:00:00.000Z',confirm:true};
 const invited={ok:true,shopperId:'shopper-one',invitationToken:'a'.repeat(64),invitationExpiresAt:'2026-11-15T12:00:00.000Z',membershipExpiresAt:'2026-11-20T12:00:00.000Z'};
@@ -31,6 +32,17 @@ test('pilot JSON rejects privilege injection, oversized chunks, invalid UTF8 and
   const requests=[req({...input,role:'SUPER_ADMIN'}),req({...input,confirm:false}),req(input,{headers:{'content-type':'text/plain'}}),req(input,{raw:'{'}),req(input,{raw:' '.repeat(8193)}),req(input,{headers:{'content-length':'9000'}}),req(input,{raw:new Uint8Array([255,255])})];
   for(const request of requests){const {http,seen}=setup();assert.equal((await http.run(request,'invite')).status,400);assert.ok(!seen.includes('load'));}
   const {http}=setup();assert.equal((await http.run(req(null,{method:'GET',query:'?organisationId=org-one&organisationId=org-two'}),'overview')).status,400);
+});
+test("pilot HTTP suppresses a late invitation without sending its one-time value", async t => {
+  const start = Date.parse(invited.invitationExpiresAt) - 60_000;
+  let at = start;
+  t.mock.method(Date, "now", () => at);
+  const { http } = setup({ env: { ...env, ...pilotWindowFixture(start, 60_000) },
+    loadService: async () => ({ invite: async () => { at += 60_000; return invited; } }) });
+  const response = await http.run(req(), "invite");
+  assert.equal(at, start + 60_000);
+  assert.equal(response.status, 403);
+  assert.equal((await response.text()).includes(invited.invitationToken), false);
 });
 test('pilot invitation response is one-time secret DTO with no-store and no-referrer',async()=>{
   const {http,seen}=setup(),response=await http.run(req(),'invite');assert.equal(response.status,200);assert.deepEqual(await response.json(),invited);

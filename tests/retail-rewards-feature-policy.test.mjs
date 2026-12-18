@@ -2,6 +2,49 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readRewardsFeaturePolicy } from "../lib/retail-rewards/feature-policy.mjs";
 import { rewardsDenied } from "../lib/retail-rewards/errors.mjs";
+import { pilotPreparationIsClosed } from "../lib/retail-rewards/pilot-preparation-context.mjs";
+import { readPilotPreviewPolicy } from "../lib/retail-rewards/pilot-preview-policy.mjs";
+import { pilotPreviewEnvironment, pilotWindowFixture } from "./fixtures/rewards-pilot-preview.mjs";
+
+test("private Rewards access requires fixed, canonical UTC bounds of at most two hours", t => {
+  const start = Date.parse("2026-12-12T10:45:00.000Z");
+  t.mock.method(Date, "now", () => start);
+  const enabled = { RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_PUBLIC_CLAIMS_ENABLED: "true" };
+  const off = { valid: false, enabled: false, publicClaimsEnabled: false };
+  const bounds = pilotWindowFixture(start);
+  for (const preview of [{ RUVANAS_ENVIRONMENT: "PRIVATE_PREVIEW" }, { RUVANAS_PRIVATE_PREVIEW_ENABLED: "1" },
+    { RUVANAS_PRIVATE_PREVIEW_PUBLIC_SITE: "1" }, { RUVANAS_RETAIL_REWARDS_PILOT_PREVIEW_ENABLED: "true" }]) {
+    assert.deepEqual(readRewardsFeaturePolicy({ ...enabled, ...preview }), off);
+    assert.equal(readRewardsFeaturePolicy({ ...enabled, ...preview, ...bounds }).enabled, true);
+  }
+  for (const key of Object.keys(bounds)) {
+    for (const value of [undefined, null, false, 5, "", "2026-12-12T12:45:00+00:00", "2026-12-12T12:45:00Z",
+      "2026-02-31T12:45:00.000Z", "2026-12-12T12:45:00.000Z ", {}, []]) {
+      assert.deepEqual(readRewardsFeaturePolicy({ ...enabled, ...bounds, [key]: value }), off);
+    }
+  }
+  for (const duration of [0, -1, 7_200_001]) {
+    assert.deepEqual(readRewardsFeaturePolicy({ ...enabled, ...pilotWindowFixture(start, duration) }), off);
+  }
+  assert.equal(readRewardsFeaturePolicy({ ...enabled, ...pilotWindowFixture(start, 1_800_000) }).enabled, true);
+  assert.equal(readRewardsFeaturePolicy({ ...enabled, NODE_ENV: "production" }).publicClaimsEnabled, true);
+});
+
+test("the same preview closes exactly at its end, without unlocking closed-only preparation", t => {
+  const start = Date.parse("2026-12-12T10:45:00.000Z"), end = start + 7_200_000;
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const env = { ...pilotPreviewEnvironment(), RUVANAS_RETAIL_REWARDS_PUBLIC_CLAIMS_ENABLED: "true" };
+  for (const [at, open] of [[start - 1, false], [start, true], [end - 1, true], [end, false], [end + 1, false], [end + 86400000, false], [NaN, false]]) {
+    now = at;
+    assert.deepEqual(readRewardsFeaturePolicy(env), { enabled: open, valid: open, publicClaimsEnabled: open });
+    assert.equal(readPilotPreviewPolicy({ ...env }).enabled, open);
+    assert.equal(pilotPreparationIsClosed(env), false);
+  }
+  env.RUVANAS_RETAIL_REWARDS_ENABLED = "false";
+  assert.equal(pilotPreparationIsClosed(env), true);
+  assert.equal(readRewardsFeaturePolicy(env).publicClaimsEnabled, false);
+});
 
 test("Rewards flags are opt-in and public claims cannot bypass the module switch", () => {
   assert.deepEqual(readRewardsFeaturePolicy(), { enabled: false, publicClaimsEnabled: false, valid: true });

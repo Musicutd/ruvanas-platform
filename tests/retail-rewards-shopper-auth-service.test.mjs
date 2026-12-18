@@ -261,6 +261,27 @@ test("absent/malformed logout tokens are no-ops and a failed revoke does not rep
   const result = await g.service.logout({ token: TOKEN }); assert.equal(result.code, "UNAVAILABLE"); assert.ok(!JSON.stringify(result).includes("storage"));
 });
 
+test("the cutoff caps shopper and unpaid Checkout-only sessions and rolls back a late invitation", async t => {
+  let at = +NOW;
+  const end = at + 60_000;
+  t.mock.method(Date, "now", () => at);
+  const pilot = { ...pilotPreviewEnvironment(), RUVANAS_RETAIL_REWARDS_PILOT_EXPIRES_AT: new Date(end).toISOString() };
+  for (const create of [fixture, unpaidFixture]) {
+    const f = create({ active: true });
+    Object.assign(f.env, pilot);
+    const result = await f.login();
+    assert.equal(result.ok, true, result.code);
+    assert.equal(+result.expiresAt, end);
+    assert.equal(+f.state.sessions[0].expiresAt, end);
+    assert.equal(!!result.checkoutOnly, create === unpaidFixture);
+  }
+  const late = fixture();
+  Object.assign(late.env, pilot);
+  late.sessionCreated = () => { at = end; };
+  assert.equal((await late.accept()).ok, false);
+  noActivation(late);
+});
+
 test("private preview admits invitation and password login only for an enrolled shopper in the enabled pilot", async () => {
   const f = fixture(); Object.assign(f.env, pilotPreviewEnvironment());
   assert.equal((await f.accept()).ok, true);

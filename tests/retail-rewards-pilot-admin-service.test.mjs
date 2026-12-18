@@ -327,6 +327,53 @@ test("malformed or foreign published location snapshots never gain discovery con
   assert.equal(f.data.rewardOfferDiscovery.length, 0);
 });
 
+test("pilot invitations, prepared invitations and reissues end with the window without shortening membership", async t => {
+  const end = +NOW + 90_000;
+  let at = +NOW;
+  t.mock.method(Date, "now", () => at);
+  for (const prepared of [false, true]) {
+    const f = fixture();
+    Object.assign(f.env, pilotPreviewEnvironment(), { RUVANAS_RETAIL_REWARDS_PILOT_EXPIRES_AT: new Date(end).toISOString() });
+    f.data.context = pilotPreviewOwnerContext(NOW);
+    if (prepared) f.addPreparedShopper();
+    const first = await (prepared ? f.service.invitePrepared(PREPARED_INVITE) : f.service.invite(INVITE));
+    const verify = result => {
+      assert.equal(result.ok, true, result.code);
+      assert.equal(Date.parse(result.invitationExpiresAt), end);
+      assert.equal(+f.data.rewardShopperInvitation[0].expiresAt, end);
+      assert.equal(f.data.rewardPilotAuditEvent.at(-1).metadataJson.expiresAt, result.invitationExpiresAt);
+      assert.equal(+f.data.rewardShopperMembership[0].expiresAt, +END);
+    };
+    verify(first);
+    const request = { organisationId: "org-one", shopperId: first.shopperId, confirm: true };
+    const rotated = await f.service.reissue(request);
+    verify(rotated);
+    assert.notEqual(rotated.invitationToken, first.invitationToken);
+    const before = copy(f.data);
+    at = end;
+    assert.equal((await f.service.reissue(request)).code, "FEATURE_DISABLED");
+    assert.deepEqual(f.data, before);
+    at = +NOW;
+  }
+});
+
+test("pilot invitation preserves an earlier membership end and rolls back if the window closes during issuance", async t => {
+  let at = +NOW;
+  t.mock.method(Date, "now", () => at);
+  const f = fixture(), g = fixture();
+  for (const item of [f, g]) {
+    Object.assign(item.env, pilotPreviewEnvironment());
+    item.data.context = pilotPreviewOwnerContext(NOW);
+  }
+  const expiresAt = new Date(at + 10_000).toISOString();
+  assert.equal((await f.service.invite({ ...INVITE, expiresAt })).invitationExpiresAt, expiresAt);
+  const before = copy(g.data);
+  g.afterWrite = (_, model) => { if (model === "rewardPilotAuditEvent") at = Date.parse(g.env.RUVANAS_RETAIL_REWARDS_PILOT_EXPIRES_AT); };
+  assert.equal((await g.service.invite(INVITE)).ok, false);
+  assert.equal(at, +NOW + 7_200_000);
+  assert.deepEqual(g.data, before);
+});
+
 test("invitations create separate disabled global shoppers with one-use hashed tokens and safe audit", async () => {
   const f = fixture(); const result = await f.service.invite(INVITE); assert.equal(result.ok, true); assert.match(result.invitationToken, /^[a-f0-9]{64}$/);
   assert.equal(f.data.rewardShopper[0].status, "DISABLED"); assert.equal(f.data.rewardShopperCredential.length, 0);

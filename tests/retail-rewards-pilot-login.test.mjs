@@ -9,7 +9,7 @@ import { createPilotLoginHttp } from "../lib/retail-rewards/pilot-login-http.mjs
 import { getSessionFromToken } from "../lib/session-lookup.js";
 const secret = "local-synthetic-pilot-secret-not-used-elsewhere";
 const env = { ...pilotPreviewEnvironment(), SESSION_SECRET: secret };
-const now = new Date("2026-11-14T12:00:00Z");
+const now = new Date(env.RUVANAS_RETAIL_REWARDS_PILOT_STARTS_AT);
 function user(overrides = {}) { return { id: "owner-one", email: "client@example.invalid", role: "OWNER", privatePreviewAccess: null,
   memberships: [{ id: "member-one", userId: "owner-one", organisationId: "org-one", role: "OWNER", organisation: { id: "org-one", enterpriseSecurityPolicy: null } }], ...overrides }; }
 const session = u => ({ id: "session-one", userId: u.id, activeOrganisationId: "org-one", authMethod: "PASSWORD", user: u,
@@ -84,6 +84,28 @@ test("location search and pagination use only the exact shopper read route in pr
     `${path}%2fextra`, "/api/rewards/discovery\\locations"]) {
     for (const method of ["GET", "HEAD", "POST"]) assert.equal(pilotPreviewRoute(sibling, method), null, `${method} ${sibling}`);
   }
+});
+
+test("pilot sign-in bounds a real business session and drops late HTTP responses", async t => {
+  const end = +now + 30_000;
+  let at = +now;
+  t.mock.method(Date, "now", () => at);
+  const pilot = { ...pilotPreviewEnvironment(), SESSION_SECRET: secret, RUVANAS_RETAIL_REWARDS_PILOT_EXPIRES_AT: new Date(end).toISOString() };
+  const password = "local pilot client password", initial = user({ passwordHash: await bcrypt.hash(password, 4) });
+  const sessions = [], tx = { user: { findUnique: async () => initial }, $queryRaw: async () => [{ id: "owned-row" }],
+    session: { create: async row => sessions.push(row.data) } };
+  const service = createPilotLoginService({ db: { user: tx.user, $transaction: async work => work(tx) }, env: pilot, clock: () => now });
+  const session = await service.login({ email: initial.email, password });
+  assert.equal(session.ok, true);
+  assert.equal(+session.expiresAt, end);
+  assert.equal(+sessions[0].expiresAt, end);
+  const login = createPilotLoginHttp({ env: pilot, clock: () => now, rateLimit: async () => ({ allowed: true }),
+    loadService: async () => ({ login: async () => { at = end; return session; } }) });
+  const response = await login(request());
+  assert.equal(response.status, 404);
+  assert.equal(response.headers.get("set-cookie"), null);
+  assert.equal((await service.login({ email: initial.email, password })).code, "FEATURE_DISABLED");
+  assert.equal(sessions.length, 1);
 });
 
 test("actual password comparison creates only a bounded session; stale password or authority cannot commit", async () => {

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createShopperAuthHttp } from "../lib/retail-rewards/shopper-auth-http.mjs";
+import { pilotWindowFixture } from "./fixtures/rewards-pilot-preview.mjs";
 import { readShopperAuthPolicy, shopperPasswordSchema, canonicalEmailSchema, acceptShopperInvitationSchema } from "../lib/retail-rewards/shopper-auth-contracts.mjs";
 const env = { NODE_ENV: "production", RUVANAS_PUBLIC_URL: "https://www.ruvanas.com", RUVANAS_RETAIL_REWARDS_ENABLED: "true",
   RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED: "true" };
@@ -24,6 +25,22 @@ test("auth gate is exact and password/email contracts do not silently truncate",
   assert.equal(shopperPasswordSchema.safeParse("a".repeat(72)).success, true);
   assert.equal(acceptShopperInvitationSchema.safeParse({ token, password, role: "OWNER" }).success, false);
 });
+test("a late login or invitation response never sets a shopper cookie, and logout can still clear it", async t => {
+  const start = Date.now(), end = start + 60_000;
+  let at = start;
+  t.mock.method(Date, "now", () => at);
+  const pilot = { ...env, ...pilotWindowFixture(start, end - start) };
+  for (const kind of ["login", "invitation"]) {
+    at = start;
+    const finish = async () => { at = end; return { ok: true, rawSessionToken: token, expiresAt: new Date(end) }; };
+    const { api } = harness({ env: pilot, clock: () => new Date(start), loadService: async () => ({ login: finish, acceptInvite: finish }) });
+    const result = await api[kind](kind === "login" ? req() : req({ token, password }));
+    assert.equal(result.status, 403);
+    assert.equal(result.headers.get("set-cookie"), null);
+    assert.match((await api.logout(req({}))).headers.get("set-cookie"), /Max-Age=0/);
+  }
+});
+
 test("disabled auth performs no adapter work; disabled logout clears only shopper cookie", async () => {
   const h = harness({ env: { ...env, RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED: "false" } });
   assert.equal((await h.api.login(req())).status, 403); assert.equal((await h.api.invitation(req())).status, 403);

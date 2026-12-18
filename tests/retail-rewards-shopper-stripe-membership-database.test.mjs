@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { pilotWindowFixture } from "./fixtures/rewards-pilot-preview.mjs";
 import { randomBytes, randomUUID, createHmac } from "node:crypto";
 import { openStripeBillingDatabase } from "./fixtures/rewards-stripe-billing-database-target.mjs";
 import { stripeMembershipProviderFixture } from "./fixtures/stripe-membership-provider.mjs";
@@ -431,7 +432,7 @@ test("PostgreSQL16 Stripe membership lifecycle uses verified provider evidence a
       const org = await db.organisation.create({ data: { name: "Synthetic membership allowlist fixture", slug: `membership-${tag()}` } });
       await db.rewardPilotShopperEnrollment.create({ data: { shopperId: f.shopper.id, organisationId: org.id,
         createdByUserId: "synthetic-membership-operator", createdAt: f.p.clock() } });
-      Object.assign(f.p.env, { RUVANAS_PRIVATE_PREVIEW_ENABLED: "1",
+      Object.assign(f.p.env, { ...pilotWindowFixture(), RUVANAS_PRIVATE_PREVIEW_ENABLED: "1",
         RUVANAS_PRIVATE_PREVIEW_ALLOWED_EMAILS: "operator@example.invalid",
         RUVANAS_PRIVATE_PREVIEW_ADMIN_EMAIL: "operator@example.invalid", RUVANAS_PUBLIC_URL: "https://preview.example.invalid",
         RUVANAS_RETAIL_REWARDS_PILOT_ADMIN_ENABLED: "true", RUVANAS_RETAIL_REWARDS_PILOT_PREVIEW_ENABLED: "true",
