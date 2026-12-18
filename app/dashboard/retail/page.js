@@ -43,7 +43,8 @@ export default async function RetailRadioDashboard() {
     const { authorizeRewardReports } = await import("@/lib/retail-rewards/reporting-server");
     reportsAvailable = (await authorizeRewardReports()).ok;
   }
-  if (readCheckoutPolicy(process.env).enabled) {
+  const checkoutPolicy = readCheckoutPolicy(process.env);
+  if (checkoutPolicy.enabled) {
     const { loadStaffCheckoutPage } = await import("@/lib/retail-rewards/checkout-server");
     const checkout = await loadStaffCheckoutPage();
     checkoutAvailable = checkout.ok && (checkout.locations.length > 0 || checkout.hasMore);
@@ -53,7 +54,7 @@ export default async function RetailRadioDashboard() {
       <strong>Retail Rewards</strong>
       {rewardsAvailable && <><p>Create coupons and manage your organisation’s offers.</p><a href="/dashboard/retail/rewards">Open Rewards →</a></>}
       {reportsAvailable && <p><a href="/dashboard/retail/rewards/reports">View shop coupon reports →</a></p>}
-      {checkoutAvailable && <p><a href="/dashboard/retail/rewards/redeem">Open shop coupon checkout →</a></p>}
+      {checkoutAvailable && <p><a href="/dashboard/retail/rewards/redeem">{checkoutPolicy.qrTestOnly ? "Open QR test →" : "Open shop coupon checkout →"}</a></p>}
     </aside> : null}
     <RetailControlCentre summary={summary} onboarding={onboarding} complimentary={entitlements.complimentaryAccess} />
   </>;

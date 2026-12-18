@@ -25,7 +25,7 @@ export function VividIcon({ name, ...props }) {
 
 const money = (amount, currency) => new Intl.NumberFormat("en-MT", { style: "currency", currency }).format(amount / 100);
 
-export default function ShopperVoucherDashboard({ cards = [], savedIds = [], walletCards, savedCount, totalSavedMinor = null, savingsLabel, currency = "EUR", onToggleSave, canSaveCard, onRedeem, onSavings, renderExplore, onViewChange, walletNotice, walletFooter, accountActions, locationLabel, onHome, previewOnly = false, modalOpen = false, children }) {
+export default function ShopperVoucherDashboard({ cards = [], savedIds = [], walletCards, savedCount, totalSavedMinor = null, savingsLabel, currency = "EUR", onToggleSave, canSaveCard, onRedeem, onSavings, renderExplore, onViewChange, walletNotice, walletFooter, accountActions, locationLabel, onHome, qrTestOnly = false, previewOnly = false, modalOpen = false, children }) {
   const [theme, setTheme] = useState("dark"), [view, setView] = useState("explore");
   const [search, setSearch] = useState(""), [browseState, setBrowseState] = useState(initialShopBrowse);
   const [selectedId, setSelectedId] = useState(null), [toast, setToast] = useState("");
@@ -53,7 +53,7 @@ export default function ShopperVoucherDashboard({ cards = [], savedIds = [], wal
     finally { pendingSaves.current.delete(card.id); }
   }
   function changeView(next) { setSearch(""); setView(next); onViewChange?.(next); }
-  const renderCard = card => <VividVoucherCard key={card.id} card={card} previewOnly={previewOnly} saved={saved.has(card.id)} onSave={onToggleSave && (!canSaveCard || canSaveCard(card)) ? () => saveCard(card) : undefined} onRedeem={onRedeem ? () => onRedeem(card) : undefined} />;
+  const renderCard = card => <VividVoucherCard qrTestOnly={qrTestOnly} key={card.id} card={card} previewOnly={previewOnly} saved={saved.has(card.id)} onSave={onToggleSave && (!canSaveCard || canSaveCard(card)) ? () => saveCard(card) : undefined} onRedeem={onRedeem ? () => onRedeem(card) : undefined} />;
   const knownSavings = Number.isSafeInteger(totalSavedMinor) && totalSavedMinor >= 0;
   return <main className={styles.page} data-theme={theme}>
     {previewOnly && <div className={styles.preview}><span>LOCAL PREVIEW</span> · Fictional vouchers · No live purchases</div>}
@@ -63,6 +63,7 @@ export default function ShopperVoucherDashboard({ cards = [], savedIds = [], wal
         <div className={styles.headerActions}><button type="button" className={styles.savingsPill} aria-label="View total savings" onClick={onSavings}><span className={styles.savingsDot} /><span><small>Total saved</small><strong data-testid="total-saved">{savingsLabel || (knownSavings ? money(totalSavedMinor, currency) : "Not available")}</strong></span></button><button type="button" className={styles.themeButton} aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`} onClick={() => setTheme(theme === "dark" ? "light" : "dark")}><VividIcon name={theme === "dark" ? "sun" : "moon"} /></button></div>
       </header>
       <div className={styles.container}>
+        {qrTestOnly && <p className={styles.walletNote}><strong>QR testing mode</strong> · Scan and replace codes. Voucher uses and savings stay the same.</p>}
         {accountActions && <div className={styles.accountActions}>{accountActions}</div>}
         {view === "explore" && (renderExplore ? renderExplore(renderCard) : <ShopBrowsePane previewOnly={previewOnly} cards={cards} state={browseState} onState={setBrowseState} renderCard={renderCard} />)}
         {view !== "explore" && <><div className={styles.contextRow}><button type="button" className={styles.location} onClick={resetBrowse}><VividIcon name="pin" />{locationLabel || browseState.location || "Choose location"}</button></div><section className={styles.hero}>

@@ -66,7 +66,12 @@ export default function CheckoutClient({ initialData, transport = checkoutTransp
     const normalized = parseCheckoutInput(token);
     if (!locationId || !normalized) { setError("Choose your shop and scan its checkout QR or paste the complete private code."); return; }
     stopCamera(); setToken(normalized); clearReview(false);
-    await run("/api/retail-rewards/checkout/validate", { method: "POST", body: { token: normalized, locationId } }, result => setReview(result.review));
+    await run("/api/retail-rewards/checkout/validate", { method: "POST", body: { token: normalized, locationId } }, result => {
+      if (result.qrTestOnly || result.review?.qrTest) {
+        setToken(""); setError("QR testing is active. Reload to start the guided check."); return;
+      }
+      setReview(result.review);
+    });
   }
   async function redeem(event) {
     event.preventDefault(); if (!review || pending.current || accessLost.current) return;

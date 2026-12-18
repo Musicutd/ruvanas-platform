@@ -71,6 +71,10 @@ test("preview pilot compatibility requires explicit valid opt-in for this exact 
     RUVANAS_PRIVATE_PREVIEW_ADMIN_EMAIL: "admin@example.test", RUVANAS_PUBLIC_URL: "https://preview.example.test", RUVANAS_PUBLIC_COMING_SOON_URL: "https://public.example.test/",
     RUVANAS_RETAIL_REWARDS_PILOT_PREVIEW_ENABLED: "true" });
   const ready = evaluatePilotReadiness(f); assert.equal(row(ready, "environment").code, "ENVIRONMENT_COMPATIBLE"); assert.equal(ready.eligibleNow, true);
+  const validationOnly = evaluatePilotReadiness({ ...f, env: { ...f.env, RUVANAS_RETAIL_REWARDS_QR_TEST_ONLY_ENABLED: "true" } });
+  assert.equal(validationOnly.eligibleNow, false);
+  assert.equal(row(validationOnly, "environment").code, "QR_TEST_ONLY");
+  assert.ok(pilotReadinessSchema.safeParse(validationOnly).success);
   assert.equal(ready.endToEndTest, "NOT_VERIFIED", "compatibility does not establish a completed role journey");
   const other = { ...fixture(), env: { ...f.env } }; other.env.RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS = '["other-org"]';
   assert.equal(row(evaluatePilotReadiness(other), "environment").code, "PRIVATE_PREVIEW_BLOCKED");

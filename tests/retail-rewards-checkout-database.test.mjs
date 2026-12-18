@@ -118,19 +118,28 @@ async function newOffer(db, f, patch = {}) {
     revision: 1, publicSlug: `offer-${randomUUID()}`, discoverable: true, approvedAt: new Date("2026-01-01") } });
   return { offer, listing, terms: value };
 }
-async function fixture(db, { now = NOW, offerTerms = {}, monthlyRedemptions = 100 } = {}) {
+async function fixture(db, { now = NOW, offerTerms = {}, monthlyRedemptions = 100, freeShop = false } = {}) {
   const prefix = `rr03c_${randomUUID().replaceAll("-", "")}`;
   const organisation = await db.organisation.create({ data: { name: "PRIVATE merchant name", slug: prefix } });
-  const plan = await db.plan.create({ data: { name: prefix, code: prefix.toUpperCase(), productFamily: "RETAIL", active: true,
+  const plan = freeShop ? null : await db.plan.create({ data: { name: prefix, code: prefix.toUpperCase(), productFamily: "RETAIL", active: true,
     monthlyPriceCents: 1000, storageLimitGb: 1, listenerLimit: 1, maxBitrateKbps: 128, retailRadioEnabled: true } });
   const user = await db.user.create({ data: { email: `${prefix}@example.invalid`, passwordHash: "synthetic-not-password", role: "OWNER" } });
   const member = await db.organisationMember.create({ data: { organisationId: organisation.id, userId: user.id, role: "OWNER" } });
-  const subscription = await db.subscription.create({ data: { organisationId: organisation.id, planId: plan.id, status: "ACTIVE", currentPeriodEnd: END } });
+  const subscription = freeShop ? null : await db.subscription.create({ data: { organisationId: organisation.id, planId: plan.id, status: "ACTIVE", currentPeriodEnd: END } });
   const location = await db.location.create({ data: { organisationId: organisation.id, name: "PRIVATE internal shop", slug: "shop", status: "ACTIVE", addressLine1: "PRIVATE address" } });
   const program = await db.rewardProgram.create({ data: { organisationId: organisation.id, status: "ACTIVE", networkOptIn: true } });
-  const grant = await db.rewardEntitlementGrant.create({ data: { organisationId: organisation.id, subscriptionId: subscription.id,
+  const grant = freeShop ? null : await db.rewardEntitlementGrant.create({ data: { organisationId: organisation.id, subscriptionId: subscription.id,
     tier: "REWARDS_STARTER", status: "ACTIVE", startsAt: new Date("2026-01-01"), expiresAt: END, activeOffers: 20, locations: 10,
     staffSeats: 10, monthlyRedemptions, analyticsRetentionDays: 30, exportEnabled: false, brandingEnabled: false } });
+  if (freeShop) await db.$transaction(async tx => {
+    const participation = await tx.rewardMerchantParticipation.create({ data: { organisationId: organisation.id,
+      startsAt: now, activeOffers: 10, locations: 1, staffSeats: 3, monthlyRedemptions, analyticsRetentionDays: 90,
+      exportEnabled: true, brandingEnabled: false } });
+    const audit = { organisationId: organisation.id, participationId: participation.id, actorUserId: user.id };
+    await tx.rewardMerchantParticipationAudit.create({ data: { ...audit, action: "PREPARED", toStatus: "PENDING", version: 1 } });
+    await tx.rewardMerchantParticipation.update({ where: { id: participation.id }, data: { status: "ACTIVE", version: 2 } });
+    await tx.rewardMerchantParticipationAudit.create({ data: { ...audit, action: "ACTIVATED", fromStatus: "PENDING", toStatus: "ACTIVE", version: 2 } });
+  });
   const session = await db.session.create({ data: { userId: user.id, activeOrganisationId: organisation.id,
     tokenHash: `${prefix}-synthetic-business-hash`, expiresAt: END, authMethod: "PASSWORD" } });
   const profile = await db.rewardPublicShopProfile.create({ data: { organisationId: organisation.id, locationId: location.id,
@@ -522,6 +531,70 @@ test("RR-03c lifetime-only next-day limit with fresh shopper access", {
     const second = await issued(differentService, f);
     ok(await differentService.redeem(redeemInput(f, second.code)));
     assert.equal(await db.rewardRedemption.count({ where: { offerId: f.offer.id } }), 2);
+  } finally { await db.$disconnect(); }
+});
+
+test("RR-03c private QR test rejects a replaced code without spending a single voucher use", {
+  skip: !requested && "Requires an owned disposable RR-03c cluster or dedicated checkout CI PostgreSQL."
+}, async t => {
+  const { db } = await openCheckoutDatabase(process.env);
+  try {
+    const { pilotPreviewEnvironment } = await import("./fixtures/rewards-pilot-preview.mjs");
+    const { requireRewardShopperAccess } = await import("../lib/retail-rewards/shopper-access.mjs");
+    const { createShopperSavingsService } = await import("../lib/retail-rewards/shopper-savings-service.mjs");
+    const f = await fixture(db, { freeShop: true, monthlyRedemptions: 1, offerTerms: {
+      usage: "SINGLE_USE", totalLimit: 1, perShopperLimit: 1, perShopperDailyLimit: 1
+    } });
+    const organisationId = f.organisation.id, locationId = f.location.id, shopperId = f.shopper.shopper.id;
+    await db.rewardPilotShopperEnrollment.create({ data: { organisationId, shopperId, createdByUserId: f.user.id } });
+    const user = await db.user.create({ data: { role: "VIEWER", email: `${randomUUID()}@example.invalid`, passwordHash: "synthetic-only" } });
+    const member = await db.organisationMember.create({ data: { role: "VIEWER", organisationId, userId: user.id } });
+    const session = await db.session.create({ data: { userId: user.id, activeOrganisationId: organisationId,
+      tokenHash: randomBytes(32).toString("hex"), authMethod: "PASSWORD", expiresAt: END } });
+    await db.rewardStaffGrant.create({ data: { organisationId, organisationMemberId: member.id, scope: "LOCATIONS",
+      locationId, capabilities: ["REDEEM"], startsAt: NOW, expiresAt: END } });
+
+    let at = +NOW;
+    t.mock.method(Date, "now", () => at);
+    const clock = () => new Date(at);
+    const pilot = { ...ENV, ...pilotPreviewEnvironment([organisationId]) };
+    const env = { ...pilot, RUVANAS_RETAIL_REWARDS_QR_TEST_ONLY_ENABLED: "true" };
+    const loadShopper = tx => requireRewardShopperAccess({ db: tx, env, token: f.shopper.token, clock });
+    const cashier = { ...f, user, member, session };
+    const testMode = await serviceFor(db, cashier, f.shopper, clock, { env, loadShopper });
+    const savings = createShopperSavingsService({ db, env, clock, loadShopper });
+    const before = ok(await savings.inspect()).currencies;
+    const { claim, code } = await issued(testMode, f);
+    const validate = token => testMode.validate({ locationId, token });
+    const first = ok(await validate(code.token)).review;
+    assert.ok(first.qrTest?.pairId);
+    denied(await testMode.redeem(redeemInput(f, code, { eligibleSpendMinor: 6000 })), "FEATURE_DISABLED");
+
+    at += 1000;
+    const fresh = ok(await testMode.credential(claim.id));
+    assert.ok(code.token !== fresh.token && at < Date.parse(code.tokenExpiresAt));
+    const miss = denied(await validate(code.token), "CLAIM_UNAVAILABLE");
+    assert.ok(first.qrTest.scanId && miss.qrTest?.scanId === first.qrTest.scanId);
+    assert.equal(Date.parse(miss.qrTest.missingAt), at);
+    const second = ok(await validate(fresh.token)).review;
+    assert.ok(second.qrTest.pairId === first.qrTest.pairId);
+    assert.ok(second.qrTest.scanId !== first.qrTest.scanId);
+    assert.equal(Date.parse(second.qrTest.issuedAt), at);
+    assert.equal(Date.parse(second.qrTest.checkedAt), at);
+    const confirmation = redeemInput(f, fresh, { eligibleSpendMinor: 100000 });
+    denied(await testMode.redeem(confirmation), "FEATURE_DISABLED");
+
+    // A cached test code must remain unusable after normal checkout returns.
+    const normal = await serviceFor(db, cashier, f.shopper, clock, { env: pilot });
+    denied(await normal.validate({ locationId, token: fresh.token }), "CLAIM_UNAVAILABLE");
+    denied(await normal.redeem(confirmation), "CLAIM_UNAVAILABLE");
+    assert.equal(await db.rewardClaimToken.count({ where: { claimId: claim.id } }), 1);
+    assert.equal(await db.rewardRedemption.count({ where: { organisationId } }), 0);
+    assert.deepEqual(ok(await savings.inspect()).currencies, before);
+    const [unchanged] = ok(await testMode.wallet()).claims;
+    assert.equal(unchanged.status, "READY");
+    assert.equal(unchanged.receipt, null);
+    assert.deepEqual([unchanged.usage.used, unchanged.usage.remaining], [0, 1]);
   } finally { await db.$disconnect(); }
 });
 
