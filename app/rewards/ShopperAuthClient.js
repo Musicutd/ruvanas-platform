@@ -14,7 +14,7 @@ const messages = {
 };
 const unavailable = "We couldn’t complete this request. Please try again shortly.";
 
-export default function ShopperAuthClient({ mode = "login", transport = defaultTransport, onSuccess, previewOnly = false }) {
+export default function ShopperAuthClient({ mode = "login", transport = defaultTransport, onSuccess, previewOnly = false, recoveryEnabled = false }) {
   const invitation = mode === "invitation";
   const [email, setEmail] = useState("");
   const [token, setToken] = useState("");
@@ -97,6 +97,7 @@ export default function ShopperAuthClient({ mode = "login", transport = defaultT
           {complete && <p className={styles.success} role="status">{destination === "/rewards/subscription" ? "Signed in. Opening test checkout…" : "Signed in. Opening Rewards…"}</p>}
           <button className={styles.submit} type="submit" disabled={busy || complete}>{busy ? "Please wait…" : invitation ? "Accept invitation and sign in" : "Sign in"}</button>
         </form>
+        {mode === "login" && recoveryEnabled && <p className={styles.switchLink}><a href="/rewards/forgot-password">Forgot your shopper password?</a></p>}
         <p className={styles.switchLink}>{invitation ? <>Already accepted? <a href="/rewards/sign-in">Sign in</a></> : <>Have an invitation code? <a href="/rewards/accept-invitation">Accept your invitation</a></>}</p>
         <div className={styles.privateNote}><strong>Private access only</strong><p>Public registration is closed. If you need access or help signing in, contact the person who invited you.</p></div>
       </section>

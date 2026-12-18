@@ -58,9 +58,11 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
   const [accessUnavailable, setAccessUnavailable] = useState(false), accessLost = useRef(false);
   const lanes = useRef(new Map()), alive = useRef(true), generation = useRef(0), saving = useRef(false), signingOutRef = useRef(false), retry = useRef(() => {});
   const browseRef = useRef(browse), walletRef = useRef(wallet), shopRef = useRef(shopData), statusRef = useRef(savedStatus), accountPanel = useRef(null);
+  const activeShop = useRef(null), returnTimer = useRef(null);
+  const refreshAfterSave = useRef(false), walletPage = useRef(wallet.page || 1);
   browseRef.current = browse; walletRef.current = wallet; shopRef.current = shopData; statusRef.current = savedStatus;
   function cancel(lane) { const previous = lanes.current.get(lane); previous?.controller.abort(); if (previous) clearTimeout(previous.timer); lanes.current.delete(lane); }
-  function cancelAll() { for (const lane of [...lanes.current.keys()]) cancel(lane); generation.current++; }
+  function cancelAll() { clearTimeout(returnTimer.current); refreshAfterSave.current = false; for (const lane of [...lanes.current.keys()]) cancel(lane); generation.current++; }
   function begin(lane) {
     cancel(lane); const controller = new AbortController(), epoch = generation.current;
     const entry = { controller, timer: setTimeout(() => controller.abort(), 15000) }; lanes.current.set(lane, entry);
@@ -108,8 +110,10 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
     } catch (problem) { if (job.current() && !clearDeniedAccess(problem)) setWalletError("Saved status is unavailable. Refresh your wallet before saving another voucher."); }
     finally { job.finish(); }
   }
-  async function refreshWallet(page = walletRef.current.page || 1, allowDuringSave = false) {
+  async function refreshWallet(page = walletPage.current, allowDuringSave = false, syncStatus = true) {
     if (accessLost.current || signingOutRef.current || signedOut || saving.current && !allowDuringSave) return;
+    // A tab return can arrive before the newly selected page has rendered.
+    walletPage.current = page;
     const job = begin("wallet"); setWalletBusy(true); setWalletError("");
     try {
       const body = await connectedRequest(transport, `/api/rewards/saved-wallet?page=${page}`, { signal: job.signal });
@@ -117,7 +121,7 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
       if (!Array.isArray(body.items) || body.items.length > 25 || !Number.isSafeInteger(body.savedCount)) throw new Error("Invalid wallet");
       setWallet(body); setWalletReady(true);
       setStatusRows(body.items.filter(row => row.status === "AVAILABLE").map(row => ({ shopSlug: row.shop.slug, offerSlug: row.offer.slug, savedId: row.id })));
-      if (!saving.current && shopRef.current) await refreshStatus(shopRef.current.shop, shopRef.current.offers);
+      if (syncStatus && !saving.current && shopRef.current) await refreshStatus(shopRef.current.shop, shopRef.current.offers);
     } catch (problem) { if (job.current() && !clearDeniedAccess(problem)) {
       setWalletError("Your saved wallet could not be refreshed. Please try again."); setWalletReady(false); setWallet(emptyWallet); setSavedStatus({}); setStatusReady(false);
     } }
@@ -130,11 +134,45 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
     catch (problem) { if (job.current() && !clearDeniedAccess(problem)) setSavings(null); }
     finally { job.finish(); }
   }
+  function refreshDashboard() {
+    clearTimeout(returnTimer.current);
+    if (!alive.current || accessLost.current || signingOutRef.current || signedOut) return;
+    // Preserve the mutation's final status read. Multiple return events only
+    // need one refresh after the saved entries and page have settled.
+    if (saving.current) { refreshAfterSave.current = true; return; }
+    // Bookmark status doesn't include uses. Read the shop page too, even for
+    // unsaved vouchers. Only the server knows whether staff redeemed a code.
+    const query = activeShop.current;
+    if (query) readShop(query);
+    refreshWallet(undefined, false, !query);
+    refreshSavings();
+  }
+  function finishSave(job) {
+    job.finish();
+    saving.current = false;
+    if (refreshAfterSave.current) {
+      refreshAfterSave.current = false;
+      refreshDashboard();
+    }
+  }
   useEffect(() => {
     alive.current = true; if (!initialWallet) refreshWallet(1); if (!initialSavings) refreshSavings();
-    const visible = () => { if (!document.hidden) { refreshWallet(); refreshSavings(); if (shopRef.current) refreshStatus(shopRef.current.shop, shopRef.current.offers); } };
+    // A single tab return can trigger several browser events. Coalesce them
+    // without polling or issuing another claim or checkout credential.
+    const visible = () => {
+      clearTimeout(returnTimer.current);
+      if (!document.hidden) returnTimer.current = setTimeout(refreshDashboard, 50);
+    };
+    const restored = event => { if (event.persisted) visible(); };
     document.addEventListener("visibilitychange", visible);
-    return () => { alive.current = false; cancelAll(); document.removeEventListener("visibilitychange", visible); };
+    window.addEventListener("focus", visible);
+    window.addEventListener("pageshow", restored);
+    return () => {
+      alive.current = false; cancelAll();
+      document.removeEventListener("visibilitychange", visible);
+      window.removeEventListener("focus", visible);
+      window.removeEventListener("pageshow", restored);
+    };
   }, []);
   useEffect(() => {
     const focusAccount = () => { if (window.location.hash === "#account") accountPanel.current?.focus(); };
@@ -142,34 +180,46 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
     return () => window.removeEventListener("hashchange", focusAccount);
   }, []);
   useEffect(() => { if (accessUnavailable) accountPanel.current?.focus(); }, [accessUnavailable]);
-  async function readBrowse(path, onSuccess, rerun) {
+  async function readBrowse(path, onSuccess, rerun, onFailure) {
     if (accessLost.current || signingOutRef.current || signedOut) return;
     retry.current = rerun; const job = begin("browse"); setBrowseBusy(true); setBrowseError("");
     try { const body = await connectedRequest(transport, path, { signal: job.signal }); if (job.current()) onSuccess(body); }
-    catch (problem) { if (job.current() && !clearDeniedAccess(problem)) setBrowseError(unavailable); }
+    catch (problem) { if (job.current() && !clearDeniedAccess(problem)) { onFailure?.(); setBrowseError(unavailable); } }
     finally { if (job.current()) setBrowseBusy(false); job.finish(); }
+  }
+  function resetShop() {
+    activeShop.current = null; shopRef.current = null;
+    cancel("status"); setStatusReady(false); setShopData(null);
   }
   function showLocations(query = "", page = 1) {
     if (typeof query !== "string") query = "";
-    cancel("status"); setStatusReady(false); setShopData(null); setShopsData(emptyShops); setLocationsData(emptyLocations);
+    resetShop(); setShopsData(emptyShops); setLocationsData(emptyLocations);
     setBrowse({ ...initialBrowse(), locationSearch: query });
     return readBrowse(shopperReadPath("/api/rewards/discovery", { locations: true, search: query, page }), setLocationsData, () => showLocations(query, page));
   }
-  function chooseLocation(location) { cancel("browse"); cancel("status"); setBrowseBusy(false); setBrowseError(""); setShopData(null); setShopsData(emptyShops); setBrowse({ ...initialBrowse(), step: "categories", location }); }
+  function chooseLocation(location) { cancel("browse"); resetShop(); setBrowseBusy(false); setBrowseError(""); setShopsData(emptyShops); setBrowse({ ...initialBrowse(), step: "categories", location }); }
   function showCategories() { if (browseRef.current.location) chooseLocation(browseRef.current.location); else showLocations(); }
   function showShops(page = 1, search = browseRef.current.shopSearch, category = browseRef.current.category) {
     const location = browseRef.current.location; if (!location || category === null) return;
-    cancel("status"); setStatusReady(false); setShopData(null); setShopsData(emptyShops);
+    resetShop(); setShopsData(emptyShops);
     setBrowse(current => ({ ...current, step: "shops", category, shopSearch: search, voucherSearch: "", shopSlug: "" }));
     return readBrowse(shopperReadPath("/api/rewards/discovery", { ...location, category, search, page }), setShopsData, () => showShops(page, search, category));
   }
   function chooseCategory(category) { if (category !== "" && !REWARD_CATEGORIES.some(row => row.value === category)) return; return showShops(1, "", category); }
   function openShop(slug, page = 1, search = "") {
-    cancel("status"); setStatusReady(false); setShopData(null);
+    resetShop();
     setBrowse(current => ({ ...current, step: "shop", shopSlug: slug, voucherSearch: search }));
-    // The category chooses shops. Once inside, show every eligible voucher at
-    // that shop, with server-side pagination and optional voucher search.
-    return readBrowse(shopperReadPath("/api/rewards/discovery", { shopSlug: slug, page, search }), body => { setShopData(body); refreshStatus(body.shop, body.offers); }, () => openShop(slug, page, search));
+    return readShop({ shopSlug: slug, page, search });
+  }
+  function readShop(query) {
+    // Reuse the submitted search and page, leaving any draft text untouched.
+    // Navigation and automatic refresh share a lane so the latest request wins.
+    cancel("status"); setStatusReady(false);
+    return readBrowse(shopperReadPath("/api/rewards/discovery", query), body => {
+      if (body.shop?.slug !== query.shopSlug || !Array.isArray(body.offers) || body.page !== query.page) throw new Error("Invalid shop page");
+      activeShop.current = query; shopRef.current = body;
+      setShopData(body); refreshStatus(body.shop, body.offers);
+    }, () => readShop(query), resetShop);
   }
   const cards = connectedVoucherCards(shopData?.shop, shopData?.offers);
   const walletCards = connectedWalletCards(wallet.items);
@@ -190,14 +240,14 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
       if (job.current() && shopRef.current) await refreshStatus(shopRef.current.shop, shopRef.current.offers, true);
       return true;
     } catch (problem) { if (job.current() && !clearDeniedAccess(problem)) { setWalletError("That wallet change could not be confirmed. Refresh before trying again."); setStatusReady(false); } throw new Error("Wallet change unavailable"); }
-    finally { job.finish(); saving.current = false; }
+    finally { finishSave(job); }
   }
   async function removeUnavailable(id) {
     if (accessLost.current || saving.current || signingOutRef.current) return;
     saving.current = true; cancel("wallet"); cancel("status"); setWalletBusy(false); setStatusReady(false); const job = begin("save");
     try { await connectedRequest(transport, `/api/rewards/saved-wallet/${encodeURIComponent(id)}`, { method: "DELETE", body: {}, signal: job.signal }); if (job.current()) { await refreshWallet(walletRef.current.page > 1 && walletRef.current.items.length === 1 ? walletRef.current.page - 1 : walletRef.current.page, true); if (shopRef.current) await refreshStatus(shopRef.current.shop, shopRef.current.offers, true); } }
     catch (problem) { if (job.current() && !clearDeniedAccess(problem)) setWalletError("That removal could not be confirmed. Refresh and try again."); }
-    finally { job.finish(); saving.current = false; }
+    finally { finishSave(job); }
   }
   async function openRedeem(card) {
     if (accessLost.current || signingOutRef.current || signedOut) return;
@@ -210,7 +260,7 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
     } catch (problem) { if (job.current() && !clearDeniedAccess(problem)) setCheckout({ card, loading: false, error: "This voucher is not available right now. Close this window and refresh the shop or your wallet." }); }
     finally { job.finish(); }
   }
-  function closeCheckout() { cancel("checkout"); setCheckout(null); refreshWallet(); refreshSavings(); }
+  function closeCheckout() { cancel("checkout"); setCheckout(null); refreshDashboard(); }
   async function signOut() {
     if (signingOutRef.current) return;
     signingOutRef.current = true; setSigningOut(true); setAccountError(""); cancelAll(); setCheckout(null); setBrowseBusy(false); setWalletBusy(false);
@@ -218,7 +268,8 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
     try {
       await connectedRequest(transport, "/api/rewards/auth/logout", { method: "POST", body: {}, signal: controller.signal });
       if (!alive.current) return;
-      setWallet(emptyWallet); setSavedStatus({}); setShopData(null); setShopsData(emptyShops); setLocationsData(emptyLocations); setSavings(null); setSignedOut(true);
+      accessLost.current = true; resetShop();
+      setWallet(emptyWallet); setSavedStatus({}); setShopsData(emptyShops); setLocationsData(emptyLocations); setSavings(null); setSignedOut(true);
       if (onSignOut) onSignOut(); else window.location.replace("/rewards/sign-in");
     } catch { if (alive.current) setAccountError("We couldn’t confirm sign-out. Please try again. Your shopper session may still be active."); }
     finally { clearTimeout(timer); signingOutRef.current = false; if (alive.current) setSigningOut(false); }
@@ -226,9 +277,9 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
   const actions = { locations: showLocations, categories: showCategories, chooseLocation, chooseCategory, shops: showShops, shop: openShop, field: (name, value) => setBrowse(current => ({ ...current, [name]: value })), retry: () => retry.current() };
   const accountActions = <section id="account" ref={accountPanel} tabIndex={-1} aria-label="Your Rewards account" className={styles.accountActions}><a href="/rewards/savings" onClick={event => { event.preventDefault(); navigate("/rewards/savings"); }}>My savings</a>{enableClaims && <a href="/rewards/wallet" onClick={event => { event.preventDefault(); navigate("/rewards/wallet"); }}>Issued vouchers & receipts</a>}{enableBilling === true && !accessUnavailable && !signingOut && !signedOut && <a href="/rewards/subscription" onClick={event => { event.preventDefault(); navigate("/rewards/subscription"); }}>Subscription test</a>}{enableSignOut && <button type="button" disabled={signingOut} onClick={signOut}>{signingOut ? "Signing out…" : "Sign out of Rewards"}</button>}{accountError && <p role="alert">{accountError}</p>}{accessUnavailable && <a href="/rewards/sign-in">Sign in to Rewards</a>}{walletError && <p role="alert">{walletError}</p>}</section>;
   const walletNotice = <>{walletBusy ? <p role="status">Refreshing your saved wallet…</p> : <p>{walletReady ? `${wallet.savedCount} saved in your shopper account. ` : "Your wallet is not available yet. "}Saving doesn’t use a voucher. Issued checkout codes and receipts are separate.</p>}{walletError && <p role="alert">{walletError}</p>}</>;
-  const walletFooter = <><div className={styles.walletControls}><button type="button" disabled={walletBusy} onClick={() => { refreshWallet(); if (shopRef.current) refreshStatus(shopRef.current.shop, shopRef.current.offers); }}>Refresh wallet</button>{enableClaims && <a href="/rewards/wallet" onClick={event => { event.preventDefault(); navigate("/rewards/wallet"); }}>Issued vouchers & receipts</a>}</div>{wallet.items.filter(item => item.status === "UNAVAILABLE").map(item => <section key={item.id} className={styles.unavailable}><strong>Saved voucher unavailable</strong><p>This offer or shop is no longer available to browse. You can remove this saved entry.</p><button type="button" onClick={() => removeUnavailable(item.id)}>Remove unavailable voucher</button></section>)}<ConnectedPagination {...wallet} busy={walletBusy} label="Saved wallet" onPage={refreshWallet} />{wallet.hasMore || wallet.page > 1 ? <p>Cards and Stack show this page of your saved wallet.</p> : null}</>;
+  const walletFooter = <><div className={styles.walletControls}><button type="button" disabled={walletBusy} onClick={refreshDashboard}>Refresh wallet</button>{enableClaims && <a href="/rewards/wallet" onClick={event => { event.preventDefault(); navigate("/rewards/wallet"); }}>Issued vouchers & receipts</a>}</div>{wallet.items.filter(item => item.status === "UNAVAILABLE").map(item => <section key={item.id} className={styles.unavailable}><strong>Saved voucher unavailable</strong><p>This offer or shop is no longer available to browse. You can remove this saved entry.</p><button type="button" onClick={() => removeUnavailable(item.id)}>Remove unavailable voucher</button></section>)}<ConnectedPagination {...wallet} busy={walletBusy} label="Saved wallet" onPage={refreshWallet} />{wallet.hasMore || wallet.page > 1 ? <p>Cards and Stack show this page of your saved wallet.</p> : null}</>;
   if (signedOut) return <main><h1>Signed out of Rewards</h1><a href="/rewards/sign-in">Shopper sign-in</a></main>;
-  return <ShopperVoucherDashboard cards={cards} walletCards={walletCards} savedIds={savedIds} savedCount={walletReady ? wallet.savedCount : undefined} {...connectedSavingsPill(savings)} canSaveCard={card => !accessUnavailable && !signingOut && (Boolean(card.savedId) ? walletReady : statusReady)} onToggleSave={signingOut || accessUnavailable ? undefined : toggleSave} onRedeem={signingOut || accessUnavailable ? undefined : openRedeem} onSavings={() => navigate("/rewards/savings")} onViewChange={() => { refreshWallet(); refreshSavings(); }} accountActions={accountActions} walletNotice={walletNotice} walletFooter={walletFooter} locationLabel={browse.location?.locality || "Choose location"} onHome={showLocations} modalOpen={Boolean(checkout)} renderExplore={renderCard => <><ConnectedShopBrowsePane state={browse} locationsData={locationsData} shopsData={shopsData} shopData={shopData} cards={cards} busy={browseBusy || signingOut} error={browseError} actions={actions} renderCard={renderCard} />{browse.step === "shop" && cards.length > 0 && !statusReady && !walletError && <p role="status">Checking your saved wallet…</p>}</>}>
+  return <ShopperVoucherDashboard cards={cards} walletCards={walletCards} savedIds={savedIds} savedCount={walletReady ? wallet.savedCount : undefined} {...connectedSavingsPill(savings)} canSaveCard={card => !accessUnavailable && !signingOut && (Boolean(card.savedId) ? walletReady : statusReady)} onToggleSave={signingOut || accessUnavailable ? undefined : toggleSave} onRedeem={signingOut || accessUnavailable ? undefined : openRedeem} onSavings={() => navigate("/rewards/savings")} onViewChange={refreshDashboard} accountActions={accountActions} walletNotice={walletNotice} walletFooter={walletFooter} locationLabel={browse.location?.locality || "Choose location"} onHome={showLocations} modalOpen={Boolean(checkout)} renderExplore={renderCard => <><ConnectedShopBrowsePane state={browse} locationsData={locationsData} shopsData={shopsData} shopData={shopData} cards={cards} busy={browseBusy || signingOut} error={browseError} actions={actions} renderCard={renderCard} />{browse.step === "shop" && cards.length > 0 && !statusReady && !walletError && <p role="status">Checking your saved wallet…</p>}</>}>
     {checkout && <CheckoutDialog checkout={checkout} enableClaims={enableClaims && !signingOut && !accessUnavailable} transport={guardedCheckoutTransport} onClose={closeCheckout} />}
   </ShopperVoucherDashboard>;
 }

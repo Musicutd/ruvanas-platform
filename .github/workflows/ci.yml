@@ -189,6 +189,8 @@ jobs:
       RUVANAS_REWARDS_CI_TEST: "1"
       RUVANAS_RETAIL_REWARDS_ENABLED: "false"
       RUVANAS_RETAIL_REWARDS_PUBLIC_CLAIMS_ENABLED: "false"
+      RUVANAS_RETAIL_REWARDS_STRIPE_WEBHOOK_ENABLED: "false"
+      RUVANAS_PUBLIC_REGISTRATION_ENABLED: "false"
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -224,6 +226,8 @@ jobs:
       - name: Verify prepared shopper invitations and Rewards-only shop activation
         # Synthetic history remains only in this disposable PostgreSQL service.
         run: node --test --test-concurrency=1 tests/retail-rewards-pilot-fixes-database.test.mjs
+      - name: Verify shopper password recovery and session revocation on disposable PostgreSQL
+        run: node --test --test-concurrency=1 tests/retail-rewards-shopper-recovery-database.test.mjs
 
   rewards-checkout-database:
     # Isolated checkout PostgreSQL: immutable claim and receipt fixtures remain

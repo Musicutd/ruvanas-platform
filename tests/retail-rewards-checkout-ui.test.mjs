@@ -101,10 +101,23 @@ function mountIssuedWallet(transport) {
   return { initialData, render, unmount() { for (const cell of cells) cell?.cleanup?.(); },
     cards: () => nodes().filter(node => node.type?.name === "WalletClaimCard"),
     issued: () => nodes().find(node => node.type?.name === "IssuedClaim"),
+    back: () => nodes().find(node => node.type === "button" && node.props.children === "← Back to my vouchers"),
     refresh: () => nodes().find(node => node.type === "button" && node.props.children === "Refresh vouchers"),
     signIn: () => nodes().find(node => node.type === "a" && node.props.href === "/rewards/sign-in"),
     open() { const card = this.cards()[0]; card.props.onOpen(card.props.claim); render(); return this.issued(); } };
 }
+
+test("returning from an issued voucher reads the current claim status instead of restoring the old list", async t => {
+  const h = mountIssuedWallet(async (path, options) => {
+    assert.equal(path, "/api/rewards/claims?page=1"); assert.equal(options.method, "GET");
+    assert.equal(options.cache, "no-store"); assert.equal(options.credentials, "same-origin");
+    return Response.json({ ...h.initialData, claims: [h.initialData.claims.find(claim => claim.status === "REDEEMED")] });
+  });
+  t.after(() => h.unmount());
+  h.open(); await h.back().props.onClick(); h.render();
+  assert.equal(h.issued(), undefined); assert.equal(h.cards().length, 1);
+  assert.equal(h.cards()[0].props.claim.status, "REDEEMED");
+});
 
 for (const [status, code] of [[401, "UNAUTHENTICATED"], [403, "FORBIDDEN"], [403, "NOT_ENTITLED"], [404, "FEATURE_DISABLED"]]) {
   test(`standalone issued wallet clears every private claim after credential denial ${code}`, async t => {
