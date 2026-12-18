@@ -53,8 +53,9 @@ function mount({ handler, initialWallet, failWallet = false, bookmarks = new Map
     "@/lib/retail-rewards/connected-voucher-ui.mjs": adapter, "@/lib/retail-rewards/shopper-ui.mjs": shopper, "@/lib/retail-rewards/offer-contracts.mjs": offers,
     "./connected-shopper.module.css": { __esModule: true, default: new Proxy({}, { get: (_, key) => String(key) }) } };
   const module = { exports: {} };
-  vm.runInNewContext(code, { module, exports: module.exports, Intl, AbortController, setTimeout, clearTimeout,
-    document: { hidden: false, addEventListener() {}, removeEventListener() {} }, window: { location: { assign() {}, replace() {} }, addEventListener() {}, removeEventListener() {} },
+  const document = Object.assign(new EventTarget(), { hidden: false });
+  const window = Object.assign(new EventTarget(), { location: { assign() {}, replace() {} } });
+  vm.runInNewContext(code, { module, exports: module.exports, Intl, AbortController, setTimeout, clearTimeout, document, window,
     require(name) { if (Object.hasOwn(mocks, name)) return mocks[name]; if (name.startsWith("react/jsx-")) return require(name); if (name.startsWith("@babel/runtime/")) return require(`next/dist/compiled/${name}`); throw new Error(`Unexpected dependency ${name}`); } });
   const Component = module.exports.default, props = { initialData: preview.initialData, initialWallet: initialWallet || { ok: true, items: [], page: 1, hasMore: false, savedCount: 0 }, initialSavings: preview.initialSavings(), transport, enableClaims: true, enableBilling, enableSignOut: true, onSignOut() {} };
   const render = () => { cursor = 0; tree = Component(props); while (effects.length) effects.shift()(); return tree; };
@@ -62,8 +63,166 @@ function mount({ handler, initialWallet, failWallet = false, bookmarks = new Map
   const pane = () => { const fragment = tree.props.renderExplore(() => null); return fragment.props.children[0].props; };
   const openShop = async () => { pane().actions.chooseLocation({ locality: "Sliema", countryCode: "MT" }); render(); await pane().actions.chooseCategory("FASHION"); render(); await pane().actions.shop("urban-edit"); render(); await flush(); };
   const unmount = () => { unmounted = true; for (const cell of cells) cell?.cleanup?.(); };
-  render(); render(); return { render, flush, pane, openShop, requests, bookmarks, unmount, setFailWallet(value) { failedWallet = value; }, get tree() { return tree; }, get afterUnmount() { return afterUnmount; } };
+  render(); render(); return { render, flush, pane, openShop, requests, bookmarks, unmount, preview, document, window, setFailWallet(value) { failedWallet = value; }, get tree() { return tree; }, get afterUnmount() { return afterUnmount; } };
 }
+
+async function simulateRedemption(h, card) {
+  const { shopSlug, offerSlug, revision: expectedRevision } = card;
+  const result = await h.preview.transport("/api/rewards/claims", { method: "POST",
+    body: JSON.stringify({ shopSlug, offerSlug, expectedRevision, idempotencyKey: "fixture-" + card.id }) });
+  assert.equal(result.ok, true);
+  assert.equal(h.preview.redeemLatest(), true);
+  const saved = h.bookmarks.get(card.id);
+  if (saved) {
+    const { offer } = await h.preview.transport(`/api/rewards/discovery/shops/${shopSlug}/offers/${offerSlug}`, {});
+    h.bookmarks.set(card.id, { ...saved, offer });
+  }
+}
+
+test("closing checkout refreshes unsaved uses from staff confirmation and never spends a use itself", async t => {
+  const h = mount(); t.after(() => h.unmount()); await h.openShop();
+  const card = h.tree.props.cards[1];
+  assert.equal(card.usesLeft, 1);
+  for (const redeemed of [false, true]) {
+    await h.tree.props.onRedeem(card); h.render();
+    if (redeemed) await simulateRedemption(h, card);
+    const before = h.requests.length;
+    h.tree.props.children.props.onClose(); await h.flush();
+    const calls = h.requests.slice(before);
+    assert.equal(calls.filter(row => row.path === "/api/rewards/discovery/shops/urban-edit?page=1").length, 1);
+    assert.equal(calls.filter(row => row.path.endsWith("/saved-wallet/status")).length, 1);
+    assert.ok(calls.every(row => row.cache === "no-store" && row.credentials === "same-origin" &&
+      (row.method === "GET" || row.path === "/api/rewards/saved-wallet/status")));
+    assert.equal(h.tree.props.cards[1].usesLeft, redeemed ? 0 : 1);
+    assert.equal(h.tree.props.cards[1].disabled, redeemed);
+    assert.equal(h.tree.props.savedCount, 0);
+    assert.equal(h.tree.props.modalOpen, false);
+  }
+});
+
+test("checkout from My Wallet refreshes both saved and shop cards while preserving the bookmark", async t => {
+  const h = mount(); t.after(() => h.unmount()); await h.openShop();
+  const card = h.tree.props.cards[0];
+  await h.tree.props.onToggleSave(card.id); h.render();
+  h.tree.props.onViewChange("wallet"); await h.flush();
+  await h.tree.props.onRedeem(h.tree.props.walletCards[0]); h.render();
+  await simulateRedemption(h, card);
+  h.tree.props.children.props.onClose(); await h.flush();
+  for (const view of ["wallet", "stack", "explore"]) {
+    assert.equal(h.tree.props.cards[0].usesLeft, card.usesLeft - 1);
+    assert.equal(h.tree.props.walletCards[0].usesLeft, card.usesLeft - 1);
+    assert.equal(h.tree.props.savedCount, 1);
+    assert.ok(h.tree.props.savedIds.includes(card.id));
+    h.tree.props.onViewChange(view); await h.flush();
+  }
+});
+
+for (const action of ["save", "remove"]) {
+  test(`switching views during the final ${action} status check refreshes once and keeps saving available`, async t => {
+    let hold = false, release, started;
+    const waiting = new Promise(resolve => { started = resolve; });
+    const h = mount({ handler({ path }) {
+      if (hold && path === "/api/rewards/saved-wallet/status") {
+        hold = false;
+        started();
+        return new Promise(resolve => { release = resolve; });
+      }
+    } });
+    t.after(() => h.unmount()); await h.openShop();
+    const card = h.tree.props.cards[0];
+    if (action === "remove") { await h.tree.props.onToggleSave(card.id); h.render(); }
+    hold = true;
+    const change = h.tree.props.onToggleSave(card.id);
+    await waiting;
+    const before = h.requests.length;
+    h.tree.props.onViewChange("wallet");
+    h.tree.props.onViewChange("explore");
+    await h.flush();
+    release(); await change; await h.flush();
+    assert.equal(h.tree.props.canSaveCard(h.tree.props.cards[1]), true);
+    assert.equal(h.tree.props.savedIds.includes(card.id), action === "save");
+    const after = h.requests.slice(before);
+    assert.equal(after.filter(r => r.path.includes("/discovery/shops/")).length, 1);
+    assert.equal(after.filter(r => r.path.startsWith("/api/rewards/saved-wallet?page=")).length, 1);
+    assert.ok(after.every(r => r.method === "GET" || r.path.endsWith("/saved-wallet/status")));
+  });
+}
+
+test("returning to the wallet mid-pagination keeps the newly requested page", async t => {
+  let release;
+  const h = mount({ handler({ path }) {
+    if (path === "/api/rewards/saved-wallet?page=2" && !release) return new Promise(resolve => { release = resolve; });
+  } });
+  t.after(() => h.unmount());
+  const pages = () => h.tree.props.walletFooter.props.children[2].props;
+  const next = pages().onPage(2);
+  h.tree.props.onViewChange("wallet");
+  await h.flush();
+  release(); await next; await h.flush();
+  assert.equal(pages().page, 2);
+  assert.ok(!h.requests.some(r => r.path === "/api/rewards/saved-wallet?page=1"));
+});
+
+test("return events coalesce, refresh the submitted shop page, and stop after unmount", async () => {
+  const h = mount();
+  await h.openShop();
+  await h.pane().actions.shop("urban-edit", 2, "fifteen"); h.render();
+  h.pane().actions.field("voucherSearch", "unsent"); h.render();
+  const count = () => h.requests.filter(row => row.path === "/api/rewards/discovery/shops/urban-edit?page=2&search=fifteen").length;
+  const settle = async () => { await new Promise(resolve => setTimeout(resolve, 75)); h.render(); };
+  h.document.hidden = true; h.document.dispatchEvent(new Event("visibilitychange"));
+  h.window.dispatchEvent(new Event("focus")); await settle(); assert.equal(count(), 1);
+  h.document.hidden = false; h.document.dispatchEvent(new Event("visibilitychange"));
+  h.window.dispatchEvent(new Event("focus"));
+  h.window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+  await settle(); assert.equal(count(), 2);
+  assert.equal(h.pane().state.voucherSearch, "unsent");
+  h.window.dispatchEvent(new Event("focus")); await settle(); assert.equal(count(), 3);
+  h.window.dispatchEvent(new Event("focus")); h.unmount();
+  h.document.dispatchEvent(new Event("visibilitychange"));
+  await new Promise(resolve => setTimeout(resolve, 75));
+  assert.equal(count(), 3); assert.equal(h.afterUnmount, 0);
+});
+
+test("a late pre-redemption refresh cannot restore spent uses or replace another shop", async t => {
+  const pending = []; let hold = false;
+  const h = mount({ handler: request => hold && request.path.startsWith("/api/rewards/discovery/shops/urban-edit?")
+    ? new Promise(resolve => pending.push({ resolve, signal: request.signal })) : undefined });
+  t.after(() => h.unmount()); await h.openShop();
+  const before = h.pane().shopData, card = h.tree.props.cards[1];
+  await h.tree.props.onRedeem(card); h.render();
+  hold = true; h.tree.props.onViewChange("wallet");
+  await simulateRedemption(h, card);
+  hold = false; h.tree.props.children.props.onClose(); await h.flush();
+  assert.equal(pending[0].signal.aborted, true);
+  pending[0].resolve(before); await h.flush();
+  assert.equal(h.tree.props.cards[1].usesLeft, 0);
+  hold = true; h.tree.props.onViewChange("explore");
+  await h.pane().actions.shop("table-and-co"); h.render();
+  assert.equal(pending[1].signal.aborted, true);
+  pending[1].resolve(before); await h.flush();
+  assert.equal(h.pane().shopData.shop.slug, "table-and-co");
+});
+
+test("failed use refresh clears stale cards, allows retry, and on session expiry clears all projections", async t => {
+  let problem;
+  const h = mount({ handler: request => request.path.startsWith("/api/rewards/discovery/shops/urban-edit?") ? problem : undefined });
+  t.after(() => h.unmount()); await h.openShop();
+  await h.tree.props.onToggleSave(h.tree.props.cards[0].id); h.render();
+  problem = { ok: false, code: "UNAVAILABLE" };
+  h.tree.props.onViewChange("explore"); await h.flush();
+  assert.equal(h.tree.props.cards.length, 0); assert.ok(h.pane().error);
+  problem = undefined; await h.pane().actions.retry(); h.render();
+  assert.equal(h.tree.props.cards.length, 2);
+  await h.tree.props.onRedeem(h.tree.props.cards[0]); h.render();
+  problem = new Response(null, { status: 401 });
+  h.tree.props.children.props.onClose(); await h.flush();
+  assert.equal(h.tree.props.cards.length, 0); assert.equal(h.tree.props.walletCards.length, 0);
+  assert.equal(h.tree.props.totalSavedMinor, null); assert.equal(h.tree.props.onRedeem, undefined);
+  const before = h.requests.length;
+  h.window.dispatchEvent(new Event("focus")); await new Promise(resolve => setTimeout(resolve, 75));
+  assert.equal(h.requests.length, before);
+});
 
 test("connected discovery follows location then category then paged shops and existing shop offers", async () => {
   const h = mount(); assert.equal(h.pane().state.step, "locations"); assert.equal(h.tree.props.cards.length, 0);

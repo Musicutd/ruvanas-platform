@@ -60,6 +60,17 @@ test("identical titles use distinct stable spoken numbers in browse and saved wa
   assert.equal(new Set(controls(render(forward))).size, controls(render(forward)).length);
 });
 
+test("the voucher back shows the updated use count without an extra flip", () => {
+  const card = connectedVoucherCards(data.shop, data.offers)[0];
+  for (const usesLabel of ["2 uses left", "1 use left", "No uses left"]) {
+    // Connected cards use the separate checkout dialog. The render() helper
+    // above injects an active QR credential, so render the actual card here.
+    const markup = renderToStaticMarkup(React.createElement(Card, { card: { ...card, usesLabel } }));
+    const back = markup.split('data-voucher-face="back"')[1];
+    assert.ok(back.includes(usesLabel));
+  }
+});
+
 test("stack controls distinguish each saved offer from the same shop", () => {
   const cards = connectedVoucherCards(data.shop, data.offers);
   const stackReact = { ...React, useState(initial) { return React.useState(initial === "explore" ? "stack" : initial); } };

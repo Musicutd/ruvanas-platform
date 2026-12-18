@@ -9392,6 +9392,18 @@ model RewardShopperCredential {
   updatedAt      DateTime @updatedAt @db.Timestamptz(3)
 
   shopper RewardShopper @relation(fields: [shopperId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  passwordReset RewardShopperPasswordReset?
+}
+
+// Only the latest request for an existing shopper credential can be used.
+model RewardShopperPasswordReset {
+  shopperId String   @id
+  tokenHash String   @unique @db.VarChar(64)
+  binding   String   @db.VarChar(64)
+  createdAt DateTime @db.Timestamptz(3)
+  expiresAt DateTime @db.Timestamptz(3)
+
+  credential RewardShopperCredential @relation(fields: [shopperId], references: [shopperId], onDelete: Cascade, onUpdate: Restrict)
 }
 
 // Provisioned privately only. Acceptance is one atomic operation; no token or
