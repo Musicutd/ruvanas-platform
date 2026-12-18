@@ -1,3 +1,4 @@
+import { pilotWindowFixture } from "./fixtures/rewards-pilot-preview.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
@@ -183,7 +184,7 @@ test("malformed tokens, unavailable secrets and non-transaction root clients are
 test("private preview Super Admin grant and selected policy are independently rechecked", async () => {
   function preview(options) {
     const h = harness(options);
-    Object.assign(h.env, { NODE_ENV: "production", RUVANAS_PRIVATE_PREVIEW_ENABLED: "1",
+    Object.assign(h.env, { ...pilotWindowFixture(), NODE_ENV: "production", RUVANAS_PRIVATE_PREVIEW_ENABLED: "1",
       RUVANAS_PRIVATE_PREVIEW_ALLOWED_EMAILS: "admin@example.invalid", RUVANAS_PRIVATE_PREVIEW_ADMIN_EMAIL: "admin@example.invalid",
       RUVANAS_PUBLIC_URL: "https://preview.example.invalid", RUVANAS_PUBLIC_COMING_SOON_URL: "https://public.example.invalid/" });
     h.operator.authMethod = "PREVIEW_PASSWORD";

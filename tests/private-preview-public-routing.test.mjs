@@ -9,6 +9,8 @@ import { retailTestPlayerBootstrapRequest, retailTestPlayerDeviceRequest } from 
 import { isPrivatePreviewSubscriberTestingSession } from "../lib/private-preview-subscriber-testing.mjs";
 import { hashPlayerToken } from "../lib/player-tokens.mjs";
 import { readPilotPreviewPolicy } from "../lib/retail-rewards/pilot-preview-policy.mjs";
+import { readRewardsFeaturePolicy } from "../lib/retail-rewards/feature-policy.mjs";
+import { pilotWindowFixture } from "./fixtures/rewards-pilot-preview.mjs";
 import { pilotPreviewRoute } from "../lib/retail-rewards/pilot-preview-routes.mjs";
 import { pilotPreviewBusinessIdentity } from "../lib/retail-rewards/pilot-preview-business.mjs";
 import { pilotPreviewAdminIdentity } from "../lib/retail-rewards/pilot-preview-admin.mjs";
@@ -65,8 +67,8 @@ test("Stripe webhook middleware exception is exact and preserves canonical host 
   });
 });
 
-test("preparation uses ordinary owner routing while Rewards pilot mutation routes stay closed", async () => {
-  await withEnv({ RUVANAS_RETAIL_REWARDS_ENABLED: "false", RUVANAS_RETAIL_REWARDS_PILOT_ADMIN_ENABLED: "false",
+test("closed preparation ignores stale timestamps while Rewards pilot mutation routes stay closed", async () => {
+  await withEnv({ ...pilotWindowFixture(0), RUVANAS_RETAIL_REWARDS_ENABLED: "false", RUVANAS_RETAIL_REWARDS_PILOT_ADMIN_ENABLED: "false",
     RUVANAS_PRIVATE_PREVIEW_ADMIN_EMAIL: "owner@example.invalid", RUVANAS_PRIVATE_PREVIEW_ALLOWED_EMAILS: "owner@example.invalid" }, async () => {
     const owner = middlewareHarness({ session: pilotPreviewOwnerContext().session });
     for (const route of ["/admin/retail-rewards/preparation?organisationId=org-one", "/api/admin/retail-rewards/preparation?organisationId=org-one"]) {
@@ -130,7 +132,7 @@ function middlewareHarness({ session = null, lookupThrows = false, deviceAllowed
     "readPrivatePreviewPolicy", "isPrivatePreviewPublicPath", "isPrivatePreviewRegistrationPath", "privatePreviewSessionLanding",
     "isPrivatePreviewAdminSession", "isPrivatePreviewOwnerBootstrapSession", "loadPrisma", "crypto", "catalogueRequestSizePolicy",
     "retailTestPlayerBootstrapRequest", "retailTestPlayerDeviceRequest", "hashPlayerToken", "loadRetailTestPlayerByTokenHash", "isPrivatePreviewSubscriberTestingSession",
-    "isPrivatePreviewOnlineDraftSession", "readPilotPreviewPolicy", "pilotPreviewRoute", "pilotPreviewBusinessIdentity", "pilotPreviewAdminIdentity", "requireRewardShopperAccess", "SHOPPER_COOKIE",
+    "isPrivatePreviewOnlineDraftSession", "readPilotPreviewPolicy", "readRewardsFeaturePolicy", "pilotPreviewRoute", "pilotPreviewBusinessIdentity", "pilotPreviewAdminIdentity", "requireRewardShopperAccess", "SHOPPER_COOKIE",
     "readPrivatePreviewRecoveryPolicy", "privatePreviewRecoveryRoute", "readShopperStripeBillingPolicy", "stripeBillingWebhookRequest", "STRIPE_BILLING_WEBHOOK_PATH", "STRIPE_BILLING_CHECKOUT_PATH", "STRIPE_BILLING_STATUS_PATH", "STRIPE_BILLING_OVERVIEW_PATH", "STRIPE_BILLING_SHOPPER_PAGE", "shopperCheckoutAdmissionRoute", "createShopperCheckoutAccess"];
   const values = [TestResponse, publicRequestOrigin, privatePreviewTesterRequestAllowed,
     async () => { lookups += 1; if (lookupThrows) throw new Error("No public session query allowed"); return session; },
@@ -138,7 +140,7 @@ function middlewareHarness({ session = null, lookupThrows = false, deviceAllowed
     policy.privatePreviewSessionLanding, policy.isPrivatePreviewAdminSession, policy.isPrivatePreviewOwnerBootstrapSession,
     async () => { loads += 1; return shopperDb; }, { randomUUID: () => "synthetic-request-id" }, catalogueRequestSizePolicy,
     retailTestPlayerBootstrapRequest, retailTestPlayerDeviceRequest, hashPlayerToken, async () => deviceAllowed ? { subscriberTestStream: {} } : null,
-    isPrivatePreviewSubscriberTestingSession, isPrivatePreviewOnlineDraftSession, readPilotPreviewPolicy, pilotPreviewRoute,
+    isPrivatePreviewSubscriberTestingSession, isPrivatePreviewOnlineDraftSession, readPilotPreviewPolicy, readRewardsFeaturePolicy, pilotPreviewRoute,
     pilotPreviewBusinessIdentity, pilotPreviewAdminIdentity, requireRewardShopperAccess, SHOPPER_COOKIE,
     readPrivatePreviewRecoveryPolicy, privatePreviewRecoveryRoute, readShopperStripeBillingPolicy, stripeBillingWebhookRequest, STRIPE_BILLING_WEBHOOK_PATH, STRIPE_BILLING_CHECKOUT_PATH, STRIPE_BILLING_STATUS_PATH, STRIPE_BILLING_OVERVIEW_PATH, STRIPE_BILLING_SHOPPER_PAGE, shopperCheckoutAdmissionRoute, checkoutAccess];
   const run = new Function(...names, `${body}\nreturn middleware;`)(...values);
@@ -155,7 +157,7 @@ function request(pathname, { method = "GET", origin = "https://www.ruvanas.com",
 }
 
 async function withEnv(overrides, action) {
-  const values = { ...BASE_ENV, ...overrides };
+  const values = { ...BASE_ENV, ...pilotWindowFixture(), ...overrides };
   const before = new Map(Object.keys(values).map((key) => [key, process.env[key]]));
   try {
     for (const [key, value] of Object.entries(values)) {
@@ -256,6 +258,80 @@ function middlewareShopperFixture() {
   } } };
   return { row, db, reads };
 }
+
+test("missing, incomplete, malformed, future and overlong pilot windows block existing sessions before lookup", async t => {
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  for (const bounds of [
+    { RUVANAS_RETAIL_REWARDS_PILOT_STARTS_AT: undefined, RUVANAS_RETAIL_REWARDS_PILOT_EXPIRES_AT: undefined },
+    { RUVANAS_RETAIL_REWARDS_PILOT_STARTS_AT: undefined }, { RUVANAS_RETAIL_REWARDS_PILOT_EXPIRES_AT: undefined },
+    { RUVANAS_RETAIL_REWARDS_PILOT_EXPIRES_AT: "tomorrow" }, pilotWindowFixture(now + 1), pilotWindowFixture(now, 7_200_001)
+  ]) {
+    await withEnv({ ...SHOPPER_PILOT_ENV, ...bounds }, async () => {
+      const owner = middlewareHarness({ session: pilotPreviewOwnerContext().session, lookupThrows: true });
+      for (const path of ["/admin/retail-rewards/pilot", "/dashboard/retail/rewards", "/rewards/wallet", "/rewards/sign-in"]) {
+        assert.equal((await owner.run(request(path, { shopperCookie: true }))).status, 404, path);
+      }
+      assert.equal((await owner.run(request("/api/rewards/saved-wallet", { shopperCookie: true }))).status, 403);
+      assert.equal((await owner.run(request("/login", { cookie: false }))).status, 200);
+      assert.equal(owner.loads, 0);
+      assert.equal(owner.lookups, 0);
+    });
+  }
+});
+
+test("expiry blocks reused preview sessions, pilot bootstraps and Stripe without a fallback lookup", async t => {
+  const start = Date.now(), end = start + 1_800_000;
+  let now = end - 1;
+  t.mock.method(Date, "now", () => now);
+  await withEnv({ ...SHOPPER_PILOT_ENV, ...STRIPE_BILLING_ON, ...pilotWindowFixture(start, end - start) }, async () => {
+    const shopper = middlewareShopperFixture();
+    const h = middlewareHarness({ lookupThrows: true, shopperDb: shopper.db });
+    const cookies = { shopperCookie: true, cookie: true };
+    assert.equal((await h.run(request("/rewards/wallet", cookies))).status, 200);
+    assert.equal((await h.run(request("/rewards/sign-in", cookies))).status, 200);
+    assert.equal((await h.run(request(STRIPE_BILLING_WEBHOOK_PATH, { method: "POST", cookie: false }))).status, 200);
+    const before = h.loads;
+    for (now of [end, end + 1]) {
+      for (const path of ["/rewards/sign-in", "/rewards/pilot-sign-in", "/rewards/accept-invitation", "/rewards/wallet",
+        "/rewards/wallet/", "/%72ewards/wallet", "/dashboard/retail/rewards/redeem", "/admin/retail-rewards/pilot",
+        STRIPE_BILLING_SHOPPER_PAGE, "/register"]) {
+        const response = await h.run(request(path, cookies));
+        assert.equal(response.status, 404, path);
+        assert.match(response.headers.get("cache-control"), /no-store/);
+      }
+      for (const [path, method] of [["/api/retail-rewards/pilot-login", "POST"], ["/api/rewards/auth/login", "POST"],
+        ["/api/rewards/auth/invitation", "POST"], ["/api/retail-rewards/checkout/redeem", "POST"],
+        ["/api/rewards/saved-wallet", "GET"], ["/api/retail-rewards/offers", "GET"], ["/api/rewards/claims", "POST"],
+        ["/api/admin/retail-rewards/pilot/renew", "POST"], [STRIPE_BILLING_WEBHOOK_PATH, "POST"], [STRIPE_BILLING_CHECKOUT_PATH, "POST"]]) {
+        const response = await h.run(request(path, { ...cookies, method }));
+        assert.equal(response.status, 403, path);
+        assert.equal(response.headers.get("x-test-action"), null);
+      }
+      assert.equal((await h.run(request("/api/rewards/claims", { ...cookies, method: "POST", headers: { "next-action": "x" } }))).status, 403);
+    }
+    assert.equal(h.loads, before);
+    assert.equal(h.lookups, 0);
+    for (const path of ["/api/rewards/auth/logout", "/api/auth/logout"]) {
+      assert.equal((await h.run(request(path, { ...cookies, method: "POST", headers: { origin: "https://www.ruvanas.com" } }))).status, 200);
+    }
+    assert.equal((await h.run(request("/login", { cookie: false }))).status, 200);
+    assert.equal((await h.run(request("/", { cookie: false }))).status, 200);
+  });
+});
+
+test("a shopper lookup finishing at cutoff cannot admit a wallet page", async t => {
+  const start = Date.now(), end = start + 60_000;
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  await withEnv({ ...SHOPPER_PILOT_ENV, ...pilotWindowFixture(start, end - start) }, async () => {
+    const shopper = middlewareShopperFixture(), find = shopper.db.rewardShopperSession.findUnique;
+    shopper.db.rewardShopperSession.findUnique = async query => { now = end; return find(query); };
+    const h = middlewareHarness({ shopperDb: shopper.db });
+    assert.equal((await h.run(request("/rewards/wallet", { cookie: false, shopperCookie: true }))).status, 404);
+    assert.equal(h.lookups, 0);
+  });
+});
 
 test("Checkout-only admission is confined to five exact method/path pairs", async () => {
   const allowed = [[STRIPE_BILLING_CHECKOUT_PATH, "POST"], [STRIPE_BILLING_STATUS_PATH, "GET"],

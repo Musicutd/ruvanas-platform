@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { pilotWindowFixture } from "./fixtures/rewards-pilot-preview.mjs";
 
 const CI_URL = "postgresql://rewards_ci:rewards_ci@127.0.0.1:5432/ruvanas_rewards_ci";
 const requested = process.env.RUVANAS_REWARDS_PILOT_RENEWAL_LOCAL_TEST !== undefined || process.env.RUVANAS_REWARDS_CI_TEST !== undefined;
@@ -127,7 +128,7 @@ async function fixture(db, { accepted = false } = {}) {
   const location = await db.location.create({ data: { organisationId: organisation.id, name: "Synthetic active shop", slug: prefix,
     timezone: "Europe/Malta", countryCode: "MT", status: "ACTIVE" } });
   const zone = await db.zone.create({ data: { locationId: location.id, name: "Main Store", slug: "main-store", status: "ACTIVE" } });
-  const env = { RUVANAS_PRIVATE_PREVIEW_ENABLED: "1", RUVANAS_PRIVATE_PREVIEW_ALLOWED_EMAILS: user.email,
+  const env = { ...pilotWindowFixture(), RUVANAS_PRIVATE_PREVIEW_ENABLED: "1", RUVANAS_PRIVATE_PREVIEW_ALLOWED_EMAILS: user.email,
     RUVANAS_PRIVATE_PREVIEW_ADMIN_EMAIL: user.email, RUVANAS_PUBLIC_URL: "http://127.0.0.1:3999",
     RUVANAS_PUBLIC_COMING_SOON_URL: "https://public.example.invalid/", RUVANAS_ENVIRONMENT: "LOCAL_SYNTHETIC_PRIVATE_PREVIEW",
     RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_PILOT_ADMIN_ENABLED: "true",
@@ -428,6 +429,29 @@ test("PostgreSQL 16 expired private pilot renewal preserves identities and autho
       assert.equal((await api.renewalReview(ids(f))).ok, false);
       assert.equal((await createShopperAuthService({ db, env: { ...f.env, RUVANAS_RETAIL_REWARDS_ENABLED: "false" }, clock: () => NOW })
         .login({ email: f.email, password })).code, "FEATURE_DISABLED");
+    });
+    await t.test("an unused reissue cannot cross the pilot deadline even if membership continues", async sub => {
+      const f = await fixture(db), api = await service(db, f);
+      assert.equal((await api.renew(await inputFor(api, f))).ok, true);
+      const cutoff = +NOW + 60_000;
+      let at = +NOW;
+      sub.mock.method(Date, "now", () => at);
+      Object.assign(f.env, pilotWindowFixture(at, cutoff - at));
+      const issued = await api.reissue({ ...ids(f), confirm: true });
+      assert.equal(issued.ok, true, issued.code);
+      const saved = await state(db, f);
+      assert.equal(+saved.invitation.expiresAt, cutoff);
+      assert.equal(+saved.membership.expiresAt, +END);
+      assert.equal(saved.audits.find(event => event.action === "INVITATION_REISSUED").metadataJson.expiresAt,
+        new Date(cutoff).toISOString());
+      const { createShopperAuthService } = await import("../lib/retail-rewards/shopper-auth-service.mjs");
+      const auth = createShopperAuthService({ db, env: f.env, clock: () => new Date(at) });
+      const accept = () => auth.acceptInvite({ token: issued.invitationToken, password: "Only a synthetic local passphrase!" });
+      at = cutoff;
+      assert.equal((await accept()).code, "FEATURE_DISABLED");
+      Object.assign(f.env, pilotWindowFixture(at));
+      assert.equal((await accept()).code, "INVITATION_UNAVAILABLE");
+      assert.deepEqual(await state(db, f), saved);
     });
     await t.test("accepted shopper renews expired access with the same password and preserves wallet, receipts and consumed invitation", async () => {
       const f = await fixture(db, { accepted: true }), api = await service(db, f);

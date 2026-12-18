@@ -77,6 +77,23 @@ test("wallet returns only its shopper's pinned published terms and explicit publ
   f.afterAuth = () => ({ ok: false, code: "UNAUTHENTICATED" }); assert.equal((await f.service.wallet()).code, "UNAUTHENTICATED");
 });
 
+test("checkout QR expires at the private cutoff and a late redemption cannot write a receipt", async t => {
+  let at = +NOW;
+  t.mock.method(Date, "now", () => at);
+  const f = freeMerchant(fixture()), end = at + 5_000;
+  Object.assign(f.env, pilotPreviewEnvironment(), { RUVANAS_RETAIL_REWARDS_PILOT_EXPIRES_AT: new Date(end).toISOString() });
+  const credential = await f.service.credential("claim-one");
+  assert.equal(credential.ok, true);
+  assert.equal(Date.parse(credential.tokenExpiresAt), end);
+  const input = { ...f.input, token: credential.token };
+  f.beforeTransaction = () => { at = end; };
+  assert.equal((await f.service.redeem(input)).ok, false);
+  assert.equal(at, end);
+  assert.equal((await f.service.redeem(input)).code, "FEATURE_DISABLED");
+  assert.equal((await f.service.wallet()).code, "FEATURE_DISABLED");
+  assert.equal(f.data.receipts.length, 0);
+});
+
 test("pilot shopper wallet and issued-code access exclude an otherwise valid non-pilot merchant", async () => {
   const f = fixture(); Object.assign(f.env, pilotPreviewEnvironment());
   assert.equal((await f.service.wallet()).claims.length, 1);

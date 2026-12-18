@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto";
 import { createCheckoutHttp } from "../lib/retail-rewards/checkout-http.mjs";
 import { readCheckoutPolicy, createClaimSchema, staffRedeemSchema } from "../lib/retail-rewards/checkout-contracts.mjs";
 import { safeCheckoutResult } from "../lib/retail-rewards/checkout-dtos.mjs";
+import { fixture as checkoutFixture, NOW } from "./fixtures/rewards-checkout.mjs";
+import { pilotWindowFixture } from "./fixtures/rewards-pilot-preview.mjs";
 
 const origin = "https://www.ruvanas.com";
 const env = { NODE_ENV: "production", RUVANAS_PUBLIC_URL: origin, ALLOWED_ORIGINS: origin,
@@ -43,6 +45,37 @@ test("checkout requires all exact enabled gates; strict bodies cannot provide id
   assert.ok(staffRedeemSchema.safeParse(redemption).success);
   for (const change of [{ eligibleSpendMinor: 1.5 }, { eligibleSpendMinor: -1 }, { termsConfirmed: false }, { organisationId: "foreign" }, { token: "1234" }])
     assert.equal(staffRedeemSchema.safeParse({ ...redemption, ...change }).success, false);
+});
+
+test("checkout suppresses late wallet, QR and validation responses and preserves an already committed receipt", async t => {
+  const start = +NOW, end = start + 10_000;
+  let at = start;
+  t.mock.method(Date, "now", () => at);
+  const checkout = checkoutFixture();
+  Object.assign(checkout.env, pilotWindowFixture(start, end - start));
+  const credential = await checkout.service.credential("claim-one");
+  const review = await checkout.service.validate({ locationId: "shop-one", token: credential.token });
+  for (const [operation, req, data] of [
+    ["wallet", request(), await checkout.service.wallet()],
+    ["credential", request("/credential", {}), credential],
+    ["validate", request("/validate", { token, locationId: "shop-A" }), review],
+    ["redeem", request("/redeem", { token, locationId: "shop-A", idempotencyKey: randomUUID(),
+      eligibleSpendMinor: 5000, currency: "EUR", termsConfirmed: true }), { ok: true, receipt }]
+  ]) {
+    at = start;
+    assert.ok(safeCheckoutResult(operation, data), operation);
+    const f = fixture({ env: { ...env, ...pilotWindowFixture(start, end - start) } });
+    f.service[operation] = async () => { at = end; return data; };
+    const response = await f.handlers[operation](req, "claim-one");
+    assert.equal(at, end);
+    if (operation === "redeem") {
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), data);
+    } else {
+      assert.equal(response.status, 403, operation);
+      assert.equal((await response.json()).code, "FEATURE_DISABLED");
+    }
+  }
 });
 
 test("disabled checkout returns before any auth, throttle or database adapter", async () => {

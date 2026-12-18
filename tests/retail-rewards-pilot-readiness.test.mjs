@@ -1,3 +1,4 @@
+import { pilotWindowFixture } from "./fixtures/rewards-pilot-preview.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { evaluatePilotReadiness, collectPilotReadiness } from "../lib/retail-rewards/pilot-readiness.mjs";
@@ -50,7 +51,7 @@ test("configured pilot with normal owner can check out without a separate cashie
   assert.equal(safePilotAdminResult("readiness", result)?.ok, true); assert.equal(JSON.stringify(result).includes("shopper-one"), false);
 });
 test("valid private preview is explicitly incompatible; malformed or public-site-only preview fails closed", () => {
-  const f = fixture(); Object.assign(f.env, { RUVANAS_PRIVATE_PREVIEW_ENABLED: "1", RUVANAS_PRIVATE_PREVIEW_ALLOWED_EMAILS: "admin@example.test",
+  const f = fixture(); Object.assign(f.env, { ...pilotWindowFixture(), RUVANAS_PRIVATE_PREVIEW_ENABLED: "1", RUVANAS_PRIVATE_PREVIEW_ALLOWED_EMAILS: "admin@example.test",
     RUVANAS_PRIVATE_PREVIEW_ADMIN_EMAIL: "admin@example.test", RUVANAS_PUBLIC_URL: "https://preview.example.test", RUVANAS_PUBLIC_COMING_SOON_URL: "https://public.example.test/" });
   let result = evaluatePilotReadiness(f); assert.equal(result.configured, true); assert.equal(result.eligibleNow, false); assert.equal(row(result, "environment").code, "PRIVATE_PREVIEW_BLOCKED");
   for (const change of [{ RUVANAS_PRIVATE_PREVIEW_ENABLED: "false" }, { RUVANAS_PRIVATE_PREVIEW_ENABLED: "0", RUVANAS_PRIVATE_PREVIEW_PUBLIC_SITE: "1" }]) {
@@ -66,7 +67,7 @@ test("shopper/auth/checkout gates and secret validity are evaluated without expo
   assert.equal(JSON.stringify(result).includes("short"), false);
 });
 test("preview pilot compatibility requires explicit valid opt-in for this exact organisation", () => {
-  const f = fixture(); Object.assign(f.env, { RUVANAS_PRIVATE_PREVIEW_ENABLED: "1", RUVANAS_PRIVATE_PREVIEW_ALLOWED_EMAILS: "admin@example.test",
+  const f = fixture(); Object.assign(f.env, { ...pilotWindowFixture(), RUVANAS_PRIVATE_PREVIEW_ENABLED: "1", RUVANAS_PRIVATE_PREVIEW_ALLOWED_EMAILS: "admin@example.test",
     RUVANAS_PRIVATE_PREVIEW_ADMIN_EMAIL: "admin@example.test", RUVANAS_PUBLIC_URL: "https://preview.example.test", RUVANAS_PUBLIC_COMING_SOON_URL: "https://public.example.test/",
     RUVANAS_RETAIL_REWARDS_PILOT_PREVIEW_ENABLED: "true" });
   const ready = evaluatePilotReadiness(f); assert.equal(row(ready, "environment").code, "ENVIRONMENT_COMPATIBLE"); assert.equal(ready.eligibleNow, true);

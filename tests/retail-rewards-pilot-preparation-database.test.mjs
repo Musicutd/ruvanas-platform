@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { pilotWindowFixture } from "./fixtures/rewards-pilot-preview.mjs";
 
 const CI_URL = "postgresql://rewards_ci:rewards_ci@127.0.0.1:5432/ruvanas_rewards_ci";
 const requested = process.env.RUVANAS_REWARDS_PILOT_PREPARATION_LOCAL_TEST !== undefined || process.env.RUVANAS_REWARDS_CI_TEST !== undefined;
@@ -139,7 +140,7 @@ async function fixture(db) {
   assert.equal(prepared.ok, true, prepared.code);
   const shopperId = prepared.shopper.id, setup = await db.rewardShopperSetup.findUnique({ where: { shopperId } });
   const { createRewardPilotAdminService } = await import("../lib/retail-rewards/pilot-admin-service.mjs");
-  const fixtureEnv = { RUVANAS_PRIVATE_PREVIEW_ENABLED: "1", RUVANAS_PRIVATE_PREVIEW_ALLOWED_EMAILS: admin.email, RUVANAS_PRIVATE_PREVIEW_ADMIN_EMAIL: admin.email,
+  const fixtureEnv = { ...pilotWindowFixture(), RUVANAS_PRIVATE_PREVIEW_ENABLED: "1", RUVANAS_PRIVATE_PREVIEW_ALLOWED_EMAILS: admin.email, RUVANAS_PRIVATE_PREVIEW_ADMIN_EMAIL: admin.email,
     RUVANAS_PUBLIC_URL: "http://127.0.0.1:3999", RUVANAS_PUBLIC_COMING_SOON_URL: "https://public.example.invalid/", RUVANAS_RETAIL_REWARDS_ENABLED: "true",
     RUVANAS_RETAIL_REWARDS_PILOT_ADMIN_ENABLED: "true", RUVANAS_RETAIL_REWARDS_PILOT_PREVIEW_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true",
     RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED: "true", RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS: JSON.stringify([organisationId]),

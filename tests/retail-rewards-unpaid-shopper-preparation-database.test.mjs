@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { pilotWindowFixture } from "./fixtures/rewards-pilot-preview.mjs";
 import { pathToFileURL } from "node:url";
 import { isIP } from "node:net";
 
@@ -350,7 +351,7 @@ test("PostgreSQL16 unpaid shopper preparation is isolated, atomic and inert with
     });
     await t.test("only an explicitly enabled synthetic rehearsal admits the new shopper to Checkout, never coupons", async () => {
       // Injected fixture object only: the process and hosted settings stay off.
-      const enabled = { ...f.env, RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true",
+      const enabled = { ...pilotWindowFixture(), ...f.env, RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true",
         RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_PAYMENT_LEDGER_ENABLED: "true",
         RUVANAS_RETAIL_REWARDS_STRIPE_BILLING_TEST_ENABLED: "true", RUVANAS_RETAIL_REWARDS_CHECKOUT_ADMISSION_TEST_ENABLED: "true",
         RUVANAS_RETAIL_REWARDS_PILOT_ADMIN_ENABLED: "true", RUVANAS_RETAIL_REWARDS_PILOT_PREVIEW_ENABLED: "true",
@@ -391,7 +392,7 @@ test("PostgreSQL16 unpaid shopper preparation is isolated, atomic and inert with
       assert.equal(newShopper.ok, true, newShopper.code);
       let invitation = await prep.issueInvitation({ organisationId, shopperId: newShopper.shopper.id, confirmIssue: true });
       assert.equal(invitation.ok, true, invitation.code);
-      const enabled = { ...g.env, RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true",
+      const enabled = { ...pilotWindowFixture(), ...g.env, RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true",
         RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_PAYMENT_LEDGER_ENABLED: "true",
         RUVANAS_RETAIL_REWARDS_STRIPE_BILLING_TEST_ENABLED: "true", RUVANAS_RETAIL_REWARDS_CHECKOUT_ADMISSION_TEST_ENABLED: "true",
         RUVANAS_RETAIL_REWARDS_PILOT_ADMIN_ENABLED: "true", RUVANAS_RETAIL_REWARDS_PILOT_PREVIEW_ENABLED: "true",

@@ -8,6 +8,7 @@ import { isPrivatePreviewSubscriberTestingSession } from "@/lib/private-preview-
 import { retailTestPlayerBootstrapRequest, retailTestPlayerDeviceRequest } from "@/lib/retail-test-player-request.mjs";
 import { hashPlayerToken } from "@/lib/player-tokens.mjs";
 import { readPilotPreviewPolicy } from "@/lib/retail-rewards/pilot-preview-policy.mjs";
+import { readRewardsFeaturePolicy } from "@/lib/retail-rewards/feature-policy.mjs";
 import { pilotPreviewRoute } from "@/lib/retail-rewards/pilot-preview-routes.mjs";
 import { pilotPreviewBusinessIdentity } from "@/lib/retail-rewards/pilot-preview-business.mjs";
 import { pilotPreviewAdminIdentity } from "@/lib/retail-rewards/pilot-preview-admin.mjs";
@@ -17,6 +18,8 @@ import { shopperCheckoutAdmissionRoute } from "@/lib/retail-rewards/shopper-chec
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const LEGACY_MATCHER = (path) => path === "/" || path === "/api" || path.startsWith("/api/");
+// Denial only. Access still requires an exact route in pilotPreviewRoute.
+const PILOT_PATH = /^\/(?:rewards|api\/rewards|api\/retail-rewards|dashboard\/retail\/rewards|(?:api\/)?admin\/retail-rewards\/pilot)(?:\/|$)/;
 const PREVIEW_ASSET_PREFIXES = ["/_next/", "/assets/", "/fonts/", "/images/", "/static/"];
 
 function previewResponse(response, requestId) {
@@ -217,16 +220,32 @@ export async function middleware(request) {
     const recoveryAllowed = Boolean(recoveryPolicy.enabled && recoveryRoute);
     const pilotPolicy = readPilotPreviewPolicy(process.env);
     const classifiedPilotRoute = pilotPreviewRoute(request.nextUrl.pathname, request.method, request.headers.has("next-action"));
+    // At cutoff even an existing owner cookie must not fall through to
+    // ordinary preview access. The disabled logout handler only clears the
+    // shopper cookie and still enforces the request origin.
+    const invalidRewards = !readRewardsFeaturePolicy(process.env).valid;
+    const clearShopper = invalidRewards && classifiedPilotRoute === "BOOTSTRAP" &&
+      request.nextUrl.pathname === "/api/rewards/auth/logout";
+    if (invalidRewards && !clearShopper) {
+      let path = request.nextUrl.pathname;
+      try { path = decodeURIComponent(path); } catch { /* Match the original prefix. */ }
+      if (PILOT_PATH.test(path)) {
+        return previewResponse(new NextResponse(null, { status: path.startsWith("/api/") ? 403 : 404 }), requestId);
+      }
+    }
     // A preview owner's normal back-office access must not bypass the separate
     // pilot gates. The route's server guard independently repeats this check.
     if (classifiedPilotRoute === "ADMIN" && !pilotPolicy.enabled) {
       return previewResponse(new NextResponse(null, { status: 404 }), requestId);
     }
     const pilotRoute = pilotPolicy.enabled ? classifiedPilotRoute : null;
-    let rewardsPilotAllowed = false;
+    let rewardsPilotAllowed = clearShopper;
     if (pilotRoute) {
       try { rewardsPilotAllowed = await rewardsPilotAdmission(request, pilotRoute); }
       catch { return previewResponse(NextResponse.json({ error: "Pilot sign-in is unavailable." }, { status: 503 }), requestId); }
+      if (pilotRoute !== "ASSET" && !readPilotPreviewPolicy(process.env).enabled) {
+        return previewResponse(new NextResponse(null, { status: request.nextUrl.pathname.startsWith("/api/") ? 403 : 404 }), requestId);
+      }
       if (!rewardsPilotAllowed) {
         if (["GET", "HEAD"].includes(request.method) && !request.nextUrl.pathname.startsWith("/api/")) {
           return previewResponse(NextResponse.redirect(new URL(pilotRoute === "SHOPPER" ? "/rewards/sign-in" : "/rewards/pilot-sign-in", preview.previewOrigin)), requestId);
