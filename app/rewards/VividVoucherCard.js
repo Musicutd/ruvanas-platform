@@ -30,7 +30,7 @@ export function voucherAccessibleName(card) {
     ? card.accessibleName : card.shopName || "Ruvanas";
 }
 
-export default function VividVoucherCard({ card, saved = false, onSave, onRedeem, onCopy, previewOnly = false, compact = false }) {
+export default function VividVoucherCard({ card, saved = false, onSave, onRedeem, onCopy, qrTestOnly = false, previewOnly = false, compact = false }) {
   const [flipped, setFlipped] = useState(false), [notice, setNotice] = useState("");
   const [time, setTime] = useState(() => Date.now());
   const front = useRef(null), back = useRef(null), alive = useRef(true), toastTimer = useRef(null);
@@ -79,14 +79,14 @@ export default function VividVoucherCard({ card, saved = false, onSave, onRedeem
       <section className={`${styles.face} ${styles.back}`} data-voucher-face="back" aria-hidden={!flipped}>
         <div className={styles.stripe}><span>RUVANAS · {previewOnly ? "DEMO PASS" : "REWARDS PASS"}</span><button ref={back} type="button" onClick={() => flip(false)} tabIndex={flipped ? 0 : -1} aria-label={`Back to ${accessibleName} voucher`}><Icon name="flip" width="13" height="13" />Flip back</button></div>
         <div className={styles.backContent}>
-          {qr ? <svg className={styles.qr} viewBox={`0 0 ${qr.size} ${qr.size}`} role="img" aria-label={previewOnly ? "Sample voucher QR code" : "Private checkout QR code"} shapeRendering="crispEdges"><rect width={qr.size} height={qr.size} fill="white" /><path d={qr.path} fill="#101727" /></svg> : <span className={styles.qrPlaceholder}><Icon name="bookmark" width="28" height="28" /><span>Prepare at checkout</span></span>}
+          {qr ? <svg className={styles.qr} viewBox={`0 0 ${qr.size} ${qr.size}`} role="img" aria-label={previewOnly ? "Sample voucher QR code" : "Private checkout QR code"} shapeRendering="crispEdges"><rect width={qr.size} height={qr.size} fill="white" /><path d={qr.path} fill="#101727" /></svg> : <span className={styles.qrPlaceholder}><Icon name="bookmark" width="28" height="28" /><span>{qrTestOnly ? "QR test" : "Prepare at checkout"}</span></span>}
           <div className={styles.backCopy}>
             <span className={styles.codeLabel} aria-live={flipped ? "polite" : "off"}>{previewOnly ? "Demo code" : code ? "Checkout code" : remaining}</span>
-            {code ? <div className={styles.codeRow}><code>{code}</code><button type="button" onClick={copy} tabIndex={flipped ? 0 : -1} aria-label={`Copy ${accessibleName} code`}><Icon name="copy" width="12" height="12" />Copy</button></div> : <strong className={styles.prepareCode}>Your code is prepared when you redeem.</strong>}
+            {code ? <div className={styles.codeRow}><code>{code}</code><button type="button" onClick={copy} tabIndex={flipped ? 0 : -1} aria-label={`Copy ${accessibleName} code`}><Icon name="copy" width="12" height="12" />Copy</button></div> : <strong className={styles.prepareCode}>{qrTestOnly ? "Test a QR without using this voucher." : "Your code is prepared when you redeem."}</strong>}
             <p>{card.terms || "View the full terms before you redeem."}</p>
           </div>
         </div>
-        <div className={styles.actions}><button type="button" tabIndex={flipped ? 0 : -1} onClick={() => onSave?.(card)} disabled={!onSave} aria-pressed={saved} aria-label={saved ? `Remove ${accessibleName} from wallet` : `Save ${accessibleName} to wallet`}><Icon name={saved ? "check" : "bookmark"} width="14" height="14" />{saved ? "Saved to Wallet" : "Save to Wallet"}</button><button type="button" tabIndex={flipped ? 0 : -1} className={styles.redeem} onClick={() => onRedeem?.(card)} disabled={!onRedeem || unavailable} aria-label={`Redeem ${accessibleName} voucher`}><Icon name="contactless" width="14" height="14" />{unavailable ? "No uses left" : "Redeem Now"}</button></div>
+        <div className={styles.actions}><button type="button" tabIndex={flipped ? 0 : -1} onClick={() => onSave?.(card)} disabled={!onSave} aria-pressed={saved} aria-label={saved ? `Remove ${accessibleName} from wallet` : `Save ${accessibleName} to wallet`}><Icon name={saved ? "check" : "bookmark"} width="14" height="14" />{saved ? "Saved to Wallet" : "Save to Wallet"}</button><button type="button" tabIndex={flipped ? 0 : -1} className={styles.redeem} onClick={() => onRedeem?.(card)} disabled={!onRedeem || unavailable} aria-label={qrTestOnly ? `Test QR for ${accessibleName}` : `Redeem ${accessibleName} voucher`}><Icon name="contactless" width="14" height="14" />{unavailable ? "No uses left" : qrTestOnly ? "Test QR" : "Redeem Now"}</button></div>
       </section>
     </div>
     {notice && <div className={styles.toast} role="status">{notice}</div>}

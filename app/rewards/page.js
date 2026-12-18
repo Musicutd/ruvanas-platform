@@ -20,5 +20,6 @@ export default async function ShopperRewardsPage() {
     {result.code === "RATE_LIMITED" && <p>Please wait a minute before refreshing this page.</p>}
     {authEnabled && <p><a href="/rewards/sign-in">Sign in with private shopper access</a></p>}
   </main>;
-  return <ConnectedShopperDashboard initialData={JSON.parse(JSON.stringify(result))} enableSignOut={authEnabled} enableClaims={readCheckoutPolicy(process.env).enabled} enableBilling={readShopperStripeBillingPolicy(process.env).enabled} />;
+  const checkout = readCheckoutPolicy(process.env);
+  return <ConnectedShopperDashboard initialData={JSON.parse(JSON.stringify(result))} enableSignOut={authEnabled} enableClaims={checkout.enabled} qrTestOnly={checkout.qrTestOnly === true} enableBilling={readShopperStripeBillingPolicy(process.env).enabled} />;
 }

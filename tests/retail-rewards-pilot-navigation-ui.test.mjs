@@ -11,6 +11,13 @@ import * as offerUi from "../lib/retail-rewards/offer-ui.mjs";
 import * as shopperAuthContracts from "../lib/retail-rewards/shopper-auth-contracts.mjs";
 import * as rewardContracts from "../lib/retail-rewards/contracts.mjs";
 import * as pilotLoginUi from "../lib/retail-rewards/pilot-login-ui.mjs";
+import * as checkoutContracts from "../lib/retail-rewards/checkout-contracts.mjs";
+import * as checkoutUi from "../lib/retail-rewards/checkout-ui.mjs";
+import * as checkoutQr from "../lib/retail-rewards/checkout-qr.mjs";
+import * as scanner from "../lib/retail-rewards/checkout-scanner.mjs";
+import * as qrTestUi from "../lib/retail-rewards/qr-test-ui.mjs";
+import * as shopperUi from "../lib/retail-rewards/shopper-ui.mjs";
+import * as reversalUi from "../lib/retail-rewards/reversal-ui.mjs";
 
 const require = createRequire(import.meta.url);
 const React = require("react");
@@ -19,8 +26,10 @@ const babel = require("next/dist/compiled/babel/core");
 const h = React.createElement;
 const styles = { __esModule: true, default: new Proxy({}, { get: (_, key) => String(key) }) };
 const compiled = new Map();
+const staffShops = { ok: true, page: 1, hasMore: false, locations: [{ id: "shop-one", name: "Assigned shop" }] };
+const cashierRoute = "app/dashboard/retail/rewards/redeem/";
 
-function loadUi(file, { env = pilotPreviewEnvironment(), checkout = false } = {}) {
+function loadUi(file, { env = pilotPreviewEnvironment(), checkout = false, loadStaff = async () => staffShops } = {}) {
   if (!compiled.has(file)) {
     // Resolve the page's lazy server modules through this harness's strict
     // dependency map; never import a real database or authorization service.
@@ -34,11 +43,19 @@ function loadUi(file, { env = pilotPreviewEnvironment(), checkout = false } = {}
   const module = { exports: {} };
   const forbidden = () => { throw new Error("UNEXPECTED_UI_SIDE_EFFECT"); };
   const mocks = {
-    "next/navigation": { notFound: forbidden },
+    "next/navigation": { notFound: () => { throw new Error("NOT_FOUND"); } },
     "@/lib/retail-rewards/feature-policy.mjs": featurePolicy,
     "@/lib/retail-rewards/pilot-preview-policy.mjs": pilotPreviewPolicy,
-    "@/lib/retail-rewards/checkout-contracts.mjs": { readCheckoutPolicy: () => ({ enabled: checkout }) },
-    "@/lib/retail-rewards/checkout-server": { loadStaffCheckoutPage: async () => ({ ok: true, locations: [{ id: "shop-one" }] }) },
+    "@/lib/retail-rewards/checkout-contracts.mjs": checkoutContracts,
+    "@/lib/retail-rewards/checkout-server": { loadStaffCheckoutPage: loadStaff },
+    "@/lib/retail-rewards/checkout-ui.mjs": checkoutUi,
+    "@/lib/retail-rewards/checkout-qr.mjs": checkoutQr,
+    "@/lib/retail-rewards/checkout-scanner.mjs": scanner,
+    "@/lib/retail-rewards/qr-test-ui.mjs": qrTestUi,
+    "@/lib/retail-rewards/shopper-ui.mjs": shopperUi,
+    "@/lib/retail-rewards/reversal-ui.mjs": reversalUi,
+    "./checkout.module.css": styles,
+    "./qr-test.module.css": styles,
     "@/lib/retail-rewards/reversal-contracts.mjs": { readReversalPolicy: () => ({ enabled: false }) },
     "@/lib/retail-rewards/reports-contracts.mjs": { readReportsPolicy: () => ({ enabled: false }) },
     "@/lib/retail-rewards/campaign-review-contracts.mjs": { readCampaignReviewPolicy: () => ({ enabled: false }) },
@@ -57,10 +74,14 @@ function loadUi(file, { env = pilotPreviewEnvironment(), checkout = false } = {}
     "../shopper-auth.module.css": styles
   };
   vm.runInNewContext(compiled.get(file), {
-    module, exports: module.exports, process: { env: { NODE_ENV: "test", ...env } },
+    module, exports: module.exports, process: { env: { NODE_ENV: "test",
+      ...(checkout && { RUVANAS_RETAIL_REWARDS_CHECKOUT_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true" }), ...env } },
     fetch: forbidden, console,
     require(name) {
       if (Object.hasOwn(mocks, name)) return mocks[name];
+      if (file === cashierRoute + "page.js" && ["./QrTestCheckout", "./CheckoutClient"].includes(name)) {
+        return loadUi(cashierRoute + name.slice(2) + ".js", { env, checkout, loadStaff });
+      }
       if (name === "react" || name === "react/jsx-runtime" || name === "react/jsx-dev-runtime") return require(name);
       if (name.startsWith("@babel/runtime/")) return require(`next/dist/compiled/${name}`);
       throw new Error(`UNEXPECTED_UI_DEPENDENCY:${name}`);
@@ -77,6 +98,52 @@ test("pilot denied offer management keeps cashier and fallback navigation within
     assert.doesNotMatch(html, /href="\/dashboard\/retail"/);
     assert.equal(html.includes('href="/dashboard/retail/rewards/redeem"'), checkout);
     assert.equal(html.includes("Open checkout to validate coupons at your assigned shops."), checkout);
+  }
+});
+
+const qrEnv = () => ({ ...pilotPreviewEnvironment(), RUVANAS_RETAIL_REWARDS_QR_TEST_ONLY_ENABLED: "true" });
+const testShops = { ...staffShops, qrTestOnly: true };
+
+test("cashier-only navigation offers the private QR test only for an assigned shop", async () => {
+  for (const result of [testShops, { ...testShops, locations: [] }, { ok: false, code: "FORBIDDEN" }]) {
+    const Page = loadUi("app/dashboard/retail/rewards/page.js", { checkout: true, env: qrEnv(), loadStaff: async () => result });
+    const html = renderToStaticMarkup(await Page());
+    assert.equal(html.includes('href="/dashboard/retail/rewards/redeem">Open QR test</a>'), result === testShops);
+    assert.equal(html.includes("Redemption is disabled."), result === testShops);
+    assert.match(html, /href="\/rewards\/pilot-sign-in"/);
+    assert.doesNotMatch(html, /Open shop coupon checkout|Correct a redemption|Manage staff access/);
+  }
+});
+
+test("cashier route renders the actual validation-only client and keeps ordinary checkout separate", async () => {
+  const Test = loadUi(cashierRoute + "page.js", { checkout: true, env: qrEnv(), loadStaff: async () => testShops });
+  const html = renderToStaticMarkup(await Test());
+  assert.match(html, /Test only · Redemption disabled/);
+  assert.match(html, /Assigned shop/);
+  assert.match(html, /Scan first QR/);
+  assert.doesNotMatch(html, /Redeem a coupon|Review coupon|Confirm redemption|Qualifying purchase amount/);
+  const Normal = loadUi(cashierRoute + "page.js", { checkout: true });
+  const normal = renderToStaticMarkup(await Normal());
+  assert.match(normal, /Redeem a coupon/);
+  assert.doesNotMatch(normal, /QR replacement test|Scan first QR/);
+});
+
+test("QR test route cannot offer a sale or a scan on denial or missing test-mode confirmation", async () => {
+  for (const result of [staffShops, { ...staffShops, qrTestOnly: false }, { ok: false, code: "UNAUTHENTICATED" },
+    { ok: false, code: "FORBIDDEN" }, { ok: false, code: "UNAVAILABLE" }]) {
+    const Page = loadUi(cashierRoute + "page.js", { checkout: true, env: qrEnv(), loadStaff: async () => result });
+    const html = renderToStaticMarkup(await Page());
+    assert.match(html, /QR test unavailable/);
+    assert.doesNotMatch(html, /<form|<input|<select|<video|Scan first QR|Assigned shop|Redeem a coupon/);
+  }
+});
+
+test("closed and invalid QR test windows stop the route before loading cashier data", async () => {
+  for (const patch of [{ RUVANAS_RETAIL_REWARDS_ENABLED: "false" }, { RUVANAS_RETAIL_REWARDS_PILOT_EXPIRES_AT: undefined },
+    { RUVANAS_RETAIL_REWARDS_QR_TEST_ONLY_ENABLED: "TRUE" }]) {
+    const Page = loadUi(cashierRoute + "page.js", { checkout: true, env: { ...qrEnv(), ...patch },
+      loadStaff: async () => assert.fail("Closed route attempted to load staff data") });
+    await assert.rejects(Page(), /NOT_FOUND/);
   }
 });
 

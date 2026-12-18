@@ -6,8 +6,9 @@ export const dynamic = "force-dynamic";
 export const metadata = { title: "Your coupons · Ruvanas Rewards", robots: { index: false, follow: false } };
 
 export default async function ShopperWalletPage() {
-  if (!readCheckoutPolicy(process.env).enabled) notFound();
+  const checkout = readCheckoutPolicy(process.env);
+  if (!checkout.enabled) notFound();
   const { loadShopperWalletPage } = await import("@/lib/retail-rewards/checkout-server");
   const result = await loadShopperWalletPage();
-  return <ShopperClaimsClient initialData={JSON.parse(JSON.stringify(result))} />;
+  return <ShopperClaimsClient qrTestOnly={checkout.qrTestOnly === true} initialData={JSON.parse(JSON.stringify(result))} />;
 }

@@ -79,9 +79,11 @@ const require = createRequire(import.meta.url), React = require("react"), babel 
 const claimsCode = babel.transformSync(readFileSync(new URL("../app/rewards/ShopperClaimsClient.js", import.meta.url), "utf8"), {
   filename: "ShopperClaimsClient.js", babelrc: false, configFile: false, envName: "test", presets: [require.resolve("next/babel")]
 }).code;
-function mountIssuedWallet(transport) {
+function mountIssuedWallet(transport, { qrTestOnly = false, offer = null, schedule = setTimeout } = {}) {
   const fixture = createShopperMobilePreview({ clock: () => new Date("2031-04-16T07:30:00Z"), delayMs: 0 }); fixture.loadSampleWallet();
   const initialData = fixture.initialWallet(), cells = [], effects = []; let cursor = 0, tree;
+  if (qrTestOnly) initialData.qrTestOnly = true;
+  const document = new EventTarget(), window = new EventTarget();
   const hooks = { ...React,
     useState(initial) { const i = cursor++; if (!(i in cells)) cells[i] = typeof initial === "function" ? initial() : initial; return [cells[i], value => { cells[i] = typeof value === "function" ? value(cells[i]) : value; }]; },
     useRef(value) { const i = cursor++; if (!(i in cells)) cells[i] = { current: value }; return cells[i]; },
@@ -93,12 +95,27 @@ function mountIssuedWallet(transport) {
     "@/lib/retail-rewards/checkout-qr.mjs": { renderCheckoutQr() {} }, "./ShopperChrome": { ShopperHeader: () => null, ShopperNav: () => null },
     "./shopper-claims.module.css": css, "./shopper-discovery.module.css": css };
   const module = { exports: {} };
-  vm.runInNewContext(claimsCode, { module, exports: module.exports, AbortController, setTimeout, clearTimeout,
+  vm.runInNewContext(claimsCode, { module, exports: module.exports, document, window, AbortController, setTimeout: schedule, clearTimeout,
+    crypto: { randomUUID: () => "123e4567-e89b-42d3-a456-426614174000" },
     require(name) { if (Object.hasOwn(mocks, name)) return mocks[name]; if (name.startsWith("react/jsx-")) return require(name); if (name.startsWith("@babel/runtime/")) return require(`next/dist/compiled/${name}`); throw new Error(`Unexpected dependency ${name}`); } });
-  const render = () => { cursor = 0; tree = module.exports.default({ initialData, transport }); while (effects.length) effects.shift()(); };
-  const nodes = () => { const found = []; function visit(value) { if (Array.isArray(value)) return value.forEach(visit); if (!value || typeof value !== "object") return; found.push(value); visit(value.props?.children); } visit(tree); return found; };
+  const render = () => {
+    cursor = 0;
+    tree = offer ? module.exports.ClaimOfferAction({ offer, shopSlug: "urban-edit", qrTestOnly, transport })
+      : module.exports.default({ initialData, transport });
+    while (effects.length) effects.shift()();
+  };
+  const nodes = (root = tree) => { const found = []; function visit(value) { if (Array.isArray(value)) return value.forEach(visit); if (!value || typeof value !== "object") return; found.push(value); visit(value.props?.children); } visit(root); return found; };
   render(); render();
-  return { initialData, render, unmount() { for (const cell of cells) cell?.cleanup?.(); },
+  return { initialData, render, document, unmount() { for (const cell of cells) cell?.cleanup?.(); },
+    getCoupon: () => nodes().find(node => node.type === "button" && node.props.children === "Get test coupon"),
+    detail() {
+      render();
+      const child = this.issued();
+      if (!child) return [];
+      const detail = child.type(child.props);
+      while (effects.length) effects.shift()();
+      return nodes(detail);
+    },
     cards: () => nodes().filter(node => node.type?.name === "WalletClaimCard"),
     issued: () => nodes().find(node => node.type?.name === "IssuedClaim"),
     back: () => nodes().find(node => node.type === "button" && node.props.children === "← Back to my vouchers"),
@@ -178,4 +195,122 @@ test("temporary issued-wallet outages do not permanently invalidate access", asy
   await h.refresh().props.onClick(); h.render(); assert.equal(h.refresh().props.disabled, false);
   unavailable = false; await h.refresh().props.onClick(); h.render();
   assert.equal(h.cards().length, 6); assert.equal(h.signIn(), undefined);
+});
+
+// Drive the actual wallet and issued-coupon handlers. These are synthetic
+// credentials only. The scanner/decoder tests exercise QR pixels separately.
+function qrWallet(t, next, qrTestOnly = true, schedule) {
+  const paths = [];
+  const wallet = mountIssuedWallet(async (path, options) => {
+    assert.equal(options.headers["X-Ruvanas-QR-Test"], qrTestOnly ? "1" : undefined);
+    paths.push(path);
+    const body = { ok: true, claim: wallet.initialData.claims[0], token: (paths.length === 1 ? "a" : "b").repeat(64),
+      tokenExpiresAt: new Date(Date.now() + 60_000).toISOString(), ...(qrTestOnly && { qrTestOnly: true }) };
+    return next?.(paths.length, body, options) ?? body;
+  }, { qrTestOnly, schedule });
+  t.after(() => wallet.unmount());
+  wallet.open(); wallet.detail();
+  return { wallet, paths,
+    button: text => wallet.detail().find(n => n.type === "button" && n.props.children === text),
+    current: () => wallet.detail().find(n => n.type?.name === "CheckoutQr")?.props.token,
+    heading: () => wallet.detail().find(n => n.type === "h4")?.props.children };
+}
+
+test("the shopper offer opens a test coupon only for a matching checkout mode", async t => {
+  for (const qrTestOnly of [true, false]) {
+    const calls = [];
+    const action = mountIssuedWallet(async (path, options) => {
+      assert.equal(options.headers["X-Ruvanas-QR-Test"], "1");
+      calls.push([path, options.method]);
+      return { ok: true, qrTestOnly, claim: action.initialData.claims[0] };
+    }, { offer: { slug: "urban-edit-ten", revision: 1 }, qrTestOnly: true });
+    t.after(() => action.unmount());
+    await action.getCoupon().props.onClick(); action.render();
+    assert.deepEqual(calls, [["/api/rewards/claims", "POST"]]);
+    if (qrTestOnly) assert.equal(action.issued().props.qrTestOnly, true);
+    else assert.equal(action.issued(), undefined);
+  }
+});
+
+test("shopper QR check rotates once, hides checkout actions and leaves voucher usage untouched", async t => {
+  const h = qrWallet(t), before = structuredClone(h.wallet.issued().props.claim.usage);
+  assert.equal(h.button("Show checkout code"), undefined);
+  await h.button("Show first QR").props.onClick();
+  assert.equal(h.heading(), "First QR ready");
+  assert.equal(h.current(), "a".repeat(64));
+  const rotate = h.button("Get a fresh code").props.onClick;
+  await Promise.all([rotate(), rotate()]);
+  assert.equal(h.heading(), "Replacement QR ready");
+  assert.equal(h.current(), "b".repeat(64));
+  assert.equal(h.button("Get a fresh code"), undefined);
+  assert.deepEqual(h.paths, Array(2).fill(`/api/rewards/claims/${h.wallet.initialData.claims[0].id}/credential`));
+  assert.deepEqual(h.wallet.issued().props.claim.usage, before);
+  assert.equal(h.wallet.issued().props.claim.receipt, null);
+  h.button("Hide code").props.onClick();
+  assert.equal(h.current(), undefined);
+  assert.ok(h.button("Show first QR"));
+});
+
+for (const [label, change] of [
+  ["the same code", { token: "a".repeat(64) }],
+  ["a normal checkout response", { qrTestOnly: false }],
+  ["an expired code", { tokenExpiresAt: "2001-01-01T00:00:00.000Z" }]
+]) {
+  test(`shopper QR check never labels ${label} as a replacement`, async t => {
+    const h = qrWallet(t, (n, body) => n === 2 ? { ...body, ...change } : body);
+    await h.button("Show first QR").props.onClick();
+    await h.button("Get a fresh code").props.onClick();
+    assert.equal(h.current(), undefined);
+    assert.notEqual(h.heading(), "Replacement QR ready");
+    assert.ok(h.wallet.detail().some(n => n.props.role === "alert"));
+  });
+}
+
+test("hiding the shopper screen discards the original code and a late replacement", async t => {
+  let release, signal;
+  const h = qrWallet(t, (n, body, options) => n === 1 ? body : new Promise(resolve => {
+    signal = options.signal; release = () => resolve(body);
+  }));
+  await h.button("Show first QR").props.onClick();
+  const rotate = h.button("Get a fresh code").props.onClick();
+  assert.equal(h.current(), undefined);
+  const { document } = h.wallet;
+  document.hidden = true; document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(signal.aborted, true);
+  document.hidden = false; release(); await rotate;
+  assert.equal(h.current(), undefined);
+  assert.ok(h.button("Show first QR"));
+});
+
+test("session loss during QR replacement clears the entire issued wallet", async t => {
+  const h = qrWallet(t, (n, body) => n === 1 ? body : new Response(null, { status: 403 }));
+  await h.button("Show first QR").props.onClick();
+  await h.button("Get a fresh code").props.onClick();
+  assert.equal(h.current(), undefined);
+  assert.equal(h.wallet.issued(), undefined);
+  assert.equal(h.wallet.cards().length, 0);
+  assert.ok(h.wallet.signIn());
+});
+
+test("a replacement is removed on its expiry timer", async t => {
+  let expire;
+  const h = qrWallet(t, undefined, true, (fn, delay) => {
+    if (delay > 15_000) expire = fn;
+    else return setTimeout(fn, delay);
+  });
+  await h.button("Show first QR").props.onClick();
+  await h.button("Get a fresh code").props.onClick();
+  assert.equal(h.heading(), "Replacement QR ready");
+  expire();
+  assert.equal(h.current(), undefined);
+  assert.ok(h.button("Show first QR"));
+});
+
+test("ordinary shoppers keep normal checkout with no test controls", async t => {
+  const h = qrWallet(t, undefined, false);
+  assert.equal(h.button("Show first QR"), undefined);
+  await h.button("Show checkout code").props.onClick();
+  assert.ok(h.button("Copy code"));
+  assert.ok(h.button("Get a fresh code"));
+  assert.equal(h.heading(), "Show this at the shop");
 });
