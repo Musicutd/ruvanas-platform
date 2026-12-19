@@ -534,35 +534,121 @@ test("RR-03c lifetime-only next-day limit with fresh shopper access", {
   } finally { await db.$disconnect(); }
 });
 
+async function privateCheckoutFixture(t, db, clock, flags) {
+  const { pilotPreviewEnvironment } = await import("./fixtures/rewards-pilot-preview.mjs");
+  const { requireRewardShopperAccess } = await import("../lib/retail-rewards/shopper-access.mjs");
+  const { createShopperSavingsService } = await import("../lib/retail-rewards/shopper-savings-service.mjs");
+  const f = await fixture(db, { freeShop: true, monthlyRedemptions: 1, offerTerms: {
+    usage: "SINGLE_USE", totalLimit: 1, perShopperLimit: 1, perShopperDailyLimit: 1
+  } });
+  const organisationId = f.organisation.id, locationId = f.location.id, shopperId = f.shopper.shopper.id;
+  await db.rewardPilotShopperEnrollment.create({ data: { organisationId, shopperId, createdByUserId: f.user.id } });
+  const user = await db.user.create({ data: { role: "VIEWER", email: `${randomUUID()}@example.invalid`, passwordHash: "synthetic-only" } });
+  const member = await db.organisationMember.create({ data: { role: "VIEWER", organisationId, userId: user.id } });
+  const session = await db.session.create({ data: { userId: user.id, activeOrganisationId: organisationId,
+    tokenHash: randomBytes(32).toString("hex"), authMethod: "PASSWORD", expiresAt: END } });
+  await db.rewardStaffGrant.create({ data: { organisationId, organisationMemberId: member.id, scope: "LOCATIONS",
+    locationId, capabilities: ["REDEEM"], startsAt: NOW, expiresAt: END } });
+  t.mock.method(Date, "now", () => +clock());
+  const pilot = { ...ENV, ...pilotPreviewEnvironment([organisationId]) };
+  const env = { ...pilot, ...flags };
+  const loadShopper = tx => requireRewardShopperAccess({ db: tx, env, token: f.shopper.token, clock });
+  const cashier = { ...f, user, member, session };
+  const testMode = await serviceFor(db, cashier, f.shopper, clock, { env, loadShopper });
+  const savings = createShopperSavingsService({ db, env, clock, loadShopper });
+  return { f, organisationId, locationId, pilot, env, cashier, testMode, savings, loadShopper };
+}
+
+test("RR-03c review-only claim rolls back on a mode switch and retries once under the original policy", {
+  skip: !requested && "Requires an owned disposable RR-03c cluster or dedicated checkout CI PostgreSQL."
+}, async t => {
+  const { db } = await openCheckoutDatabase(process.env);
+  try {
+    const { createCheckoutHttp } = await import("../lib/retail-rewards/checkout-http.mjs");
+    const flag = "RUVANAS_RETAIL_REWARDS_CHECKOUT_REVIEW_ONLY_ENABLED";
+    const clock = () => NOW;
+    const { f, env, loadShopper, testMode } = await privateCheckoutFixture(t, db, clock, { [flag]: "true" });
+    const where = { shopperId: f.shopper.shopper.id };
+    const service = await serviceFor(db, f, f.shopper, clock, { env, loadShopper: async tx => {
+      const access = await loadShopper(tx);
+      // Switch only once the pending claim and its retry key exist inside the transaction.
+      if (tx !== db && await tx.rewardClaimRequest.count({ where })) env[flag] = "false";
+      return access;
+    } });
+    const origin = env.RUVANAS_PUBLIC_URL, body = JSON.stringify(claimInput(f));
+    const request = () => new Request(origin + "/api/rewards/claims", { method: "POST",
+      headers: { origin, "Content-Type": "application/json", "X-Ruvanas-Review-Only": "1" }, body });
+    const post = instance => createCheckoutHttp({ env, authorizeShopper: () => loadShopper(db),
+      rateLimit: async () => ({ allowed: true }), loadService: async () => instance }).claim(request());
+    const response = await post(service);
+    assert.equal(env[flag], "false");
+    assert.equal(response.ok, false);
+    assert.equal(await db.rewardClaimRequest.count({ where }), 0);
+    assert.equal(await db.rewardClaim.count({ where }), 0);
+    env[flag] = "true";
+    const first = ok(await (await post(testMode)).json());
+    assert.equal(first.reviewOnly, true);
+    assert.equal(ok(await (await post(testMode)).json()).claim.id, first.claim.id);
+    assert.equal(await db.rewardClaimRequest.count({ where }), 1);
+    assert.equal(await db.rewardClaim.count({ where }), 1);
+    assert.equal(await db.rewardRedemption.count({ where }), 0);
+  } finally { await db.$disconnect(); }
+});
+
+test("RR-03c review-only checkout rejects a revoked cashier on the same valid code without spending a use", {
+  skip: !requested && "Requires an owned disposable RR-03c cluster or dedicated checkout CI PostgreSQL."
+}, async t => {
+  const { db } = await openCheckoutDatabase(process.env);
+  try {
+    const { createRewardStaffAdminService } = await import("../lib/retail-rewards/staff-admin-service.mjs");
+    let at = +NOW;
+    const clock = () => new Date(at);
+    const { f, organisationId, locationId, pilot, env, cashier, testMode, savings } = await privateCheckoutFixture(t, db, clock, {
+      RUVANAS_RETAIL_REWARDS_CHECKOUT_REVIEW_ONLY_ENABLED: "true", RUVANAS_RETAIL_REWARDS_STAFF_ADMIN_ENABLED: "true"
+    });
+    const before = ok(await savings.inspect()).currencies;
+    const { claim, code } = await issued(testMode, f);
+    const scan = { locationId, token: code.token };
+    const review = ok(await testMode.validate(scan)).review;
+    assert.equal(review.offerTitle, f.terms.title);
+    assert.equal(review.tokenExpiresAt, code.tokenExpiresAt);
+    const confirmation = redeemInput(f, code, { eligibleSpendMinor: 6000 });
+    denied(await testMode.redeem(confirmation), "FEATURE_DISABLED");
+
+    // A regular checkout instance must reject a review code even before the cashier loses permission.
+    const normal = await serviceFor(db, cashier, f.shopper, clock, { env: pilot });
+    denied(await normal.validate(scan), "CLAIM_UNAVAILABLE");
+    denied(await normal.redeem(confirmation), "CLAIM_UNAVAILABLE");
+
+    at += 1000;
+    const staff = createRewardStaffAdminService({ db, env, clock, loadContext: freshContext(db, f) });
+    const member = ok(await staff.overview()).members.find(row => row.id === cashier.member.id);
+    assert.equal(ok(await staff.revoke({ memberId: member.id, expectedVersion: member.version, confirm: true })).changedRows, 1);
+    denied(await testMode.validate(scan), "FORBIDDEN");
+    // The owner's independent review rules out expiry, QR rotation or an exhausted coupon.
+    assert.ok(at < Date.parse(review.tokenExpiresAt));
+    const owner = await serviceFor(db, f, f.shopper, clock, { env });
+    assert.equal(ok(await owner.validate(scan)).review.tokenExpiresAt, review.tokenExpiresAt);
+    assert.equal(await db.rewardRedemption.count({ where: { organisationId } }), 0);
+    assert.deepEqual(ok(await savings.inspect()).currencies, before);
+    const [unchanged] = ok(await testMode.wallet()).claims;
+    assert.equal(unchanged.id, claim.id);
+    assert.equal(unchanged.status, "READY");
+    assert.equal(unchanged.receipt, null);
+    assert.deepEqual([unchanged.usage.used, unchanged.usage.remaining], [0, 1]);
+  } finally { await db.$disconnect(); }
+});
+
 test("RR-03c private QR test rejects a replaced code without spending a single voucher use", {
   skip: !requested && "Requires an owned disposable RR-03c cluster or dedicated checkout CI PostgreSQL."
 }, async t => {
   const { db } = await openCheckoutDatabase(process.env);
   try {
-    const { pilotPreviewEnvironment } = await import("./fixtures/rewards-pilot-preview.mjs");
-    const { requireRewardShopperAccess } = await import("../lib/retail-rewards/shopper-access.mjs");
-    const { createShopperSavingsService } = await import("../lib/retail-rewards/shopper-savings-service.mjs");
-    const f = await fixture(db, { freeShop: true, monthlyRedemptions: 1, offerTerms: {
-      usage: "SINGLE_USE", totalLimit: 1, perShopperLimit: 1, perShopperDailyLimit: 1
-    } });
-    const organisationId = f.organisation.id, locationId = f.location.id, shopperId = f.shopper.shopper.id;
-    await db.rewardPilotShopperEnrollment.create({ data: { organisationId, shopperId, createdByUserId: f.user.id } });
-    const user = await db.user.create({ data: { role: "VIEWER", email: `${randomUUID()}@example.invalid`, passwordHash: "synthetic-only" } });
-    const member = await db.organisationMember.create({ data: { role: "VIEWER", organisationId, userId: user.id } });
-    const session = await db.session.create({ data: { userId: user.id, activeOrganisationId: organisationId,
-      tokenHash: randomBytes(32).toString("hex"), authMethod: "PASSWORD", expiresAt: END } });
-    await db.rewardStaffGrant.create({ data: { organisationId, organisationMemberId: member.id, scope: "LOCATIONS",
-      locationId, capabilities: ["REDEEM"], startsAt: NOW, expiresAt: END } });
-
     let at = +NOW;
-    t.mock.method(Date, "now", () => at);
     const clock = () => new Date(at);
-    const pilot = { ...ENV, ...pilotPreviewEnvironment([organisationId]) };
-    const env = { ...pilot, RUVANAS_RETAIL_REWARDS_QR_TEST_ONLY_ENABLED: "true" };
-    const loadShopper = tx => requireRewardShopperAccess({ db: tx, env, token: f.shopper.token, clock });
-    const cashier = { ...f, user, member, session };
-    const testMode = await serviceFor(db, cashier, f.shopper, clock, { env, loadShopper });
-    const savings = createShopperSavingsService({ db, env, clock, loadShopper });
+    const { f, organisationId, locationId, pilot, cashier, testMode, savings } = await privateCheckoutFixture(t, db, clock, {
+      RUVANAS_RETAIL_REWARDS_QR_TEST_ONLY_ENABLED: "true"
+    });
     const before = ok(await savings.inspect()).currencies;
     const { claim, code } = await issued(testMode, f);
     const validate = token => testMode.validate({ locationId, token });

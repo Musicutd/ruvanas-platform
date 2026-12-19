@@ -30,7 +30,7 @@ function ShopArt({ shop }) {
   return <span aria-hidden="true" className={`${styles.shopArt} ${styles[`art${category}`] || ""}`}>{icon ? <ShopperIcon name={icon} width="43" height="43" /> : <span>{shopperInitials(shop.name)}</span>}</span>;
 }
 
-export function VoucherCard({ offer, shopName, qrTestOnly = false, loading = false, onOpen, detail = false }) {
+export function VoucherCard({ offer, shopName, qrTestOnly = false, reviewOnly = false, loading = false, onOpen, detail = false }) {
   const summary = shopperCouponSummary(offer.terms), usage = shopperVoucherUsage(offer);
   return <article className={`${styles.voucherCard} ${offer.terms.usage === "REUSABLE" ? styles.violetCard : styles.tealCard}`} aria-label={`${summary.benefit} voucher`}>
     <div className={styles.cardTop}><div><span className={styles.cardBrand}>RUVANAS REWARDS</span><strong className={styles.cardShop}>{shopName}</strong></div><span className={styles.usageBadge}>{offer.terms.usage === "REUSABLE" ? "Reusable" : "Single use"}</span></div>
@@ -38,11 +38,11 @@ export function VoucherCard({ offer, shopName, qrTestOnly = false, loading = fal
     <p className={styles.cardSpend}>{summary.spend}</p>
     <div className={styles.cardMeta}><strong className={styles.remaining}>{usage.label}</strong><span>Until {shopperShortExpiry(offer.terms)}</span></div>
     <span className={styles.cardMonogram} aria-hidden="true">R</span>
-    {!detail && <button type="button" className={styles.useVoucher} disabled={loading || usage.exhausted} onClick={onOpen} aria-label={qrTestOnly ? `Test QR for ${offer.terms.title}` : `Use voucher: ${offer.terms.title}`}>{usage.exhausted ? "All uses redeemed" : qrTestOnly ? "Test QR" : "Use voucher"}<ShopperIcon name="arrow" width="17" height="17" /></button>}
+    {!detail && <button type="button" className={styles.useVoucher} disabled={loading || usage.exhausted} onClick={onOpen} aria-label={reviewOnly ? `Test checkout for ${offer.terms.title}` : qrTestOnly ? `Test QR for ${offer.terms.title}` : `Use voucher: ${offer.terms.title}`}>{usage.exhausted ? "All uses redeemed" : reviewOnly ? "Test checkout" : qrTestOnly ? "Test QR" : "Use voucher"}<ShopperIcon name="arrow" width="17" height="17" /></button>}
   </article>;
 }
 
-export default function ShopperDiscoveryClient({ initialData, apiBase = "/api/rewards/discovery", transport = defaultTransport, previewOnly = false, enableSignOut = false, onSignOut, enableClaims = false, qrTestOnly = false, onOpenWallet, onOpenSavings }) {
+export default function ShopperDiscoveryClient({ initialData, apiBase = "/api/rewards/discovery", transport = defaultTransport, previewOnly = false, enableSignOut = false, onSignOut, enableClaims = false, qrTestOnly = false, reviewOnly = false, onOpenWallet, onOpenSavings }) {
   const [locationsData, setLocationsData] = useState({ ...emptyLocations, ...(initialData?.locations ? initialData : {}) });
   const [shopsData, setShopsData] = useState(emptyShops);
   const [shopData, setShopData] = useState(null), [offerData, setOfferData] = useState(null);
@@ -168,11 +168,11 @@ export default function ShopperDiscoveryClient({ initialData, apiBase = "/api/re
       </>}
       {(view === "shop" || view === "offer") && <>
         <div className={styles.backRow}><button type="button" className={styles.backButton} onClick={() => view === "offer" ? openShop(shopSlug, shopCategory) : browse(filters)}><ShopperIcon name="back" width="18" height="18" />{view === "offer" ? "Vouchers" : "Shops"}</button>{locationButton}</div>
-        <section className={styles.hero}><p className={styles.stepLabel}>4 / 4 · VOUCHERS</p><h1 tabIndex={-1} ref={screenHeading}>{currentShop?.name || "Shop vouchers"}</h1><p>{view === "offer" ? "Your next little saving." : "Choose your voucher"}</p></section>
+        <section className={styles.hero}><p className={styles.stepLabel}>4 / 4 · VOUCHERS</p><h1 tabIndex={-1} ref={screenHeading}>{currentShop?.name || "Shop vouchers"}</h1><p>{reviewOnly ? "Review only · Redemption disabled" : view === "offer" ? "Your next little saving." : "Choose your voucher"}</p></section>
         {view === "shop" && shopData && <>
           {shopCategory && <button type="button" className={styles.textButton} onClick={() => openShop(shopSlug, "")} disabled={loading}>See all vouchers at this shop</button>}
           {shopData.offers.length === 0 && <section className={styles.empty}><h2>No vouchers on this page</h2><p>Try another category or check back soon.</p></section>}
-          <section className={styles.couponGrid} aria-label="Shop vouchers">{shopData.offers.map(offer => <div key={offer.slug}><VoucherCard qrTestOnly={qrTestOnly} offer={offer} shopName={shopData.shop.name} loading={loading} onOpen={() => openOffer(offer.slug)} /><button type="button" className={styles.termsLink} onClick={() => openOffer(offer.slug)} aria-label={`View terms: ${offer.terms.title}`}>View terms</button></div>)}</section>
+          <section className={styles.couponGrid} aria-label="Shop vouchers">{shopData.offers.map(offer => <div key={offer.slug}><VoucherCard detail={!enableClaims} qrTestOnly={qrTestOnly} reviewOnly={reviewOnly} offer={offer} shopName={shopData.shop.name} loading={loading} onOpen={() => openOffer(offer.slug)} /><button type="button" className={styles.termsLink} onClick={() => openOffer(offer.slug)} aria-label={`View terms: ${offer.terms.title}`}>View terms</button></div>)}</section>
           <div className={styles.usageNote}><p>Uses left are your remaining redemptions, checked when these vouchers loaded. Daily and shop limits also apply.</p><button type="button" className={styles.textButton} disabled={loading} onClick={() => openShop(shopSlug, shopCategory, shopData.page)}>Refresh uses</button></div>
           <Pagination page={shopData.page} hasMore={shopData.hasMore} loading={loading} onPage={page => openShop(shopSlug, shopCategory, page)} />
         </>}
@@ -181,7 +181,7 @@ export default function ShopperDiscoveryClient({ initialData, apiBase = "/api/re
           <h2 className={styles.offerTitle}>{selected.terms.title}</h2>
           {selected.terms.description && <p className={styles.detailDescription}>{selected.terms.description}</p>}
           <div className={styles.keyTerms}><p><strong>{selectedSummary.spend}</strong><span>{selectedSummary.daily}</span></p><p><strong>Valid until {shopperShortExpiry(selected.terms)}</strong><span>{selectedSummary.ends} · {selected.terms.timezone}</span></p></div>
-          {selectedUsage.exhausted ? <p className={styles.notice}>You’ve used all your redemptions for this offer. Choose another voucher.</p> : enableClaims ? !signingOut && <ClaimOfferAction qrTestOnly={qrTestOnly} key={`${shopSlug}:${selected.slug}:${selected.revision}:${claimViewRevision}`} shopSlug={shopSlug} offer={selected} transport={transport} /> : <p className={styles.notice}>You can browse these vouchers. Checkout is not available right now.</p>}
+          {selectedUsage.exhausted ? <p className={styles.notice}>You’ve used all your redemptions for this offer. Choose another voucher.</p> : enableClaims ? !signingOut && <ClaimOfferAction qrTestOnly={qrTestOnly} reviewOnly={reviewOnly} key={`${shopSlug}:${selected.slug}:${selected.revision}:${claimViewRevision}:${qrTestOnly}:${reviewOnly}`} shopSlug={shopSlug} offer={selected} transport={transport} /> : <p className={styles.notice}>You can browse these vouchers. Checkout is not available right now.</p>}
           <details className={styles.fullTerms}><summary>Full voucher terms</summary><p className={styles.preWrap}>{selected.terms.legalTerms}</p>{selected.terms.exclusions && <p className={styles.preWrap}><strong>Exclusions: </strong>{selected.terms.exclusions}</p>}<dl><div><dt>Valid at</dt><dd>{currentShop.name} · {locality(currentShop)}</dd></div><div><dt>Starts</dt><dd>{selectedSummary.starts} · {selected.terms.timezone}</dd></div><div><dt>Your limit</dt><dd>{selectedSummary.usage}. {selectedSummary.daily}.</dd></div></dl><ul><li>{selectedSummary.combinable}.</li><li>The offer allows up to {selected.terms.totalLimit} uses across all shoppers. This is a total limit, not a count of available vouchers.</li>{selected.terms.usage === "REUSABLE" && <li>Each use needs a fresh checkout claim. Used codes cannot be reused.</li>}<li>{selectedSummary.pause}</li></ul></details>
         </section>}
       </>}
