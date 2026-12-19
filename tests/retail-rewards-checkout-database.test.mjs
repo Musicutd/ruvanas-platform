@@ -605,6 +605,8 @@ test("RR-03c private QR test rejects a replaced code without spending a single v
     assert.equal(Date.parse(miss.qrTest.missingAt), at);
     const second = ok(await validate(fresh.token)).review;
     assert.ok(second.qrTest.pairId === first.qrTest.pairId);
+    assert.ok(first.qrTest.nextScanId && second.qrTest.scanId === first.qrTest.nextScanId);
+    assert.ok(second.qrTest.nextScanId !== first.qrTest.nextScanId);
     assert.ok(second.qrTest.scanId !== first.qrTest.scanId);
     assert.equal(Date.parse(second.qrTest.issuedAt), issuedAt);
     assert.equal(Date.parse(second.qrTest.checkedAt), at);

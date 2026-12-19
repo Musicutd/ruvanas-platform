@@ -106,7 +106,7 @@ function mountIssuedWallet(transport, { qrTestOnly = false, offer = null, schedu
   };
   const nodes = (root = tree) => { const found = []; function visit(value) { if (Array.isArray(value)) return value.forEach(visit); if (!value || typeof value !== "object") return; found.push(value); visit(value.props?.children); } visit(root); return found; };
   render(); render();
-  return { initialData, render, document, unmount() { for (const cell of cells) cell?.cleanup?.(); },
+  return { initialData, render, document, window, unmount() { for (const cell of cells) cell?.cleanup?.(); },
     getCoupon: () => nodes().find(node => node.type === "button" && node.props.children === "Get test coupon"),
     detail() {
       render();
@@ -199,19 +199,22 @@ test("temporary issued-wallet outages do not permanently invalidate access", asy
 
 // Drive the actual wallet and issued-coupon handlers. These are synthetic
 // credentials only. The scanner/decoder tests exercise QR pixels separately.
+const version = (left, right) => left.repeat(64) + "." + right.repeat(64);
+const firstVersion = version("c", "e"), replacementVersion = version("d", "f");
 function qrWallet(t, next, qrTestOnly = true, schedule) {
   const paths = [], expires = new Date(Date.now() + 60_000).toISOString();
   const wallet = mountIssuedWallet(async (path, options) => {
-    assert.equal(options.headers["X-Ruvanas-QR-Test"], qrTestOnly ? "1" : undefined);
+    assert.equal(options.headers["X-Ruvanas-QR-Test"], qrTestOnly ? "2" : undefined);
     paths.push(path);
     const body = { ok: true, claim: wallet.initialData.claims[0], token: (paths.length === 1 ? "a" : "b").repeat(64),
-      tokenExpiresAt: expires, ...(qrTestOnly && { qrTestOnly: true, qrVersion: (paths.length === 1 ? "c" : "d").repeat(64) }) };
+      tokenExpiresAt: expires, ...(qrTestOnly && { qrTestOnly: true, qrVersion: paths.length === 1 ? firstVersion : replacementVersion }) };
     return next?.(paths.length, body, options) ?? body;
   }, { qrTestOnly, schedule });
   t.after(() => wallet.unmount());
   wallet.open(); wallet.detail();
   return { wallet, paths,
     button: text => wallet.detail().find(n => n.type === "button" && n.props.children === text),
+    prompts: () => wallet.detail().filter(n => n.type === "p").map(n => React.Children.toArray(n.props.children).join("")).join(" "),
     current: () => wallet.detail().find(n => n.type?.name === "CheckoutQr")?.props.token,
     heading: () => wallet.detail().find(n => n.type === "h4")?.props.children };
 }
@@ -220,7 +223,7 @@ test("the shopper offer opens a test coupon only for a matching checkout mode", 
   for (const qrTestOnly of [true, false]) {
     const calls = [];
     const action = mountIssuedWallet(async (path, options) => {
-      assert.equal(options.headers["X-Ruvanas-QR-Test"], "1");
+      assert.equal(options.headers["X-Ruvanas-QR-Test"], "2");
       calls.push([path, options.method]);
       return { ok: true, qrTestOnly, claim: action.initialData.claims[0] };
     }, { offer: { slug: "urban-edit-ten", revision: 1 }, qrTestOnly: true });
@@ -232,6 +235,20 @@ test("the shopper offer opens a test coupon only for a matching checkout mode", 
   }
 });
 
+test("shopper waits for first-scan acceptance and shows the replacement for one cashier scan, including after a retry", async t => {
+  const h = qrWallet(t, n => { if (n === 2) throw new TypeError(); });
+  assert.match(h.prompts(), /Scan first QR.*Keep both screens open/);
+  await h.button("Show first QR").props.onClick();
+  assert.match(h.prompts(), /Wait for “First QR accepted”.*“Get a fresh code” once/);
+  assert.doesNotMatch(h.prompts(), /Scan replacement|Check original again/);
+  await h.button("Get a fresh code").props.onClick();
+  assert.match(h.prompts(), /Keep both screens open.*Replacement QR ready/);
+  assert.doesNotMatch(h.prompts(), /Scan replacement|Check original again|Tap “Retry replacement”/);
+  await h.button("Retry replacement").props.onClick();
+  assert.match(h.prompts(), /Scan replacement.*Keep it visible.*result/);
+  assert.doesNotMatch(h.prompts(), /Check original again|Get a fresh code|QR test passed/);
+});
+
 test("shopper QR check rotates once, hides checkout actions and leaves voucher usage untouched", async t => {
   const h = qrWallet(t), before = structuredClone(h.wallet.issued().props.claim.usage);
   assert.equal(h.button("Show checkout code"), undefined);
@@ -241,6 +258,7 @@ test("shopper QR check rotates once, hides checkout actions and leaves voucher u
   const rotate = h.button("Get a fresh code").props.onClick;
   await Promise.all([rotate(), rotate()]);
   assert.equal(h.heading(), "Replacement QR ready");
+  assert.match(h.prompts(), /Scan replacement/);
   assert.equal(h.current(), "b".repeat(64));
   assert.equal(h.button("Get a fresh code"), undefined);
   assert.deepEqual(h.paths, Array(2).fill(`/api/rewards/claims/${h.wallet.initialData.claims[0].id}/credential`));
@@ -249,14 +267,36 @@ test("shopper QR check rotates once, hides checkout actions and leaves voucher u
   h.button("Hide code").props.onClick();
   assert.equal(h.current(), undefined);
   assert.ok(h.button("Show first QR"));
+  assert.match(h.prompts(), /cashier.*“Start again”/);
 });
+
+for (const [label, invalidVersion] of [
+  ["legacy", "c".repeat(64)],
+  ["uppercase", version("C", "e")],
+  ["short", firstVersion.slice(0, -1)],
+  ["extra segment", firstVersion + "." + "a".repeat(64)],
+  ["wrong separator", firstVersion.replace(".", ":")],
+  ["non-string", [firstVersion]]
+]) {
+  test(`shopper rejects a ${label} first test version without showing or replacing the QR`, async t => {
+    const h = qrWallet(t, (n, body) => ({ ...body, qrVersion: invalidVersion }));
+    await h.button("Show first QR").props.onClick();
+    assert.equal(h.current(), undefined);
+    assert.equal(h.button("Get a fresh code"), undefined);
+    assert.equal(h.button("Retry replacement"), undefined);
+    assert.match(qrAlert(h), /did not match/);
+    assert.equal(h.paths.length, 1);
+  });
+}
 
 for (const [label, change] of [
   ["the same code", { token: "a".repeat(64) }],
   ["a normal checkout response", { qrTestOnly: false }],
   ["an expired code", { tokenExpiresAt: "2001-01-01T00:00:00.000Z" }],
   ["an unexpected extension", { tokenExpiresAt: "2099-01-01T00:00:00.000Z" }],
-  ["a repeated version", { qrVersion: "c".repeat(64) }],
+  ["a repeated version", { qrVersion: firstVersion }],
+  ["a legacy replacement version", { qrVersion: "d".repeat(64) }],
+  ["a malformed replacement version", { qrVersion: version("d", "G") }],
   ["a missing test version", { qrVersion: undefined }]
 ]) {
   test(`shopper QR check never labels ${label} as a replacement`, async t => {
@@ -283,7 +323,26 @@ test("hiding the shopper screen discards the original code and a late replacemen
   document.hidden = false; release(); await rotate;
   assert.equal(h.current(), undefined);
   assert.ok(h.button("Show first QR"));
+  assert.match(h.prompts(), /cashier.*“Start again”/);
 });
+
+for (const action of ["Hide code", "pagehide", "visibilitychange"]) {
+  test(`shopper sees cashier restart guidance after ${action} clears the first QR`, async t => {
+    const h = qrWallet(t);
+    await h.button("Show first QR").props.onClick();
+    if (action === "Hide code") h.button("Hide code").props.onClick();
+    if (action === "pagehide") h.wallet.window.dispatchEvent(new Event("pagehide"));
+    if (action === "visibilitychange") {
+      h.wallet.document.hidden = true;
+      h.wallet.document.dispatchEvent(new Event("visibilitychange"));
+      h.wallet.document.hidden = false;
+    }
+    assert.equal(h.current(), undefined);
+    assert.match(h.prompts(), /cashier.*“Start again”/);
+    assert.ok(h.button("Show first QR"));
+    assert.equal(h.paths.length, 1);
+  });
+}
 
 const qrAlert = h => h.wallet.detail().find(n => n.props.role === "alert")?.props.children;
 for (const [label, failure, message] of [
@@ -311,7 +370,7 @@ for (const [label, failure, message] of [
     assert.equal(h.button("Show first QR"), undefined);
     await h.button("Retry replacement").props.onClick();
     assert.equal(h.heading(), "Replacement QR ready");
-    assert.deepEqual(sent, [{}, { replaceVersion: "c".repeat(64) }, { replaceVersion: "c".repeat(64) }]);
+    assert.deepEqual(sent, [{}, { replaceVersion: firstVersion }, { replaceVersion: firstVersion }]);
     assert.ok(h.paths.every(p => p === h.paths[0] && p.endsWith("/credential")));
     assert.equal(qrAlert(h), undefined);
     assert.equal(h.wallet.issued().props.claim.receipt, null);
@@ -341,6 +400,7 @@ for (const [status, code, message, canRetry] of [
     await h.button("Show first QR").props.onClick();
     await h.button("Get a fresh code").props.onClick();
     assert.match(qrAlert(h), message);
+    if (status === 429) assert.doesNotMatch(h.prompts(), /Tap “Retry replacement”/);
     assert.equal(h.current(), undefined);
     assert.equal(Boolean(h.button("Retry replacement")), canRetry);
     assert.equal(Boolean(h.button("Show first QR")), !canRetry);
@@ -372,12 +432,16 @@ test("timeout releases the shopper even if the request ignores abort, and its la
   await h.button("Show first QR").props.onClick();
   const pending = h.button("Get a fresh code").props.onClick();
   assert.equal(h.heading(), "Preparing QR…");
+  assert.doesNotMatch(h.prompts(), /Retry replacement|Replacement QR ready/);
+  assert.equal(h.button("Retry replacement"), undefined);
+  assert.equal(h.button("Start again on both devices"), undefined);
   timeout();
   assert.match(qrAlert(h), /timed out/);
   const again = h.button("Retry replacement").props.onClick();
   first(); await pending;
   assert.equal(h.heading(), "Preparing QR…");
-  assert.equal(h.button("Retry replacement").props.disabled, true);
+  assert.equal(h.button("Retry replacement"), undefined);
+  assert.doesNotMatch(h.prompts(), /Retry replacement|Replacement QR ready/);
   assert.equal(h.current(), undefined);
   retry(); await again;
   assert.equal(h.current(), "b".repeat(64));
@@ -436,4 +500,5 @@ test("ordinary shoppers keep normal checkout with no test controls", async t => 
   assert.ok(h.button("Copy code"));
   assert.ok(h.button("Get a fresh code"));
   assert.equal(h.heading(), "Show this at the shop");
+  assert.doesNotMatch(h.prompts(), /First QR accepted|Scan replacement/);
 });

@@ -379,7 +379,7 @@ test("checkout denial inspection preserves the native response body for the exis
 
 test("connected QR checkout keeps the voucher through a failed replacement, reads recovery once and clears on access loss", async t => {
   const endpoint = "/api/rewards/claims/issued-fixture/credential";
-  const recovered = { ok: true, qrTestOnly: true, qrVersion: "b".repeat(64), token: "c".repeat(64) };
+  const recovered = { ok: true, qrTestOnly: true, qrVersion: ["b".repeat(64), "e".repeat(64)].join("."), token: "c".repeat(64) };
   const success = Response.json(recovered);
   success.clone = () => { throw new Error("A mobile QR reply must be read only once"); };
   const replies = [Response.json({ ok: false, code: "UNAVAILABLE" }, { status: 503 }),
@@ -388,7 +388,7 @@ test("connected QR checkout keeps the voucher through a failed replacement, read
   t.after(() => h.unmount());
   await h.openShop(); const card = h.tree.props.cards[0];
   await h.tree.props.onRedeem(card); h.render();
-  const body = { replaceVersion: "a".repeat(64) };
+  const body = { replaceVersion: ["a".repeat(64), "d".repeat(64)].join(".") };
   const retry = () => {
     const { transport, qrTestOnly } = h.tree.props.children.props;
     assert.equal(qrTestOnly, true);
@@ -406,7 +406,7 @@ test("connected QR checkout keeps the voucher through a failed replacement, read
   const attempts = h.requests.filter(request => request.path === endpoint);
   assert.equal(attempts.length, 4);
   for (const request of attempts) {
-    assert.equal(request.headers["X-Ruvanas-QR-Test"], "1");
+    assert.equal(request.headers["X-Ruvanas-QR-Test"], "2");
     assert.deepEqual(JSON.parse(request.body), body);
   }
 });

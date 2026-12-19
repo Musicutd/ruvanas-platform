@@ -61,6 +61,8 @@ function Receipt({ receipt }) {
 }
 
 const qrTag = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+// The private version is opaque. Only the single 64-character token belongs in the QR.
+const testQrVersion = value => typeof value === "string" && /^[a-f0-9]{64}\.[a-f0-9]{64}$/.test(value);
 
 // A test credential rotates the QR only. The issued voucher and its published
 // terms are fixed snapshots. A partial reply must not replace the open card.
@@ -74,17 +76,29 @@ function matchesIssuedVoucher(issued, received) {
 function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact = false, qrTestOnly = false }) {
   const [code, setCode] = useState(null), [busy, setBusy] = useState(false), [error, setError] = useState(""), [message, setMessage] = useState("");
   const [retry, setRetry] = useState(null);
-  const active = useRef(null), alive = useRef(true);
+  const active = useRef(null), alive = useRef(true), testStarted = useRef(false);
   function clearCode() {
     active.current?.abort(); active.current = null;
+    testStarted.current = false;
     setCode(null); setRetry(null); setBusy(false); setError(""); setMessage("");
+  }
+  function restartTest() {
+    clearCode();
+    setMessage("Code cleared. For a new test, ask the cashier to tap “Start again” if shown.");
   }
   useEffect(() => {
     alive.current = true;
-    const hidden = () => { if (document.hidden) clearCode(); }, leaving = () => clearCode();
-    document.addEventListener("visibilitychange", hidden); window.addEventListener("pagehide", leaving);
-    return () => { alive.current = false; active.current?.abort(); active.current = null; document.removeEventListener("visibilitychange", hidden); window.removeEventListener("pagehide", leaving); };
+    return () => { alive.current = false; active.current?.abort(); active.current = null; };
   }, []);
+  useEffect(() => {
+    const leaving = () => {
+      if (!qrTestOnly) clearCode();
+      else if (testStarted.current || active.current) restartTest();
+    };
+    const hidden = () => { if (document.hidden) leaving(); };
+    document.addEventListener("visibilitychange", hidden); window.addEventListener("pagehide", leaving);
+    return () => { document.removeEventListener("visibilitychange", hidden); window.removeEventListener("pagehide", leaving); };
+  }, [qrTestOnly]);
   useEffect(() => { clearCode(); }, [claim.id, claim.status]);
   const expiresAt = code?.expiresAt ?? retry?.expiresAt;
   useEffect(() => {
@@ -108,7 +122,7 @@ function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact =
       if (!qrTestOnly) { setError(checkoutMessage(reason)); return; }
       const problem = shopperQrFailure(reason);
       setError(problem.message);
-      if (!problem.retry) setRetry(null);
+      if (!problem.retry) { testStarted.current = false; setRetry(null); }
     }
     // A mobile fetch or body reader can finish late, even after abort.
     // Release the UI on the deadline and ignore every late completion.
@@ -131,10 +145,13 @@ function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact =
       }
       if (!current()) return;
       if (Date.parse(result.tokenExpiresAt) <= Date.now() || (original && Date.parse(original.expiresAt) <= Date.now())) return fail("QR_EXPIRED");
-      if ((result.qrTestOnly === true) !== qrTestOnly || (qrTestOnly && !qrTag(result.qrVersion)) ||
+      if ((result.qrTestOnly === true) !== qrTestOnly || (qrTestOnly && !testQrVersion(result.qrVersion)) ||
           (original && (result.qrVersion === original.version || fingerprint === original.fingerprint ||
             result.tokenExpiresAt !== original.expiresAt))) return fail("QR_MISMATCH");
       if (!qrTestOnly) onUpdate?.(result.claim);
+      // Leaving can happen between the response and React painting the code.
+      // Let the page lifecycle handler clear even a queued first QR.
+      else testStarted.current = true;
       setRetry(null);
       setCode({ token: result.token, expiresAt: result.tokenExpiresAt, version: result.qrVersion, fingerprint, replacement: Boolean(original) });
     } catch (problem) { if (current()) fail(problem?.code); }
@@ -157,27 +174,25 @@ function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact =
         <h4 aria-live="polite">{busy ? "Preparing QR…" : retry ? "Replacement not confirmed" : !code ? "Start a QR test" : code.replacement ? "Replacement QR ready" : "First QR ready"}</h4>
         {error && <p className={styles.error} role="alert">{error}</p>}
         {message && <p className={styles.notice} role="status">{message}</p>}
-        {retry ? <>
-          <p>Keep the first scan on the cashier’s screen. Wait for “Replacement QR ready” before checking it.</p>
-          <button type="button" className={styles.primary} disabled={busy} onClick={showCode}>Retry replacement</button>
-          <button type="button" className={styles.textButton} disabled={busy} onClick={() => {
-            clearCode(); setMessage("Tap “Start again” on the cashier’s screen, then show a new first QR here.");
-          }}>Start again on both devices</button>
+        {busy ? <p>Keep both screens open while we prepare the QR.</p> : retry ? <>
+          <p>Keep both screens open. The cashier can scan when you see “Replacement QR ready”.</p>
+          <button type="button" className={styles.primary} onClick={showCode}>Retry replacement</button>
+          <button type="button" className={styles.textButton} onClick={restartTest}>Start again on both devices</button>
         </> : !code ? <>
-          <p>Use the cashier’s test screen at {claim.shop.name}. This check leaves your voucher and savings unchanged.</p>
+          <p>Start when the cashier at {claim.shop.name} sees “Scan first QR”. Keep both screens open. No uses or savings will change.</p>
           <button type="button" className={styles.primary} disabled={busy} onClick={showCode}>Show first QR</button>
         </> : <>
           <p>{code.replacement
-            ? "Have the cashier tap “Check original again” before scanning this replacement."
-            : "Have the cashier scan this QR. When their screen says “Check original again”, tap “Get a fresh code” here first."}</p>
+            ? "Ask the cashier to tap “Scan replacement” and scan this QR. Keep it visible until their screen shows the result."
+            : "Show this QR to the cashier. Wait for “First QR accepted” on their screen, then tap “Get a fresh code” once below."}</p>
           <CheckoutQr token={code.token} qrTestOnly />
           {!code.replacement && <button type="button" className={styles.primary} disabled={busy} onClick={showCode}>Get a fresh code</button>}
-          <p className={styles.help}>Keep this open. The QR expires at {offerDateLabel(code.expiresAt, claim.terms.timezone)} ({claim.terms.timezone}).</p>
+          <p className={styles.help}>Keep both screens open. Finish by {offerDateLabel(code.expiresAt, claim.terms.timezone)} ({claim.terms.timezone}).</p>
           <details>
             <summary>Private text code</summary>
             <output aria-label="Checkout code" className={styles.code}>{code.token}</output>
           </details>
-          <button type="button" className={styles.textButton} onClick={clearCode}>Hide code</button>
+          <button type="button" className={styles.textButton} onClick={restartTest}>Hide code</button>
         </>}
       </section>
     ) : ready ? <section className={styles.checkoutBox} aria-label="Show at checkout"><h4>Show this at the shop</h4><p>Staff at <strong>{claim.shop.name}</strong> confirm your redemption. Showing the code does not use the voucher.</p>
