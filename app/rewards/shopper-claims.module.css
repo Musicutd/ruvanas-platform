@@ -26,7 +26,7 @@
 .qrTest p { font-size: 14px; line-height: 1.5; margin: 8px auto 12px; }
 .qrTest .qr { margin: 12px 0; }
 .qrTest .qr canvas { width: min(250px, 100%); box-sizing: border-box; }
-.qrTest .primary { width: 100%; background: #58299c; border-color: #58299c; font-size: 1rem; }
+.qrTest .primary { width: 100%; background: #58299c; border-color: #58299c; color: #fff; font-size: 1rem; }
 .qrTest .primary:hover:not(:disabled) { background: #422076; }
 .qrTest .textButton, .qrTest summary { margin: 0 auto; color: #512e7a; font-size: .88rem; padding: 12px; cursor: pointer; min-height: 44px; }
 .qrTest .help { color: #50415f; }
