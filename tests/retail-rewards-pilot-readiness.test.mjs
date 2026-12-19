@@ -75,6 +75,10 @@ test("preview pilot compatibility requires explicit valid opt-in for this exact 
   assert.equal(validationOnly.eligibleNow, false);
   assert.equal(row(validationOnly, "environment").code, "QR_TEST_ONLY");
   assert.ok(pilotReadinessSchema.safeParse(validationOnly).success);
+  const review = evaluatePilotReadiness({ ...f, env: { ...f.env, RUVANAS_RETAIL_REWARDS_CHECKOUT_REVIEW_ONLY_ENABLED: "true" } });
+  assert.equal(review.eligibleNow, false);
+  assert.equal(row(review, "environment").code, "CHECKOUT_REVIEW_ONLY");
+  assert.ok(pilotReadinessSchema.safeParse(review).success);
   assert.equal(ready.endToEndTest, "NOT_VERIFIED", "compatibility does not establish a completed role journey");
   const other = { ...fixture(), env: { ...f.env } }; other.env.RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS = '["other-org"]';
   assert.equal(row(evaluatePilotReadiness(other), "environment").code, "PRIVATE_PREVIEW_BLOCKED");

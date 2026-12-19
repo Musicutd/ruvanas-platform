@@ -71,6 +71,31 @@ test("the voucher back shows the updated use count without an extra flip", () =>
   }
 });
 
+test("disabled checkout shows only terms on each card and hides any stale code", () => {
+  const cards = connectedVoucherCards(data.shop, data.offers).map(card => ({ ...card, code: "ab".repeat(32),
+    qrPayload: `RUVANAS-REWARDS:1:${"ab".repeat(32)}`, credentialExpiresAt: "2099-01-01T00:00:00.000Z" }));
+  const Dashboard = component("ShopperVoucherDashboard", {
+    "./VividVoucherCard": cardModule,
+    "./ShopBrowsePane": { __esModule: true, default: () => null, initialShopBrowse: () => ({ location: "" }) }
+  }).default;
+  const html = renderToStaticMarkup(React.createElement(Dashboard, { detailsOnly: true, cards, onRedeem() {},
+    renderExplore: renderCard => cards.map(renderCard) }));
+  for (const card of cards) assert.ok(controls(html).includes(`View terms for ${card.accessibleName}`));
+  assert.match(html, /Checkout unavailable/);
+  assert.doesNotMatch(html, /Redeem Now|aria-label="Redeem|Prepare at checkout|Test checkout|Private checkout QR code|(?:ab){32}/);
+});
+
+test("review-only cards label the test, hide stale credentials and omit redemption actions", () => {
+  const cards = connectedVoucherCards(data.shop, data.offers);
+  for (const card of cards) {
+    const markup = renderToStaticMarkup(React.createElement(Card, { reviewOnly: true, onRedeem() {},
+      card: { ...card, code: "ab".repeat(32), qrPayload: `RUVANAS-REWARDS:1:${"ab".repeat(32)}`, credentialExpiresAt: "2099-01-01T00:00:00.000Z" } }));
+    assert.ok(controls(markup).includes(`Test checkout for ${card.accessibleName}`));
+    assert.match(markup, /Redemption disabled/);
+    assert.doesNotMatch(markup, /Redeem Now|aria-label="Redeem|Private checkout QR code|(?:ab){32}/);
+  }
+});
+
 test("stack controls distinguish each saved offer from the same shop", () => {
   const cards = connectedVoucherCards(data.shop, data.offers);
   const stackReact = { ...React, useState(initial) { return React.useState(initial === "explore" ? "stack" : initial); } };

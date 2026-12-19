@@ -14,7 +14,7 @@ import { savedWalletNextRequest, SAVED_WALLET_TEST_ORIGIN } from "./fixtures/sav
 const require = createRequire(import.meta.url), React = require("react"), babel = require("next/dist/compiled/babel/core");
 const code = babel.transformSync(readFileSync(new URL("../app/rewards/ConnectedShopperDashboard.js", import.meta.url), "utf8"), { filename: "ConnectedShopperDashboard.js", babelrc: false, configFile: false, envName: "test", presets: [require.resolve("next/babel")] }).code;
 const NOW = "2026-11-22T12:00:00.000Z";
-function mount({ handler, initialWallet, failWallet = false, bookmarks = new Map(), enableBilling = false, qrTestOnly = false } = {}) {
+function mount({ handler, initialWallet, failWallet = false, bookmarks = new Map(), enableClaims = true, enableBilling = false, qrTestOnly = false, reviewOnly = false } = {}) {
   const preview = createShopperMobilePreview({ clock: () => new Date(NOW), delayMs: 0 }); preview.state.savingsMode = "unavailable";
   const cells = [], effects = [], requests = []; let cursor = 0, tree, unmounted = false, afterUnmount = 0, failedWallet = failWallet;
   const walletHttp = createShopperSavedWalletHttp({
@@ -58,7 +58,7 @@ function mount({ handler, initialWallet, failWallet = false, bookmarks = new Map
   const window = Object.assign(new EventTarget(), { location: { assign() {}, replace() {} } });
   vm.runInNewContext(code, { module, exports: module.exports, Intl, AbortController, setTimeout, clearTimeout, document, window,
     require(name) { if (Object.hasOwn(mocks, name)) return mocks[name]; if (name.startsWith("react/jsx-")) return require(name); if (name.startsWith("@babel/runtime/")) return require(`next/dist/compiled/${name}`); throw new Error(`Unexpected dependency ${name}`); } });
-  const Component = module.exports.default, props = { initialData: preview.initialData, initialWallet: initialWallet || { ok: true, items: [], page: 1, hasMore: false, savedCount: 0 }, initialSavings: preview.initialSavings(), transport, enableClaims: true, enableBilling, qrTestOnly, enableSignOut: true, onSignOut() {} };
+  const Component = module.exports.default, props = { initialData: preview.initialData, initialWallet: initialWallet || { ok: true, items: [], page: 1, hasMore: false, savedCount: 0 }, initialSavings: preview.initialSavings(), transport, enableClaims, enableBilling, qrTestOnly, reviewOnly, enableSignOut: true, onSignOut() {} };
   const render = () => { cursor = 0; tree = Component(props); while (effects.length) effects.shift()(); return tree; };
   const flush = async () => { await new Promise(resolve => setTimeout(resolve, 5)); render(); };
   const pane = () => { const fragment = tree.props.renderExplore(() => null); return fragment.props.children[0].props; };
@@ -375,6 +375,43 @@ test("checkout denial inspection preserves the native response body for the exis
   const response = await h.tree.props.children.props.transport("/api/rewards/claims/issued-fixture/credential", { method: "POST", body: "{}" });
   assert.equal(response.bodyUsed, false); assert.deepEqual(await response.json(), { ok: false, code: "FORBIDDEN" });
   h.render(); assert.equal(h.tree.props.modalOpen, false); assert.equal(h.tree.props.onRedeem, undefined); h.unmount();
+});
+
+test("disabled checkout opens voucher terms without a claim or checkout action", async t => {
+  const h = mount({ enableClaims: false });
+  t.after(() => h.unmount());
+  await h.openShop();
+  assert.equal(h.tree.props.detailsOnly, true);
+  await h.tree.props.onRedeem(h.tree.props.cards[0]); h.render();
+  const dialog = h.tree.props.children;
+  assert.equal(dialog.props.enableClaims, false);
+  const html = require("react-dom/server").renderToStaticMarkup(dialog.type(dialog.props));
+  assert.match(html, /Terms and conditions/);
+  assert.match(html, /Checkout is not available/);
+  assert.doesNotMatch(html, /Get coupon|Get test coupon|Redeem Now/);
+  assert.ok(h.requests.every(row => !row.path.includes("/claims")));
+});
+
+test("connected review-only checkout keeps the test mode from cards through the claim dialog", async t => {
+  const h = mount({ reviewOnly: true });
+  t.after(() => h.unmount());
+  await h.openShop();
+  assert.equal(h.tree.props.reviewOnly, true);
+  assert.equal(h.tree.props.detailsOnly, false);
+  await h.tree.props.onRedeem(h.tree.props.cards[0]); h.render();
+  const dialog = h.tree.props.children;
+  assert.equal(dialog.props.reviewOnly, true);
+  const elements = [];
+  function visit(node) {
+    if (Array.isArray(node)) return node.forEach(visit);
+    if (!React.isValidElement(node)) return;
+    elements.push(node); visit(node.props.children);
+  }
+  visit(dialog.type(dialog.props));
+  const claim = elements.find(node => node.type.name === "ClaimOfferAction");
+  assert.equal(claim.props.reviewOnly, true);
+  assert.equal(claim.props.qrTestOnly, false);
+  assert.equal(h.requests.some(row => row.path.includes("/claims")), false);
 });
 
 test("connected QR checkout keeps the voucher through a failed replacement, reads recovery once and clears on access loss", async t => {

@@ -103,6 +103,35 @@ test("pilot denied offer management keeps cashier and fallback navigation within
 
 const qrEnv = () => ({ ...pilotPreviewEnvironment(), RUVANAS_RETAIL_REWARDS_QR_TEST_ONLY_ENABLED: "true" });
 const testShops = { ...staffShops, qrTestOnly: true };
+const reviewEnv = () => ({ ...pilotPreviewEnvironment(), RUVANAS_RETAIL_REWARDS_CHECKOUT_REVIEW_ONLY_ENABLED: "true" });
+const reviewShops = { ...staffShops, reviewOnly: true };
+
+test("review-only checkout opens from the assigned cashier dashboard with no sale or QR replacement steps", async () => {
+  const options = { checkout: true, env: reviewEnv(), loadStaff: async () => reviewShops };
+  const Dashboard = loadUi("app/dashboard/retail/rewards/page.js", options);
+  const links = renderToStaticMarkup(await Dashboard());
+  assert.match(links, /href="\/dashboard\/retail\/rewards\/redeem">Open review-only checkout<\/a>/);
+  assert.match(links, /Redemption is disabled/);
+  assert.doesNotMatch(links, /Open QR test|Open shop coupon checkout|Correct a redemption/);
+  const Page = loadUi(cashierRoute + "page.js", options);
+  const html = renderToStaticMarkup(await Page());
+  assert.match(html, /Review only · Redemption disabled/);
+  assert.match(html, /Assigned shop/);
+  assert.match(html, /Review coupon/);
+  assert.doesNotMatch(html, /Scan first QR|Redeem a coupon|Review purchase|Confirm redemption|Qualifying purchase amount/);
+});
+
+test("review-only checkout requires matching server confirmation before showing shops or asking for a code", async () => {
+  for (const result of [staffShops, { ...staffShops, reviewOnly: false }, { ok: false, code: "FORBIDDEN" }, { ok: false, code: "UNAVAILABLE" }]) {
+    const options = { checkout: true, env: reviewEnv(), loadStaff: async () => result };
+    const Dashboard = loadUi("app/dashboard/retail/rewards/page.js", options);
+    assert.doesNotMatch(renderToStaticMarkup(await Dashboard()), /href="\/dashboard\/retail\/rewards\/redeem"/);
+    const Page = loadUi(cashierRoute + "page.js", options);
+    const html = renderToStaticMarkup(await Page());
+    assert.match(html, /Review-only checkout unavailable/);
+    assert.doesNotMatch(html, /<form|<input|<select|<video|Assigned shop|Redeem a coupon/);
+  }
+});
 
 test("cashier-only navigation offers the private QR test only for an assigned shop", async () => {
   for (const result of [testShops, { ...testShops, locations: [] }, { ok: false, code: "FORBIDDEN" }]) {

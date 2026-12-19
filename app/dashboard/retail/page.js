@@ -54,7 +54,7 @@ export default async function RetailRadioDashboard() {
       <strong>Retail Rewards</strong>
       {rewardsAvailable && <><p>Create coupons and manage your organisation’s offers.</p><a href="/dashboard/retail/rewards">Open Rewards →</a></>}
       {reportsAvailable && <p><a href="/dashboard/retail/rewards/reports">View shop coupon reports →</a></p>}
-      {checkoutAvailable && <p><a href="/dashboard/retail/rewards/redeem">{checkoutPolicy.qrTestOnly ? "Open QR test →" : "Open shop coupon checkout →"}</a></p>}
+      {checkoutAvailable && <p><a href="/dashboard/retail/rewards/redeem">{checkoutPolicy.reviewOnly ? "Open review-only checkout →" : checkoutPolicy.qrTestOnly ? "Open QR test →" : "Open shop coupon checkout →"}</a></p>}
     </aside> : null}
     <RetailControlCentre summary={summary} onboarding={onboarding} complimentary={entitlements.complimentaryAccess} />
   </>;

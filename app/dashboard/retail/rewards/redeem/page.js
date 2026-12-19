@@ -13,5 +13,6 @@ export default async function RewardsCheckoutPage() {
   const result = await loadStaffCheckoutPage();
   const initialData = JSON.parse(JSON.stringify(result));
   if (policy.qrTestOnly || result.qrTestOnly) return <QrTestCheckout initialData={initialData} />;
-  return <CheckoutClient initialData={initialData} />;
+  const reviewOnly = policy.reviewOnly === true;
+  return <CheckoutClient key={reviewOnly ? "review" : "checkout"} initialData={initialData} reviewOnly={reviewOnly} />;
 }

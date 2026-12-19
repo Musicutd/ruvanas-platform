@@ -25,13 +25,16 @@ export default async function RetailRewardsPage() {
   if (checkoutPolicy.enabled) {
     const { loadStaffCheckoutPage } = await import("@/lib/retail-rewards/checkout-server");
     const checkout = await loadStaffCheckoutPage();
-    canCheckout = checkout.ok && (checkout.locations.length > 0 || checkout.hasMore);
+    canCheckout = checkout.ok && (checkoutPolicy.reviewOnly === true) === (checkout.reviewOnly === true)
+      && (checkout.locations.length > 0 || checkout.hasMore);
   }
   if (readStaffAdminPolicy(process.env).enabled) {
     const { authorizeRewardStaffAdmin } = await import("@/lib/retail-rewards/staff-admin-server");
     canManageStaff = (await authorizeRewardStaffAdmin()).ok;
   }
-  const checkoutLink = canCheckout && <a href="/dashboard/retail/rewards/redeem">{checkoutPolicy.qrTestOnly ? "Open QR test" : "Open shop coupon checkout"}</a>;
+  const checkoutLink = canCheckout && <a href="/dashboard/retail/rewards/redeem">
+    {checkoutPolicy.qrTestOnly ? "Open QR test" : checkoutPolicy.reviewOnly ? "Open review-only checkout" : "Open shop coupon checkout"}
+  </a>;
   const staffLink = canManageStaff && <a href="/dashboard/retail/rewards/staff">Manage staff access</a>;
   let canLinkCampaigns = false;
   if (readCampaignLinkPolicy(process.env).enabled) {
@@ -48,7 +51,9 @@ export default async function RetailRewardsPage() {
   if (!result.ok) {
     const pilotPreview = readPilotPreviewPolicy(process.env).enabled;
     return <section style={{ padding: 32 }}><h1>Shop Rewards</h1>
-      <p>{canCheckout ? (checkoutPolicy.qrTestOnly ? "Test a replacement QR at your assigned shop. Redemption is disabled." : "Open checkout to validate coupons at your assigned shops.") : result.error}</p>
+      <p>{!canCheckout ? result.error : checkoutPolicy.qrTestOnly ? "Test a replacement QR at your assigned shop. Redemption is disabled."
+        : checkoutPolicy.reviewOnly ? "Check cashier access at your assigned shop. Redemption is disabled."
+        : "Open checkout to validate coupons at your assigned shops."}</p>
       <p>{checkoutLink}</p><p>{reportsLink}</p><p>{staffLink}</p>
       <a href={pilotPreview ? "/rewards/pilot-sign-in" : "/dashboard"}>{pilotPreview ? "Back to Rewards pilot sign-in" : "Back to your workspace"}</a></section>;
   }

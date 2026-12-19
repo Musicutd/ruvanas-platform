@@ -79,10 +79,11 @@ const require = createRequire(import.meta.url), React = require("react"), babel 
 const claimsCode = babel.transformSync(readFileSync(new URL("../app/rewards/ShopperClaimsClient.js", import.meta.url), "utf8"), {
   filename: "ShopperClaimsClient.js", babelrc: false, configFile: false, envName: "test", presets: [require.resolve("next/babel")]
 }).code;
-function mountIssuedWallet(transport, { qrTestOnly = false, offer = null, schedule = setTimeout } = {}) {
+function mountIssuedWallet(transport, { qrTestOnly = false, reviewOnly = false, offer = null, schedule = setTimeout } = {}) {
   const fixture = createShopperMobilePreview({ clock: () => new Date("2031-04-16T07:30:00Z"), delayMs: 0 }); fixture.loadSampleWallet();
   const initialData = fixture.initialWallet(), cells = [], effects = []; let cursor = 0, tree;
   if (qrTestOnly) initialData.qrTestOnly = true;
+  if (reviewOnly) initialData.reviewOnly = true;
   const document = new EventTarget(), window = new EventTarget();
   const hooks = { ...React,
     useState(initial) { const i = cursor++; if (!(i in cells)) cells[i] = typeof initial === "function" ? initial() : initial; return [cells[i], value => { cells[i] = typeof value === "function" ? value(cells[i]) : value; }]; },
@@ -100,8 +101,8 @@ function mountIssuedWallet(transport, { qrTestOnly = false, offer = null, schedu
     require(name) { if (Object.hasOwn(mocks, name)) return mocks[name]; if (name.startsWith("react/jsx-")) return require(name); if (name.startsWith("@babel/runtime/")) return require(`next/dist/compiled/${name}`); throw new Error(`Unexpected dependency ${name}`); } });
   const render = () => {
     cursor = 0;
-    tree = offer ? module.exports.ClaimOfferAction({ offer, shopSlug: "urban-edit", qrTestOnly, transport })
-      : module.exports.default({ initialData, transport });
+    tree = offer ? module.exports.ClaimOfferAction({ offer, shopSlug: "urban-edit", qrTestOnly, reviewOnly, transport })
+      : module.exports.default({ initialData, reviewOnly, transport });
     while (effects.length) effects.shift()();
   };
   const nodes = (root = tree) => { const found = []; function visit(value) { if (Array.isArray(value)) return value.forEach(visit); if (!value || typeof value !== "object") return; found.push(value); visit(value.props?.children); } visit(root); return found; };
@@ -491,6 +492,80 @@ test("a replacement is removed on its expiry timer", async t => {
   expire();
   assert.equal(h.current(), undefined);
   assert.ok(h.button("Show first QR"));
+});
+
+test("review-only shopper gets a test coupon and shows one code for both checks without replacement controls", async t => {
+  const calls = [];
+  const h = mountIssuedWallet(async (path, options) => {
+    calls.push({ path, options });
+    const claim = h.initialData.claims[0];
+    const credential = { token: "a".repeat(64), tokenExpiresAt: new Date(Date.now() + 60_000).toISOString() };
+    return Response.json({ ok: true, reviewOnly: true, claim, ...(path.endsWith("/credential") ? credential : {}) });
+  }, { offer: { slug: "urban-edit-ten", revision: 1 }, reviewOnly: true });
+  t.after(() => h.unmount());
+  await h.getCoupon().props.onClick();
+  const detail = h.detail();
+  assert.equal(h.issued().props.reviewOnly, true);
+  assert.equal(detail.find(node => node.type === "h4").props.children, "Review only · Redemption disabled");
+  await detail.find(node => node.props.children === "Show checkout code").props.onClick();
+  const issued = h.detail();
+  assert.deepEqual(calls.map(call => call.path), ["/api/rewards/claims", `/api/rewards/claims/${h.issued().props.claim.id}/credential`]);
+  for (const { options } of calls) {
+    assert.equal(options.method, "POST");
+    assert.equal(options.headers["X-Ruvanas-Review-Only"], "1");
+    assert.equal(options.headers["X-Ruvanas-QR-Test"], undefined);
+  }
+  assert.deepEqual(JSON.parse(calls[1].options.body), {});
+  assert.equal(issued.find(node => node.type?.name === "CheckoutQr").props.token, "a".repeat(64));
+  assert.deepEqual(issued.filter(node => node.type === "button").map(node => node.props.children), ["Hide code"]);
+  h.window.dispatchEvent(new Event("pagehide"));
+  assert.equal(h.detail().find(node => node.type?.name === "CheckoutQr"), undefined);
+});
+
+for (const action of ["Hide code", "pagehide", "visibilitychange"]) {
+  test(`review-only ${action} clears the code and warns before an explicit restart`, async t => {
+    let requests = 0;
+    const h = mountIssuedWallet(async () => Response.json({
+      ok: true, reviewOnly: true, claim: h.initialData.claims[0], token: (++requests === 1 ? "a" : "b").repeat(64),
+      tokenExpiresAt: new Date(Date.now() + 60_000).toISOString()
+    }), { reviewOnly: true });
+    t.after(() => h.unmount());
+    h.open();
+    const find = label => h.detail().find(node => node.props.children === label);
+    await find("Show checkout code").props.onClick();
+    assert.ok(find("Hide code"));
+    if (action === "Hide code") find(action).props.onClick();
+    else if (action === "pagehide") h.window.dispatchEvent(new Event(action));
+    else {
+      h.document.hidden = true;
+      h.document.dispatchEvent(new Event(action));
+      h.window.dispatchEvent(new Event("pagehide"));
+      h.document.hidden = false;
+      h.document.dispatchEvent(new Event(action));
+    }
+    assert.equal(requests, 1);
+    const nodes = h.detail();
+    assert.equal(nodes.some(node => node.type?.name === "CheckoutQr" || node.type === "output"), false);
+    assert.match(nodes.find(node => node.props.role === "status").props.children, /cashier.*Clear review.*new code replaces/i);
+    assert.equal(find("Show checkout code"), undefined);
+    await find("Restart with a new code").props.onClick();
+    assert.equal(requests, 2);
+    assert.equal(h.detail().find(node => node.type?.name === "CheckoutQr").props.token, "b".repeat(64));
+  });
+}
+
+test("review-only issued wallet refresh keeps the test and refuses an ordinary checkout code", async t => {
+  const h = mountIssuedWallet(async path => {
+    if (path === "/api/rewards/claims?page=1") return Response.json(h.initialData);
+    return Response.json({ ok: true, claim: h.initialData.claims[0], token: "b".repeat(64),
+      tokenExpiresAt: new Date(Date.now() + 60_000).toISOString() });
+  }, { reviewOnly: true });
+  t.after(() => h.unmount());
+  await h.refresh().props.onClick(); h.render();
+  assert.equal(h.open().props.reviewOnly, true);
+  await h.detail().find(node => node.props.children === "Show checkout code").props.onClick();
+  assert.equal(h.detail().find(node => node.type?.name === "CheckoutQr"), undefined);
+  assert.ok(h.detail().find(node => node.props.role === "alert"));
 });
 
 test("ordinary shoppers keep normal checkout with no test controls", async t => {

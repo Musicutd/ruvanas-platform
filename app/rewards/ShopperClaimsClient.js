@@ -12,7 +12,7 @@ import shopperStyles from "./shopper-discovery.module.css";
 
 const terminalAccessCodes = new Set(["UNAUTHENTICATED", "FORBIDDEN", "NOT_ENTITLED", "FEATURE_DISABLED"]);
 
-function CheckoutQr({ token, qrTestOnly = false }) {
+function CheckoutQr({ token, qrTestOnly = false, reviewOnly = false }) {
   const canvas = useRef(null), [state, setState] = useState("PREPARING");
   useEffect(() => {
     let cancelled = false;
@@ -27,7 +27,7 @@ function CheckoutQr({ token, qrTestOnly = false }) {
     }).catch(() => { if (!cancelled) setState("UNAVAILABLE"); }).finally(() => { staging.width = 0; staging.height = 0; });
     return () => { cancelled = true; if (target) { target.width = 0; target.height = 0; } staging.width = 0; staging.height = 0; };
   }, [token]);
-  return <div className={styles.qr}><canvas ref={canvas} role="img" aria-label="Private checkout QR code" hidden={state !== "READY"} />{state !== "READY" && <p className={styles.help} role="status">{state === "PREPARING" ? "Preparing your QR code…" : "QR code unavailable. Use the private text code below."}</p>}{!qrTestOnly && <p className={styles.help}>Shop staff can scan this QR or enter the same code below. Scanning alone does not redeem your coupon.</p>}</div>;
+  return <div className={styles.qr}><canvas ref={canvas} role="img" aria-label="Private checkout QR code" hidden={state !== "READY"} />{state !== "READY" && <p className={styles.help} role="status">{state === "PREPARING" ? "Preparing your QR code…" : "QR code unavailable. Use the private text code below."}</p>}{!qrTestOnly && !reviewOnly && <p className={styles.help}>Shop staff can scan this QR or enter the same code below. Scanning alone does not redeem your coupon.</p>}</div>;
 }
 
 function ClaimUsage({ claim, compact = false }) {
@@ -41,11 +41,11 @@ function ClaimUsage({ claim, compact = false }) {
   </div>;
 }
 
-function WalletClaimCard({ claim, onOpen }) {
+function WalletClaimCard({ claim, onOpen, reviewOnly }) {
   const summary = shopperCouponSummary(claim.terms);
   const history = claim.status === "REDEEMED" || claim.status === "REVERSED";
   return <article className={styles.card}>
-    <div className={styles.topline}><span className={styles.walletBrand}>RUVANAS REWARDS</span><span className={styles.badge}>{claim.status.toLowerCase().replaceAll("_", " ")}</span></div>
+    <div className={styles.topline}><span className={styles.walletBrand}>RUVANAS REWARDS</span><span className={styles.badge}>{reviewOnly && claim.status === "READY" ? "Review only" : claim.status.toLowerCase().replaceAll("_", " ")}</span></div>
     <p className={styles.walletBenefit}>{summary.benefit}</p><h2>{claim.shop.name}</h2><p>{claim.terms.title}</p>
     <ClaimUsage claim={claim} compact />
     <p className={styles.walletExpiry}>Checkout voucher expires {offerDateLabel(claim.expiresAt, claim.terms.timezone)} · {claim.terms.timezone}</p>
@@ -73,7 +73,7 @@ function matchesIssuedVoucher(issued, received) {
     Object.keys(issued.terms).every(key => received.terms?.[key] === issued.terms[key]);
 }
 
-function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact = false, qrTestOnly = false }) {
+function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact = false, qrTestOnly = false, reviewOnly = false }) {
   const [code, setCode] = useState(null), [busy, setBusy] = useState(false), [error, setError] = useState(""), [message, setMessage] = useState("");
   const [retry, setRetry] = useState(null);
   const active = useRef(null), alive = useRef(true), testStarted = useRef(false);
@@ -84,7 +84,9 @@ function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact =
   }
   function restartTest() {
     clearCode();
-    setMessage("Code cleared. For a new test, ask the cashier to tap “Start again” if shown.");
+    setMessage(reviewOnly
+      ? "Code hidden. If the cashier has already scanned it, they can finish both checks. To restart, ask them to tap “Clear review” first. A new code replaces the old one."
+      : "Code cleared. For a new test, ask the cashier to tap “Start again” if shown.");
   }
   useEffect(() => {
     alive.current = true;
@@ -92,23 +94,23 @@ function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact =
   }, []);
   useEffect(() => {
     const leaving = () => {
-      if (!qrTestOnly) clearCode();
+      if (!qrTestOnly && !reviewOnly) clearCode();
       else if (testStarted.current || active.current) restartTest();
     };
     const hidden = () => { if (document.hidden) leaving(); };
     document.addEventListener("visibilitychange", hidden); window.addEventListener("pagehide", leaving);
     return () => { document.removeEventListener("visibilitychange", hidden); window.removeEventListener("pagehide", leaving); };
-  }, [qrTestOnly]);
+  }, [qrTestOnly, reviewOnly]);
   useEffect(() => { clearCode(); }, [claim.id, claim.status]);
   const expiresAt = code?.expiresAt ?? retry?.expiresAt;
   useEffect(() => {
     if (!expiresAt) return;
-    const timer = setTimeout(() => { clearCode(); setMessage(qrTestOnly ? "This QR expired. Restart the test on both devices." : "The checkout code has expired. Request a fresh code if this coupon is still available."); }, Math.max(0, Date.parse(expiresAt) - Date.now()));
+    const timer = setTimeout(() => { clearCode(); setMessage(reviewOnly ? "This code expired. Restart the test with the cashier." : qrTestOnly ? "This QR expired. Restart the test on both devices." : "The checkout code has expired. Request a fresh code if this coupon is still available."); }, Math.max(0, Date.parse(expiresAt) - Date.now()));
     return () => clearTimeout(timer);
-  }, [expiresAt, qrTestOnly]);
+  }, [expiresAt, qrTestOnly, reviewOnly]);
   const summary = shopperCouponSummary(claim.terms), ready = claim.status === "READY" && Date.parse(claim.expiresAt) > Date.now();
   async function showCode() {
-    if (!ready || active.current || document.hidden || (qrTestOnly && code?.replacement)) return;
+    if (!ready || active.current || document.hidden || (reviewOnly && code) || (qrTestOnly && code?.replacement)) return;
     // Keep the version and comparison data in memory for an explicit retry.
     // A lost response must never silently issue a new first code.
     const original = qrTestOnly && code ? { version: code.version, fingerprint: code.fingerprint, expiresAt: code.expiresAt } : retry;
@@ -132,7 +134,7 @@ function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact =
     }, 15_000);
     try {
       const result = await checkoutRequest(transport, `/api/rewards/claims/${encodeURIComponent(claim.id)}/credential`, {
-        method: "POST", body: original ? { replaceVersion: original.version } : {}, signal: controller.signal, qrTestOnly
+        method: "POST", body: original ? { replaceVersion: original.version } : {}, signal: controller.signal, qrTestOnly, reviewOnly
       });
       if (!current()) return;
       if (result.claim?.id !== claim.id || result.claim.status !== "READY" || result.claim.receipt !== null ||
@@ -151,7 +153,7 @@ function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact =
       if (!qrTestOnly) onUpdate?.(result.claim);
       // Leaving can happen between the response and React painting the code.
       // Let the page lifecycle handler clear even a queued first QR.
-      else testStarted.current = true;
+      if (qrTestOnly || reviewOnly) testStarted.current = true;
       setRetry(null);
       setCode({ token: result.token, expiresAt: result.tokenExpiresAt, version: result.qrVersion, fingerprint, replacement: Boolean(original) });
     } catch (problem) { if (current()) fail(problem?.code); }
@@ -166,10 +168,28 @@ function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact =
     catch { setMessage("Copy is unavailable here. Select the code and copy it manually."); }
   }
   return <section className={styles.detail} aria-label="Your issued coupon">
-    <div className={styles.topline}><span className={styles.badge}>{claim.status === "REVERSED" ? "Redemption reversed" : claim.status === "REDEEMED" ? "Redeemed" : ready ? qrTestOnly ? "QR test only" : "Ready for checkout" : "Not available"}</span><span className={styles.help}>Issued terms · version {claim.revision}</span></div>
+    <div className={styles.topline}><span className={styles.badge}>{claim.status === "REVERSED" ? "Redemption reversed" : claim.status === "REDEEMED" ? "Redeemed" : ready ? reviewOnly ? "Review only" : qrTestOnly ? "QR test only" : "Ready for checkout" : "Not available"}</span><span className={styles.help}>Issued terms · version {claim.revision}</span></div>
     {!compact && <><p className={styles.benefit}>{summary.benefit}</p><h3>{claim.terms.title}</h3><p className={styles.shop}>{claim.shop.name}</p></>}
     {!(qrTestOnly && ready) && <ClaimUsage claim={claim} />}
-    {claim.receipt ? <Receipt receipt={claim.receipt} /> : ready && qrTestOnly ? (
+    {claim.receipt ? <Receipt receipt={claim.receipt} /> : ready && reviewOnly ? (
+      <section className={styles.qrTest} aria-label="Cashier review test">
+        <h4>Review only · Redemption disabled</h4>
+        {!code ? <>
+          {message ? <p className={styles.notice} role="status">{message}</p>
+            : <p>Start when the cashier at {claim.shop.name} is ready. Showing a new code replaces any previous code, so the cashier must scan again.</p>}
+          <button type="button" className={styles.primary} disabled={busy} onClick={showCode}>{busy ? "Preparing code…" : message ? "Restart with a new code" : "Show checkout code"}</button>
+        </> : <>
+          <p>Ask the cashier to scan once. Keep this screen open for both checks.</p>
+          <CheckoutQr token={code.token} reviewOnly />
+          <p className={styles.help}>Finish by {offerDateLabel(code.expiresAt, claim.terms.timezone)} ({claim.terms.timezone}).</p>
+          <details>
+            <summary>Private text code</summary>
+            <output aria-label="Checkout code" className={styles.code}>{code.token}</output>
+          </details>
+          <button type="button" className={styles.textButton} onClick={restartTest}>Hide code</button>
+        </>}
+      </section>
+    ) : ready && qrTestOnly ? (
       <section className={styles.qrTest} aria-label="QR replacement test">
         <h4 aria-live="polite">{busy ? "Preparing QR…" : retry ? "Replacement not confirmed" : !code ? "Start a QR test" : code.replacement ? "Replacement QR ready" : "First QR ready"}</h4>
         {error && <p className={styles.error} role="alert">{error}</p>}
@@ -200,12 +220,12 @@ function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact =
       {code && <button type="button" className={styles.textButton} disabled={busy} onClick={showCode}>Get a fresh code</button>}<p className={styles.help}>Codes expire within five minutes and hide when you leave this page. A fresh code replaces the previous one.</p>
     </section> : <p className={styles.notice}>This issued coupon cannot currently be used. Refresh your coupons to check its latest status.</p>}
     <details className={styles.terms}><summary>Voucher conditions and limits</summary><dl className={styles.facts}><div><dt>Minimum spend</dt><dd>{summary.spend}</dd></div><div><dt>Coupon expires</dt><dd>{offerDateLabel(claim.expiresAt, claim.terms.timezone)}<small>{claim.terms.timezone}</small></dd></div><div><dt>Offer use limits</dt><dd>{summary.usage}<small>{summary.daily}</small></dd></div></dl><p>{claim.terms.description}</p><p className={styles.preWrap}>{claim.terms.legalTerms}</p>{claim.terms.exclusions && <p><strong>Exclusions: </strong>{claim.terms.exclusions}</p>}<p>{summary.combinable}. {summary.pause}</p><p>The offer allows up to {claim.terms.totalLimit} successful uses across all shoppers. These limits are checked at checkout; a coupon does not reserve a use.</p><p>Offer dates: {summary.starts} to {summary.ends} ({claim.terms.timezone}).</p></details>
-    {!qrTestOnly && claim.terms.usage === "REUSABLE" && <p className={styles.help}>After a successful use, return to the offer to get a new coupon. Lifetime and daily use limits still apply.</p>}
-    {!(qrTestOnly && ready) && error && <p className={styles.error} role="alert">{error}</p>}{!(qrTestOnly && ready) && message && <p className={styles.notice} role="status">{message}</p>}
+    {!qrTestOnly && !reviewOnly && claim.terms.usage === "REUSABLE" && <p className={styles.help}>After a successful use, return to the offer to get a new coupon. Lifetime and daily use limits still apply.</p>}
+    {!(qrTestOnly && ready) && error && <p className={styles.error} role="alert">{error}</p>}{!((qrTestOnly || reviewOnly) && ready) && message && <p className={styles.notice} role="status">{message}</p>}
   </section>;
 }
 
-export function ClaimOfferAction({ shopSlug, offer, transport = checkoutTransport, qrTestOnly = false }) {
+export function ClaimOfferAction({ shopSlug, offer, transport = checkoutTransport, qrTestOnly = false, reviewOnly = false }) {
   const [claim, setClaim] = useState(null), [busy, setBusy] = useState(false), [error, setError] = useState("");
   const attempt = useRef(null), pending = useRef(false), active = useRef(null), alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; active.current?.abort(); attempt.current = null; }; }, []);
@@ -216,7 +236,7 @@ export function ClaimOfferAction({ shopSlug, offer, transport = checkoutTranspor
     pending.current = true; setBusy(true); setError("");
     const controller = new AbortController(); active.current = controller; const timer = setTimeout(() => controller.abort(), 15_000);
     try {
-      const result = await checkoutRequest(transport, "/api/rewards/claims", { method: "POST", body: { ...payload, idempotencyKey: attempt.current.key }, signal: controller.signal, qrTestOnly });
+      const result = await checkoutRequest(transport, "/api/rewards/claims", { method: "POST", body: { ...payload, idempotencyKey: attempt.current.key }, signal: controller.signal, qrTestOnly, reviewOnly });
       if (alive.current && (result.qrTestOnly === true) !== qrTestOnly) {
         setError("QR test mode has changed. Reload the page before continuing.");
         return;
@@ -225,9 +245,9 @@ export function ClaimOfferAction({ shopSlug, offer, transport = checkoutTranspor
     } catch (problem) { if (alive.current) setError(checkoutMessage(problem.code)); }
     finally { clearTimeout(timer); pending.current = false; active.current = null; if (alive.current) setBusy(false); }
   }
-  if (claim) return <IssuedClaim qrTestOnly={qrTestOnly} key={claim.id} claim={claim} transport={transport} onUpdate={setClaim} compact />;
-  if (qrTestOnly) return <section className={styles.claimAction} aria-label="Get a test coupon">
-    <h3>Test a QR code</h3>
+  if (claim) return <IssuedClaim qrTestOnly={qrTestOnly} reviewOnly={reviewOnly} key={claim.id} claim={claim} transport={transport} onUpdate={setClaim} compact />;
+  if (qrTestOnly || reviewOnly) return <section className={styles.claimAction} aria-label="Get a test coupon">
+    <h3>{reviewOnly ? "Review only · Redemption disabled" : "Test a QR code"}</h3>
     <p>Get a coupon and check it with the cashier. No uses or savings will change.</p>
     <button type="button" className={styles.primary} disabled={busy} onClick={getCoupon}>{busy ? "Getting your coupon…" : "Get test coupon"}</button>
     {error && <p className={styles.error} role="alert">{error}</p>}
@@ -235,7 +255,7 @@ export function ClaimOfferAction({ shopSlug, offer, transport = checkoutTranspor
   return <section className={styles.claimAction} aria-label="Get this coupon"><h3>Ready to use your voucher?</h3><p>Get a voucher for these terms, then show its checkout code to the shop.</p><button type="button" className={styles.primary} disabled={busy} onClick={getCoupon}>{busy ? "Getting your coupon…" : error ? "Retry getting coupon" : "Get coupon"}</button><p className={styles.help}>Only staff-confirmed redemption uses your allowance. Getting a voucher does not reserve availability.</p>{error && <p className={styles.error} role="alert">{error}</p>}</section>;
 }
 
-export default function ShopperClaimsClient({ initialData, qrTestOnly = false, transport = checkoutTransport, previewOnly = false, onBrowse, onSavings, onAccount }) {
+export default function ShopperClaimsClient({ initialData, qrTestOnly = false, reviewOnly = initialData?.reviewOnly === true, transport = checkoutTransport, previewOnly = false, onBrowse, onSavings, onAccount }) {
   const [data, setData] = useState({ claims: [], page: 1, hasMore: false, ...initialData }), [selected, setSelected] = useState(null), [busy, setBusy] = useState(false), [error, setError] = useState(initialData?.ok === false ? checkoutMessage(initialData.code) : "");
   const [accessUnavailable, setAccessUnavailable] = useState(false);
   const active = useRef(null), sequence = useRef(0), accessLost = useRef(false), alive = useRef(true);
@@ -265,22 +285,25 @@ export default function ShopperClaimsClient({ initialData, qrTestOnly = false, t
     if (accessLost.current || !alive.current) return;
     active.current?.abort(); const request = ++sequence.current, controller = new AbortController(); active.current = controller;
     const timer = setTimeout(() => controller.abort(), 15_000); setBusy(true); setError(""); setSelected(null); setData({ claims: [], page, hasMore: false });
-    try { const result = await checkoutRequest(guardedTransport, `/api/rewards/claims?page=${page}`, { signal: controller.signal }); if (sequence.current === request) setData(result); }
+    try { const result = await checkoutRequest(guardedTransport, `/api/rewards/claims?page=${page}`, { signal: controller.signal, reviewOnly }); if (sequence.current === request) setData(result); }
     catch (problem) { if (sequence.current === request) setError(checkoutMessage(problem.code)); }
     finally { clearTimeout(timer); if (sequence.current === request) { setBusy(false); active.current = null; } }
   }
   function updateClaim(claim) { if (accessLost.current || !alive.current) return; setSelected(claim); setData(current => ({ ...current, claims: current.claims.map(item => item.id === claim.id ? claim : item) })); }
   const testing = qrTestOnly || data.qrTestOnly === true;
+  if ((testing && reviewOnly) || (data.ok === true && reviewOnly !== (data.reviewOnly === true))) {
+    return <main><p role="alert">Checkout mode has changed. Reload the page before continuing.</p></main>;
+  }
   return <main className={`${styles.page} ${shopperStyles.page}`}>
     {previewOnly && <p className={styles.preview}><strong>LOCAL PREVIEW</strong> · Sample vouchers only · No live checkout or accounts</p>}
     <ShopperHeader onHome={onBrowse} />
-    <div className={styles.container}><div className={styles.heading}><div><p className={styles.eyebrow}>YOUR REWARDS</p><h1>My vouchers</h1><p>{testing ? "QR testing mode · Open an unused voucher to check a replacement code." : "Ready for your next visit. Open a voucher to show it at the shop."}</p></div><button type="button" className={styles.secondary} disabled={busy || accessUnavailable} onClick={() => refresh()}>Refresh vouchers</button></div>
-      {selected ? <><button type="button" className={styles.textButton} onClick={() => refresh()}>← Back to my vouchers</button><IssuedClaim qrTestOnly={testing} key={selected.id} claim={selected} transport={guardedTransport} onUpdate={updateClaim} /></> : <section className={styles.cards} aria-label="Your coupons">{data.claims.map(claim => <WalletClaimCard key={claim.id} claim={claim} onOpen={setSelected} />)}</section>}
+    <div className={styles.container}><div className={styles.heading}><div><p className={styles.eyebrow}>YOUR REWARDS</p><h1>My vouchers</h1><p>{reviewOnly ? "Review only · Redemption disabled. Open an unused voucher for the cashier test." : testing ? "QR testing mode · Open an unused voucher to check a replacement code." : "Ready for your next visit. Open a voucher to show it at the shop."}</p></div><button type="button" className={styles.secondary} disabled={busy || accessUnavailable} onClick={() => refresh()}>Refresh vouchers</button></div>
+      {selected ? <><button type="button" className={styles.textButton} onClick={() => refresh()}>← Back to my vouchers</button><IssuedClaim qrTestOnly={testing} reviewOnly={reviewOnly} key={`${selected.id}:${testing}:${reviewOnly}`} claim={selected} transport={guardedTransport} onUpdate={updateClaim} /></> : <section className={styles.cards} aria-label="Your coupons">{data.claims.map(claim => <WalletClaimCard reviewOnly={reviewOnly} key={claim.id} claim={claim} onOpen={setSelected} />)}</section>}
       {!selected && !busy && !error && data.claims.length === 0 && <p className={styles.notice}>No coupons on this page. Browse a shop’s offers to get one, or continue to the next page if available.</p>}
       {busy && <p role="status">Loading your coupons…</p>}{error && <p className={styles.error} role="alert">{error}</p>}
       {accessUnavailable && <a href="/rewards/sign-in">Sign in to Rewards</a>}
       {!selected && !error && <div className={styles.pagination}><button type="button" className={styles.secondary} disabled={busy || data.page <= 1} onClick={() => refresh(data.page - 1)}>← Previous</button><span>Page {data.page}</span><button type="button" className={styles.secondary} disabled={busy || !data.hasMore} onClick={() => refresh(data.page + 1)}>Next →</button></div>}
-      <footer className={styles.footer}>{testing ? "Keep the codes private. QR tests don’t use your vouchers or change your savings." : "A checkout code is private and temporary. The shop must validate it before applying the offer. This is coupon confirmation, not payment processing."}</footer>
+      <footer className={styles.footer}>{reviewOnly ? "Keep your code private. The cashier can review it without using your voucher or changing your savings." : testing ? "Keep the codes private. QR tests don’t use your vouchers or change your savings." : "A checkout code is private and temporary. The shop must validate it before applying the offer. This is coupon confirmation, not payment processing."}</footer>
     </div>
     <ShopperNav active="wallet" onExplore={onBrowse} onSavings={onSavings} onAccount={onAccount} />
   </main>;

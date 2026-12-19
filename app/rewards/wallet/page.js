@@ -10,5 +10,5 @@ export default async function ShopperWalletPage() {
   if (!checkout.enabled) notFound();
   const { loadShopperWalletPage } = await import("@/lib/retail-rewards/checkout-server");
   const result = await loadShopperWalletPage();
-  return <ShopperClaimsClient qrTestOnly={checkout.qrTestOnly === true} initialData={JSON.parse(JSON.stringify(result))} />;
+  return <ShopperClaimsClient qrTestOnly={checkout.qrTestOnly === true} reviewOnly={checkout.reviewOnly === true} initialData={JSON.parse(JSON.stringify(result))} />;
 }
