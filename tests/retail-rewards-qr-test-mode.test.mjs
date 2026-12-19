@@ -33,17 +33,17 @@ function setup(t) {
   const transport = async (path, options) => {
     assert.equal(path, "/api/retail-rewards/checkout/validate");
     assert.equal(options.cache, "no-store");
-    assert.equal(options.headers["X-Ruvanas-QR-Test"], "1");
+    assert.equal(options.headers["X-Ruvanas-QR-Test"], "2");
     return handlers.validate(post(JSON.parse(options.body), options.headers));
   };
-  const credential = (body, id = "claim-one") => handlers.credential(post(body, { "X-Ruvanas-QR-Test": "1" }), id);
+  const credential = (body, id = "claim-one") => handlers.credential(post(body, { "X-Ruvanas-QR-Test": "2" }), id);
   const getQr = async (body = {}, id) => {
     const response = await credential(body, id);
     assert.equal(response.status, 200);
     assert.match(response.headers.get("cache-control"), /no-store/);
     const data = await response.json();
     assert.equal(data.qrTestOnly, true);
-    assert.match(data.qrVersion, /^[0-9a-f]{64}$/);
+    assert.ok(/^[0-9a-f]{64}\.[0-9a-f]{64}$/.test(data.qrVersion));
     assert.ok(data.qrVersion !== data.token);
     return data;
   };
@@ -83,23 +83,53 @@ test("even a stale checkout, malformed body or high amount cannot use the redemp
   }
   assert.deepEqual(calls, []);
   assert.deepEqual(f.calls, []);
-  assert.equal((await handlers.validate(post({ ...scan(CODE), qrTestOnly: false }))).status, 400);
+  assert.equal((await handlers.validate(post({ ...scan(CODE), qrTestOnly: false }, { "X-Ruvanas-QR-Test": "2" }))).status, 400);
+  assert.equal(f.data.receipts.length, 0);
+});
+
+test("private test blocks stale checkout and legacy three-step clients before lookup or mutation", async t => {
+  const { f, handlers, calls, post } = setup(t);
+  for (const headers of [{}, { "X-Ruvanas-QR-Test": "1" }, { "X-Ruvanas-QR-Test": "2, 1" }]) {
+    for (const operation of ["claim", "credential", "validate"]) {
+      const request = post(operation === "validate" ? scan(CODE) : {}, headers);
+      const response = await handlers[operation](request, "claim-one");
+      assert.equal(response.status, 403);
+      assert.equal((await response.json()).code, "FEATURE_DISABLED");
+    }
+  }
+  assert.deepEqual(calls, []);
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.data.receipts.length, 0);
+});
+
+for (const sameDeadline of [false, true]) test(`restarting the shopper cannot pass as a replacement with ${sameDeadline ? "the same" : "a later"} expiry`, async t => {
+  const { f, getQr, check } = setup(t);
+  if (sameDeadline) f.data.claims[0].expiresAt = new Date(+NOW + 240_000);
+  const original = await getQr();
+  const first = await check(null, original.token);
+  f.now = new Date(+NOW + 11_000);
+  const restarted = await getQr();
+  assert.equal(original.tokenExpiresAt === restarted.tokenExpiresAt, sameDeadline);
+  const missing = await check(first);
+  await assert.rejects(check(missing, restarted.token), { code: "OUT_OF_SEQUENCE" });
+  const unrelated = await getQr({ replaceVersion: restarted.qrVersion });
+  await assert.rejects(check(missing, unrelated.token), { code: "OUT_OF_SEQUENCE" });
   assert.equal(f.data.receipts.length, 0);
 });
 
 test("guided check uses real validation through HTTP, proves same-claim replacement and leaves the voucher intact", async t => {
-  const { f, handlers, issue, check } = setup(t);
+  const { f, handlers, getQr, check } = setup(t);
   const current = async () => (await handlers.wallet(new Request(f.env.RUVANAS_PUBLIC_URL))).json();
   const wallet = await current();
   assert.ok(wallet.ok && wallet.qrTestOnly);
   const shops = await (await handlers.staffLocations(new Request(f.env.RUVANAS_PUBLIC_URL))).json();
   assert.deepEqual(shops.locations.map(s => s.id), [locationId]);
   assert.equal(shops.qrTestOnly, true);
-  const one = await issue(), first = await check(null, checkoutQrPayload(one));
+  const { token: one, qrVersion } = await getQr(), first = await check(null, checkoutQrPayload(one));
   assert.equal(first.step, "replace");
   await assert.rejects(check(first), { code: "STILL_VALID" });
   f.now = new Date(+NOW + 1500);
-  const two = await issue();
+  const { token: two } = await getQr({ replaceVersion: qrVersion });
   assert.ok(one !== two);
   const old = await check(first);
   assert.equal(old.step, "replacement");
@@ -129,7 +159,7 @@ for (const lostReply of [false, true]) {
     const send = async (path, options) => {
       assert.equal(path, "/api/rewards/claims/claim-one/credential");
       assert.equal(options.body, JSON.stringify(request));
-      assert.equal(options.headers["X-Ruvanas-QR-Test"], "1");
+      assert.equal(options.headers["X-Ruvanas-QR-Test"], "2");
       attempts++;
       if (attempts === 1 && !lostReply) throw new TypeError("Connection lost");
       const response = await handlers.credential(post(JSON.parse(options.body), options.headers), "claim-one");
@@ -170,6 +200,34 @@ for (const lostReply of [false, true]) {
   });
 }
 
+test("a mixed, stale or incomplete version cannot rotate a QR or recover it after a lost response", async t => {
+  const { f, credential, getQr, check } = setup(t);
+  const first = await getQr(), second = await getQr();
+  const halves = [first, second].map(q => q.qrVersion.split("."));
+  const mixed = [halves[0][0] + "." + halves[1][1], halves[1][0] + "." + halves[0][1]];
+  const firstScan = await check(null, second.token);
+  const reject = async () => {
+    for (const replaceVersion of mixed) {
+      const response = await credential({ replaceVersion });
+      assert.equal(response.status, 409);
+      assert.equal(Object.hasOwn(await response.json(), "token"), false);
+    }
+    for (const replaceVersion of halves.flat()) assert.equal((await credential({ replaceVersion })).status, 400);
+  };
+  await reject();
+  await assert.rejects(check(firstScan), { code: "STILL_VALID" });
+  const fresh = await getQr({ replaceVersion: second.qrVersion });
+  await reject();
+  const review = await f.service.validate(scan(fresh.token));
+  assert.ok(review.review.qrTest.scanId === firstScan.nextScanId);
+  const projection = JSON.stringify(review);
+  for (const secret of [...halves.flat(), ...fresh.qrVersion.split("."), fresh.token, second.token]) {
+    assert.ok(!projection.includes(secret));
+  }
+  assert.equal((await check(await check(firstScan), fresh.token)).step, "passed");
+  assert.equal(f.data.receipts.length, 0);
+});
+
 test("a stale replacement retry cannot rotate or disclose a newer pair", async t => {
   const { f, credential, getQr, check } = setup(t);
   const original = await getQr(), stale = { replaceVersion: original.qrVersion };
@@ -192,10 +250,11 @@ test("only exact test replacement requests are accepted and ordinary checkout ne
   const original = await getQr(), request = { replaceVersion: original.qrVersion };
   const before = f.calls.length;
   for (const body of [null, [], { version: original.qrVersion }, { ...request, token: original.token },
-    ...[null, 1, {}, ["a".repeat(64)], "A".repeat(64), "a".repeat(63), "a".repeat(65)].map(replaceVersion => ({ replaceVersion }))]) {
+    ...[null, 1, {}, ["a".repeat(64)], "A".repeat(64), "a".repeat(63), "a".repeat(64), "a".repeat(65),
+      original.qrVersion + ".", original.qrVersion.slice(1)].map(replaceVersion => ({ replaceVersion }))]) {
     assert.equal((await credential(body)).status, 400);
   }
-  assert.equal((await handlers.credential(post(request), "claim-one")).status, 400);
+  assert.equal((await handlers.credential(post(request), "claim-one")).status, 403);
   assert.equal((await handlers.credential(post(request, { "X-Ruvanas-QR-Test": "0" }), "claim-one")).status, 403);
   f.env[flag] = "false";
   assert.equal((await credential(request)).status, 403);
@@ -285,30 +344,30 @@ test("expiry, auth failure, service failure and arbitrary 404 pages are never cr
 });
 
 test("temporary eligibility loss does not count as a replaced QR even when the response is a 404", async t => {
-  const { f, issue, check } = setup(t);
-  const one = await issue(), first = await check(null, one);
+  const { f, getQr, check } = setup(t);
+  const one = await getQr(), first = await check(null, one.token);
   f.data.shoppers[0].status = "DISABLED";
   await assert.rejects(check(first), { code: "CLAIM_UNAVAILABLE", status: 404 });
   f.data.shoppers[0].status = "ACTIVE";
   await assert.rejects(check(first), { code: "STILL_VALID" });
-  const fresh = await issue();
-  assert.equal((await check(await check(first), fresh)).step, "passed");
+  const fresh = await getQr({ replaceVersion: one.qrVersion });
+  assert.equal((await check(await check(first), fresh.token)).step, "passed");
   assert.equal(f.data.receipts.length, 0);
 });
 
 test("rotation during the final eligibility read cannot validate the original QR", async t => {
-  const { f, issue, check } = setup(t);
-  const one = await issue(), first = await check(null, one);
+  const { f, getQr, check } = setup(t);
+  const one = await getQr(), first = await check(null, one.token);
   const read = f.db.rewardOffer.findFirst.bind(f.db.rewardOffer);
   let count = 0, replacement;
   f.db.rewardOffer.findFirst = async query => {
     const result = await read(query);
-    if (++count === 2) replacement = await issue();
+    if (++count === 2) replacement = await getQr({ replaceVersion: one.qrVersion });
     return result;
   };
   await assert.rejects(check(first), { code: "CLAIM_UNAVAILABLE" });
   assert.ok(replacement);
-  assert.equal((await check(await check(first), replacement)).step, "passed");
+  assert.equal((await check(await check(first), replacement.token)).step, "passed");
   assert.equal(f.data.receipts.length, 0);
 });
 
@@ -337,9 +396,11 @@ test("only an explicit test miss on the same scan and session can advance, and l
 test("a stale test tab cannot issue, rotate or redeem after normal checkout returns", async t => {
   const { f, handlers, post, calls } = setup(t);
   f.env[flag] = "false";
-  const stale = () => post({}, { "X-Ruvanas-QR-Test": "1" });
-  for (const operation of ["claim", "credential", "validate", "redeem"]) {
-    assert.equal((await handlers[operation](stale(), "claim-one")).status, 403);
+  for (const version of ["1", "2"]) {
+    for (const operation of ["claim", "credential", "validate", "redeem"]) {
+      const stale = post({}, { "X-Ruvanas-QR-Test": version });
+      assert.equal((await handlers[operation](stale, "claim-one")).status, 403);
+    }
   }
   assert.equal(calls.length, 0);
   assert.equal(f.calls.length, 0);
