@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import vm from "node:vm";
 import * as adapter from "../lib/retail-rewards/connected-voucher-ui.mjs";
+import * as checkoutUi from "../lib/retail-rewards/checkout-ui.mjs";
 import * as shopper from "../lib/retail-rewards/shopper-ui.mjs";
 import * as offers from "../lib/retail-rewards/offer-contracts.mjs";
 import { createShopperMobilePreview } from "./fixtures/shopper-mobile-preview.mjs";
@@ -13,7 +14,7 @@ import { savedWalletNextRequest, SAVED_WALLET_TEST_ORIGIN } from "./fixtures/sav
 const require = createRequire(import.meta.url), React = require("react"), babel = require("next/dist/compiled/babel/core");
 const code = babel.transformSync(readFileSync(new URL("../app/rewards/ConnectedShopperDashboard.js", import.meta.url), "utf8"), { filename: "ConnectedShopperDashboard.js", babelrc: false, configFile: false, envName: "test", presets: [require.resolve("next/babel")] }).code;
 const NOW = "2026-11-22T12:00:00.000Z";
-function mount({ handler, initialWallet, failWallet = false, bookmarks = new Map(), enableBilling = false } = {}) {
+function mount({ handler, initialWallet, failWallet = false, bookmarks = new Map(), enableBilling = false, qrTestOnly = false } = {}) {
   const preview = createShopperMobilePreview({ clock: () => new Date(NOW), delayMs: 0 }); preview.state.savingsMode = "unavailable";
   const cells = [], effects = [], requests = []; let cursor = 0, tree, unmounted = false, afterUnmount = 0, failedWallet = failWallet;
   const walletHttp = createShopperSavedWalletHttp({
@@ -50,14 +51,14 @@ function mount({ handler, initialWallet, failWallet = false, bookmarks = new Map
     return preview.transport(path, options);
   }
   const mocks = { react: hooks, "./ShopperVoucherDashboard": { __esModule: true, default: () => null }, "./ConnectedShopBrowsePane": { __esModule: true, default: () => null, ConnectedPagination: () => null }, "./ShopperClaimsClient": { ClaimOfferAction: () => null },
-    "@/lib/retail-rewards/connected-voucher-ui.mjs": adapter, "@/lib/retail-rewards/shopper-ui.mjs": shopper, "@/lib/retail-rewards/offer-contracts.mjs": offers,
+    "@/lib/retail-rewards/connected-voucher-ui.mjs": adapter, "@/lib/retail-rewards/checkout-ui.mjs": checkoutUi, "@/lib/retail-rewards/shopper-ui.mjs": shopper, "@/lib/retail-rewards/offer-contracts.mjs": offers,
     "./connected-shopper.module.css": { __esModule: true, default: new Proxy({}, { get: (_, key) => String(key) }) } };
   const module = { exports: {} };
   const document = Object.assign(new EventTarget(), { hidden: false });
   const window = Object.assign(new EventTarget(), { location: { assign() {}, replace() {} } });
   vm.runInNewContext(code, { module, exports: module.exports, Intl, AbortController, setTimeout, clearTimeout, document, window,
     require(name) { if (Object.hasOwn(mocks, name)) return mocks[name]; if (name.startsWith("react/jsx-")) return require(name); if (name.startsWith("@babel/runtime/")) return require(`next/dist/compiled/${name}`); throw new Error(`Unexpected dependency ${name}`); } });
-  const Component = module.exports.default, props = { initialData: preview.initialData, initialWallet: initialWallet || { ok: true, items: [], page: 1, hasMore: false, savedCount: 0 }, initialSavings: preview.initialSavings(), transport, enableClaims: true, enableBilling, enableSignOut: true, onSignOut() {} };
+  const Component = module.exports.default, props = { initialData: preview.initialData, initialWallet: initialWallet || { ok: true, items: [], page: 1, hasMore: false, savedCount: 0 }, initialSavings: preview.initialSavings(), transport, enableClaims: true, enableBilling, qrTestOnly, enableSignOut: true, onSignOut() {} };
   const render = () => { cursor = 0; tree = Component(props); while (effects.length) effects.shift()(); return tree; };
   const flush = async () => { await new Promise(resolve => setTimeout(resolve, 5)); render(); };
   const pane = () => { const fragment = tree.props.renderExplore(() => null); return fragment.props.children[0].props; };
@@ -374,6 +375,40 @@ test("checkout denial inspection preserves the native response body for the exis
   const response = await h.tree.props.children.props.transport("/api/rewards/claims/issued-fixture/credential", { method: "POST", body: "{}" });
   assert.equal(response.bodyUsed, false); assert.deepEqual(await response.json(), { ok: false, code: "FORBIDDEN" });
   h.render(); assert.equal(h.tree.props.modalOpen, false); assert.equal(h.tree.props.onRedeem, undefined); h.unmount();
+});
+
+test("connected QR checkout keeps the voucher through a failed replacement, reads recovery once and clears on access loss", async t => {
+  const endpoint = "/api/rewards/claims/issued-fixture/credential";
+  const recovered = { ok: true, qrTestOnly: true, qrVersion: "b".repeat(64), token: "c".repeat(64) };
+  const success = Response.json(recovered);
+  success.clone = () => { throw new Error("A mobile QR reply must be read only once"); };
+  const replies = [Response.json({ ok: false, code: "UNAVAILABLE" }, { status: 503 }),
+    new Response('{"ok":'), success, new Response(null, { status: 403 })];
+  const h = mount({ qrTestOnly: true, handler: request => request.path === endpoint ? replies.shift() : undefined });
+  t.after(() => h.unmount());
+  await h.openShop(); const card = h.tree.props.cards[0];
+  await h.tree.props.onRedeem(card); h.render();
+  const body = { replaceVersion: "a".repeat(64) };
+  const retry = () => {
+    const { transport, qrTestOnly } = h.tree.props.children.props;
+    assert.equal(qrTestOnly, true);
+    return checkoutUi.checkoutRequest(transport, endpoint, { method: "POST", body, qrTestOnly });
+  };
+  for (const code of ["UNAVAILABLE", "QR_RESPONSE"]) {
+    await assert.rejects(retry(), { code }); h.render();
+    assert.equal(h.tree.props.modalOpen, true);
+    assert.equal(h.tree.props.children.props.checkout.offer.slug, card.offerSlug);
+  }
+  assert.deepEqual(await retry(), recovered); h.render();
+  assert.equal(success.bodyUsed, true); assert.equal(h.tree.props.modalOpen, true);
+  await assert.rejects(retry(), { code: "FORBIDDEN" }); h.render();
+  assert.equal(h.tree.props.modalOpen, false); assert.equal(h.tree.props.cards.length, 0);
+  const attempts = h.requests.filter(request => request.path === endpoint);
+  assert.equal(attempts.length, 4);
+  for (const request of attempts) {
+    assert.equal(request.headers["X-Ruvanas-QR-Test"], "1");
+    assert.deepEqual(JSON.parse(request.body), body);
+  }
 });
 
 test("a terminal savings denial also clears private wallet and current offers", async () => {

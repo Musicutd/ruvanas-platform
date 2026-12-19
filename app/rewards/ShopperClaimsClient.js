@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { shopperCouponSummary, shopperMoney, shopperVoucherUsage } from "@/lib/retail-rewards/shopper-ui.mjs";
 import { offerDateLabel } from "@/lib/retail-rewards/offer-ui.mjs";
-import { checkoutAttempt, checkoutMessage, checkoutRequest, checkoutTransport } from "@/lib/retail-rewards/checkout-ui.mjs";
+import { checkoutAttempt, checkoutMessage, checkoutRequest, checkoutTransport, inspectShopperReply, shopperQrFailure, testQrFingerprint } from "@/lib/retail-rewards/checkout-ui.mjs";
 import styles from "./shopper-claims.module.css";
 import { reversalReasonLabel } from "@/lib/retail-rewards/reversal-ui.mjs";
 import { renderCheckoutQr } from "@/lib/retail-rewards/checkout-qr.mjs";
@@ -60,42 +60,88 @@ function Receipt({ receipt }) {
   return <section className={styles.receipt} aria-label="Coupon receipt"><p className={styles.eyebrow}>{receipt.reversal ? "REDEMPTION REVERSED" : "REDEMPTION CONFIRMED"}</p><h3>{receipt.offerTitle}</h3><p>{receipt.shopName}</p><dl><div><dt>Original qualifying purchase</dt><dd>{shopperMoney(receipt.eligibleSpendMinor, receipt.currency)}</dd></div><div><dt>Original coupon saving</dt><dd>{receipt.discountMinor === null ? "Applied manually by the shop" : shopperMoney(receipt.discountMinor, receipt.currency)}</dd></div><div><dt>Recorded</dt><dd>{offerDateLabel(receipt.redeemedAt, "Europe/Malta")} · Europe/Malta</dd></div><div><dt>Confirmation</dt><dd>{receipt.id}</dd></div></dl>{receipt.reversal && <div className={styles.notice}><strong>Correction recorded</strong><p>{reversalReasonLabel(receipt.reversal.reason)} · {offerDateLabel(receipt.reversal.reversedAt, "Europe/Malta")} (Europe/Malta).</p><p>This old coupon and its code remain used. Get a fresh coupon if you still meet the offer’s current terms and limits. A replacement is not guaranteed.</p><p>No payment or refund was processed. The original receipt remains unchanged.</p></div>}<p className={styles.help}>This confirms coupon redemption. It is not a payment receipt or proof of purchase.</p></section>;
 }
 
+const qrTag = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+
+// A test credential rotates the QR only. The issued voucher and its published
+// terms are fixed snapshots. A partial reply must not replace the open card.
+function matchesIssuedVoucher(issued, received) {
+  return received.revision === issued.revision && received.createdAt === issued.createdAt &&
+    received.expiresAt === issued.expiresAt && received.shop?.slug === issued.shop.slug &&
+    received.shop?.name === issued.shop.name &&
+    Object.keys(issued.terms).every(key => received.terms?.[key] === issued.terms[key]);
+}
+
 function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact = false, qrTestOnly = false }) {
   const [code, setCode] = useState(null), [busy, setBusy] = useState(false), [error, setError] = useState(""), [message, setMessage] = useState("");
-  const pending = useRef(false), active = useRef(null), alive = useRef(true), codeEpoch = useRef(0);
-  function clearCode() { codeEpoch.current++; active.current?.abort(); setCode(null); }
+  const [retry, setRetry] = useState(null);
+  const active = useRef(null), alive = useRef(true);
+  function clearCode() {
+    active.current?.abort(); active.current = null;
+    setCode(null); setRetry(null); setBusy(false); setError(""); setMessage("");
+  }
   useEffect(() => {
     alive.current = true;
     const hidden = () => { if (document.hidden) clearCode(); }, leaving = () => clearCode();
     document.addEventListener("visibilitychange", hidden); window.addEventListener("pagehide", leaving);
-    return () => { alive.current = false; codeEpoch.current++; active.current?.abort(); document.removeEventListener("visibilitychange", hidden); window.removeEventListener("pagehide", leaving); };
+    return () => { alive.current = false; active.current?.abort(); active.current = null; document.removeEventListener("visibilitychange", hidden); window.removeEventListener("pagehide", leaving); };
   }, []);
-  useEffect(() => { clearCode(); setMessage(""); setError(""); }, [claim.id, claim.status]);
+  useEffect(() => { clearCode(); }, [claim.id, claim.status]);
+  const expiresAt = code?.expiresAt ?? retry?.expiresAt;
   useEffect(() => {
-    if (!code) return;
-    const timer = setTimeout(() => { clearCode(); setMessage(qrTestOnly ? "This QR expired. Restart the test on both devices." : "The checkout code has expired. Request a fresh code if this coupon is still available."); }, Math.max(0, Date.parse(code.expiresAt) - Date.now()));
+    if (!expiresAt) return;
+    const timer = setTimeout(() => { clearCode(); setMessage(qrTestOnly ? "This QR expired. Restart the test on both devices." : "The checkout code has expired. Request a fresh code if this coupon is still available."); }, Math.max(0, Date.parse(expiresAt) - Date.now()));
     return () => clearTimeout(timer);
-  }, [code]);
+  }, [expiresAt, qrTestOnly]);
   const summary = shopperCouponSummary(claim.terms), ready = claim.status === "READY" && Date.parse(claim.expiresAt) > Date.now();
   async function showCode() {
-    if (qrTestOnly && code?.replacement) return;
-    if (!ready || pending.current) return;
-    pending.current = true; setBusy(true); setError(""); setMessage(""); setCode(null); const epoch = ++codeEpoch.current;
-    const controller = new AbortController(); active.current = controller; const timer = setTimeout(() => controller.abort(), 15_000);
+    if (!ready || active.current || document.hidden || (qrTestOnly && code?.replacement)) return;
+    // Keep the version and comparison data in memory for an explicit retry.
+    // A lost response must never silently issue a new first code.
+    const original = qrTestOnly && code ? { version: code.version, fingerprint: code.fingerprint, expiresAt: code.expiresAt } : retry;
+    if (original && Date.parse(original.expiresAt) <= Date.now()) {
+      clearCode(); setError(shopperQrFailure("QR_EXPIRED").message); return;
+    }
+    setBusy(true); setError(""); setMessage(""); setCode(null); setRetry(original);
+    const controller = new AbortController(); active.current = controller;
+    const current = () => alive.current && active.current === controller && !document.hidden;
+    function fail(reason) {
+      if (!qrTestOnly) { setError(checkoutMessage(reason)); return; }
+      const problem = shopperQrFailure(reason);
+      setError(problem.message);
+      if (!problem.retry) setRetry(null);
+    }
+    // A mobile fetch or body reader can finish late, even after abort.
+    // Release the UI on the deadline and ignore every late completion.
+    const timer = setTimeout(() => {
+      if (!current()) return;
+      active.current = null; controller.abort(); setBusy(false); fail("QR_TIMEOUT");
+    }, 15_000);
     try {
-      const result = await checkoutRequest(transport, `/api/rewards/claims/${encodeURIComponent(claim.id)}/credential`, { method: "POST", body: {}, signal: controller.signal, qrTestOnly });
-      if (!alive.current || epoch !== codeEpoch.current || document.hidden) return;
-      if (result.claim?.id !== claim.id || result.claim.status !== "READY" || result.claim.receipt !== null || !/^[a-f0-9]{64}$/.test(result.token || "") || !Number.isFinite(Date.parse(result.tokenExpiresAt)) || Date.parse(result.tokenExpiresAt) <= Date.now()) throw new Error("Invalid code response");
-      // A stale test page must never present an ordinary checkout code.
-      if ((result.qrTestOnly === true) !== qrTestOnly || (qrTestOnly && code &&
-          (code.token === result.token || Date.parse(code.expiresAt) <= Date.now()))) {
-        setError("The QR test could not be verified. Reload the page and start again.");
-        return;
+      const result = await checkoutRequest(transport, `/api/rewards/claims/${encodeURIComponent(claim.id)}/credential`, {
+        method: "POST", body: original ? { replaceVersion: original.version } : {}, signal: controller.signal, qrTestOnly
+      });
+      if (!current()) return;
+      if (result.claim?.id !== claim.id || result.claim.status !== "READY" || result.claim.receipt !== null ||
+          !qrTag(result.token) || !Number.isFinite(Date.parse(result.tokenExpiresAt))) return fail("QR_RESPONSE");
+      let fingerprint;
+      if (qrTestOnly) {
+        if (!matchesIssuedVoucher(claim, result.claim) || Date.parse(result.tokenExpiresAt) > Date.parse(claim.expiresAt)) return fail("QR_RESPONSE");
+        try { fingerprint = await testQrFingerprint(result.token); }
+        catch { if (current()) fail("QR_BROWSER"); return; }
       }
-      onUpdate?.(result.claim);
-      setCode({ token: result.token, expiresAt: result.tokenExpiresAt, replacement: qrTestOnly && Boolean(code) });
-    } catch (problem) { if (alive.current && epoch === codeEpoch.current) setError(checkoutMessage(problem.code)); }
-    finally { clearTimeout(timer); pending.current = false; active.current = null; if (alive.current) setBusy(false); }
+      if (!current()) return;
+      if (Date.parse(result.tokenExpiresAt) <= Date.now() || (original && Date.parse(original.expiresAt) <= Date.now())) return fail("QR_EXPIRED");
+      if ((result.qrTestOnly === true) !== qrTestOnly || (qrTestOnly && !qrTag(result.qrVersion)) ||
+          (original && (result.qrVersion === original.version || fingerprint === original.fingerprint ||
+            result.tokenExpiresAt !== original.expiresAt))) return fail("QR_MISMATCH");
+      if (!qrTestOnly) onUpdate?.(result.claim);
+      setRetry(null);
+      setCode({ token: result.token, expiresAt: result.tokenExpiresAt, version: result.qrVersion, fingerprint, replacement: Boolean(original) });
+    } catch (problem) { if (current()) fail(problem?.code); }
+    finally {
+      clearTimeout(timer);
+      if (active.current === controller) { active.current = null; if (alive.current) setBusy(false); }
+    }
   }
   async function copyCode() {
     if (!code || Date.parse(code.expiresAt) <= Date.now()) { setCode(null); return; }
@@ -108,8 +154,16 @@ function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact =
     {!(qrTestOnly && ready) && <ClaimUsage claim={claim} />}
     {claim.receipt ? <Receipt receipt={claim.receipt} /> : ready && qrTestOnly ? (
       <section className={styles.qrTest} aria-label="QR replacement test">
-        <h4 aria-live="polite">{busy ? "Preparing QR…" : !code ? "Start a QR test" : code.replacement ? "Replacement QR ready" : "First QR ready"}</h4>
-        {!code ? <>
+        <h4 aria-live="polite">{busy ? "Preparing QR…" : retry ? "Replacement not confirmed" : !code ? "Start a QR test" : code.replacement ? "Replacement QR ready" : "First QR ready"}</h4>
+        {error && <p className={styles.error} role="alert">{error}</p>}
+        {message && <p className={styles.notice} role="status">{message}</p>}
+        {retry ? <>
+          <p>Keep the first scan on the cashier’s screen. Wait for “Replacement QR ready” before checking it.</p>
+          <button type="button" className={styles.primary} disabled={busy} onClick={showCode}>Retry replacement</button>
+          <button type="button" className={styles.textButton} disabled={busy} onClick={() => {
+            clearCode(); setMessage("Tap “Start again” on the cashier’s screen, then show a new first QR here.");
+          }}>Start again on both devices</button>
+        </> : !code ? <>
           <p>Use the cashier’s test screen at {claim.shop.name}. This check leaves your voucher and savings unchanged.</p>
           <button type="button" className={styles.primary} disabled={busy} onClick={showCode}>Show first QR</button>
         </> : <>
@@ -132,7 +186,7 @@ function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact =
     </section> : <p className={styles.notice}>This issued coupon cannot currently be used. Refresh your coupons to check its latest status.</p>}
     <details className={styles.terms}><summary>Voucher conditions and limits</summary><dl className={styles.facts}><div><dt>Minimum spend</dt><dd>{summary.spend}</dd></div><div><dt>Coupon expires</dt><dd>{offerDateLabel(claim.expiresAt, claim.terms.timezone)}<small>{claim.terms.timezone}</small></dd></div><div><dt>Offer use limits</dt><dd>{summary.usage}<small>{summary.daily}</small></dd></div></dl><p>{claim.terms.description}</p><p className={styles.preWrap}>{claim.terms.legalTerms}</p>{claim.terms.exclusions && <p><strong>Exclusions: </strong>{claim.terms.exclusions}</p>}<p>{summary.combinable}. {summary.pause}</p><p>The offer allows up to {claim.terms.totalLimit} successful uses across all shoppers. These limits are checked at checkout; a coupon does not reserve a use.</p><p>Offer dates: {summary.starts} to {summary.ends} ({claim.terms.timezone}).</p></details>
     {!qrTestOnly && claim.terms.usage === "REUSABLE" && <p className={styles.help}>After a successful use, return to the offer to get a new coupon. Lifetime and daily use limits still apply.</p>}
-    {error && <p className={styles.error} role="alert">{error}</p>}{message && <p className={styles.notice} role="status">{message}</p>}
+    {!(qrTestOnly && ready) && error && <p className={styles.error} role="alert">{error}</p>}{!(qrTestOnly && ready) && message && <p className={styles.notice} role="status">{message}</p>}
   </section>;
 }
 
@@ -185,12 +239,12 @@ export default function ShopperClaimsClient({ initialData, qrTestOnly = false, t
       clearDeniedAccess(response.status === 401 ? "UNAUTHENTICATED" : "FORBIDDEN");
       throw new Error("Request cancelled");
     }
-    const value = typeof response?.clone === "function" ? await response.clone().json().catch(() => null) : response;
+    const { value, reply } = await inspectShopperReply(response, options);
     if (value?.ok === false) clearDeniedAccess(value.code);
     // A response that was already in flight cannot restore private claims after
     // any other wallet/credential request has established loss of authority.
     if (accessLost.current || !alive.current) throw new Error("Request cancelled");
-    return response;
+    return reply;
   }
   async function refresh(page = data.page) {
     if (accessLost.current || !alive.current) return;

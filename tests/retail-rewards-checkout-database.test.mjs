@@ -571,7 +571,34 @@ test("RR-03c private QR test rejects a replaced code without spending a single v
     denied(await testMode.redeem(redeemInput(f, code, { eligibleSpendMinor: 6000 })), "FEATURE_DISABLED");
 
     at += 1000;
-    const fresh = ok(await testMode.credential(claim.id));
+    const issuedAt = at;
+    assert.ok(code.qrVersion);
+    const replace = () => testMode.credential(claim.id, code.qrVersion);
+    // A weak connection can leave the first write in flight when the
+    // shopper retries. Only one replacement may win for that original.
+    const [lostReply, overlapping] = (await Promise.all([replace(), replace()])).map(ok);
+    assert.ok(overlapping.token === lostReply.token && overlapping.qrVersion === lostReply.qrVersion);
+    assert.equal(overlapping.tokenExpiresAt, lostReply.tokenExpiresAt);
+    assert.ok(code.token !== lostReply.token && lostReply.qrVersion && code.qrVersion !== lostReply.qrVersion);
+    assert.equal(lostReply.tokenExpiresAt, code.tokenExpiresAt);
+    // PostgreSQL changes xmin even for an UPDATE that writes identical values.
+    const tokenRow = () => db.$queryRaw`
+      SELECT xmin::text AS version, "createdAt", "expiresAt"
+      FROM "RewardClaimToken" WHERE "claimId" = ${claim.id}`;
+    const saved = await tokenRow();
+    assert.equal(saved.length, 1);
+    assert.equal(+saved[0].createdAt, issuedAt);
+    assert.equal(+saved[0].expiresAt, Date.parse(code.tokenExpiresAt));
+
+    // The replacement committed but the shopper never received its response.
+    // Both retries send just the original version, without extending its lifetime.
+    at += 15000;
+    const [fresh, duplicate] = (await Promise.all([replace(), replace()])).map(ok);
+    for (const retry of [fresh, duplicate]) {
+      assert.ok(retry.token === lostReply.token && retry.qrVersion === lostReply.qrVersion);
+      assert.equal(retry.tokenExpiresAt, code.tokenExpiresAt);
+    }
+    assert.deepEqual(await tokenRow(), saved);
     assert.ok(code.token !== fresh.token && at < Date.parse(code.tokenExpiresAt));
     const miss = denied(await validate(code.token), "CLAIM_UNAVAILABLE");
     assert.ok(first.qrTest.scanId && miss.qrTest?.scanId === first.qrTest.scanId);
@@ -579,7 +606,7 @@ test("RR-03c private QR test rejects a replaced code without spending a single v
     const second = ok(await validate(fresh.token)).review;
     assert.ok(second.qrTest.pairId === first.qrTest.pairId);
     assert.ok(second.qrTest.scanId !== first.qrTest.scanId);
-    assert.equal(Date.parse(second.qrTest.issuedAt), at);
+    assert.equal(Date.parse(second.qrTest.issuedAt), issuedAt);
     assert.equal(Date.parse(second.qrTest.checkedAt), at);
     const confirmation = redeemInput(f, fresh, { eligibleSpendMinor: 100000 });
     denied(await testMode.redeem(confirmation), "FEATURE_DISABLED");

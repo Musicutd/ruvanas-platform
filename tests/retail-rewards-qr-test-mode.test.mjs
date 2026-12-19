@@ -3,10 +3,12 @@ import assert from "node:assert/strict";
 import { readCheckoutPolicy } from "../lib/retail-rewards/checkout-contracts.mjs";
 import { createCheckoutHttp } from "../lib/retail-rewards/checkout-http.mjs";
 import { safeCheckoutResult } from "../lib/retail-rewards/checkout-dtos.mjs";
+import { checkoutRequest } from "../lib/retail-rewards/checkout-ui.mjs";
 import { readReversalPolicy } from "../lib/retail-rewards/reversal-contracts.mjs";
 import { checkTestQr } from "../lib/retail-rewards/qr-test-ui.mjs";
 import { checkoutQrPayload } from "../lib/retail-rewards/checkout-qr.mjs";
-import { fixture, NOW, CODE } from "./fixtures/rewards-checkout.mjs";
+import { fixture, NOW, CODE, ACCESS } from "./fixtures/rewards-checkout.mjs";
+import { freeMerchantParticipation } from "./fixtures/rewards-free-merchant.mjs";
 import { pilotPreviewEnvironment, pilotWindowFixture } from "./fixtures/rewards-pilot-preview.mjs";
 
 const flag = "RUVANAS_RETAIL_REWARDS_QR_TEST_ONLY_ENABLED";
@@ -34,14 +36,18 @@ function setup(t) {
     assert.equal(options.headers["X-Ruvanas-QR-Test"], "1");
     return handlers.validate(post(JSON.parse(options.body), options.headers));
   };
-  const issue = async () => {
-    const response = await handlers.credential(post({}), "claim-one");
+  const credential = (body, id = "claim-one") => handlers.credential(post(body, { "X-Ruvanas-QR-Test": "1" }), id);
+  const getQr = async (body = {}, id) => {
+    const response = await credential(body, id);
     assert.equal(response.status, 200);
+    assert.match(response.headers.get("cache-control"), /no-store/);
     const data = await response.json();
     assert.equal(data.qrTestOnly, true);
-    return data.token;
+    assert.match(data.qrVersion, /^[0-9a-f]{64}$/);
+    assert.ok(data.qrVersion !== data.token);
+    return data;
   };
-  return { f, handlers, calls, post, transport, issue,
+  return { f, handlers, calls, post, transport, credential, getQr, issue: async () => (await getQr()).token,
     check: (previous, input) => checkTestQr({ previous, input, locationId, transport }) };
 }
 
@@ -105,6 +111,140 @@ test("guided check uses real validation through HTTP, proves same-claim replacem
   assert.equal(after.claims[0].receipt, null);
   assert.equal(after.claims[0].usage.remaining, wallet.claims[0].usage.remaining);
   assert.equal(f.data.tokens.length, 1);
+});
+
+for (const lostReply of [false, true]) {
+  test(`free shop recovers a replacement after ${lostReply ? "a lost reply following commit" : "an interrupted request before delivery"}`, async t => {
+    const { f, handlers, post, getQr, check } = setup(t);
+    f.data.participations = [freeMerchantParticipation(f.data.grants[0])];
+    f.data.grants = [];
+    f.context.membership.organisation.subscription = null;
+    f.data.organisations[0].subscription = null;
+    Object.assign(f.data.snapshots[0].terms, { percentBps: 100, usage: "SINGLE_USE", totalLimit: 1, perShopperLimit: 1, perShopperDailyLimit: 1 });
+    const original = await getQr(), first = await check(null, checkoutQrPayload(original.token));
+    const request = Object.freeze({ replaceVersion: original.qrVersion });
+    const writes = () => f.calls.filter(([model, op]) => model === "tokens" && op === "write").length;
+    f.now = new Date(+NOW + 20_000);
+    let committed, attempts = 0;
+    const send = async (path, options) => {
+      assert.equal(path, "/api/rewards/claims/claim-one/credential");
+      assert.equal(options.body, JSON.stringify(request));
+      assert.equal(options.headers["X-Ruvanas-QR-Test"], "1");
+      attempts++;
+      if (attempts === 1 && !lostReply) throw new TypeError("Connection lost");
+      const response = await handlers.credential(post(JSON.parse(options.body), options.headers), "claim-one");
+      if (attempts === 1) {
+        committed = await response.json();
+        throw new TypeError("Connection lost");
+      }
+      return response;
+    };
+    const replace = () => checkoutRequest(send, "/api/rewards/claims/claim-one/credential",
+      { method: "POST", body: request, qrTestOnly: true });
+    await assert.rejects(replace(), /Connection lost/);
+    assert.equal(writes(), lostReply ? 2 : 1);
+    if (!lostReply) await assert.rejects(check(first), { code: "STILL_VALID" });
+    f.now = new Date(+NOW + 40_000);
+    const recovered = await replace();
+    assert.ok(recovered.token !== original.token && recovered.qrVersion !== original.qrVersion);
+    assert.equal(recovered.tokenExpiresAt, original.tokenExpiresAt);
+    if (lostReply) assert.ok(committed.token === recovered.token && committed.qrVersion === recovered.qrVersion);
+    assert.equal(+f.data.tokens[0].createdAt, +NOW + (lostReply ? 20_000 : 40_000));
+    assert.equal(+f.data.tokens[0].expiresAt, Date.parse(original.tokenExpiresAt));
+    f.now = new Date(+NOW + 50_000);
+    const rejected = await check(first);
+    assert.equal(rejected.step, "replacement");
+    // A retry after the rejection must still return the replacement that
+    // existed at that point, otherwise the final pairing must fail.
+    f.now = new Date(+NOW + 60_000);
+    const repeat = await replace();
+    assert.ok(repeat.token === recovered.token && repeat.qrVersion === recovered.qrVersion);
+    assert.equal(repeat.tokenExpiresAt, original.tokenExpiresAt);
+    assert.deepEqual(await check(rejected, checkoutQrPayload(repeat.token)), { step: "passed" });
+    assert.equal(writes(), 2);
+    assert.equal(repeat.claim.usage.remaining, 1);
+    assert.equal(repeat.claim.receipt, null);
+    assert.equal(f.data.claims.length, 1);
+    assert.equal(f.data.tokens.length, 1);
+    assert.equal(f.data.receipts.length, 0);
+  });
+}
+
+test("a stale replacement retry cannot rotate or disclose a newer pair", async t => {
+  const { f, credential, getQr, check } = setup(t);
+  const original = await getQr(), stale = { replaceVersion: original.qrVersion };
+  await getQr(stale);
+  f.now = new Date(+NOW + 1000);
+  const next = await getQr(), first = await check(null, next.token);
+  const conflict = await credential(stale);
+  assert.equal(conflict.status, 409);
+  assert.equal((await conflict.json()).code, "CONFLICT");
+  await assert.rejects(check(first), { code: "STILL_VALID" });
+  f.now = new Date(+NOW + 2000);
+  const replacement = await getQr({ replaceVersion: next.qrVersion });
+  assert.equal((await credential(stale)).status, 409);
+  assert.deepEqual(await check(await check(first), replacement.token), { step: "passed" });
+  assert.equal(f.data.receipts.length, 0);
+});
+
+test("only exact test replacement requests are accepted and ordinary checkout never returns a version", async t => {
+  const { f, handlers, post, credential, getQr } = setup(t);
+  const original = await getQr(), request = { replaceVersion: original.qrVersion };
+  const before = f.calls.length;
+  for (const body of [null, [], { version: original.qrVersion }, { ...request, token: original.token },
+    ...[null, 1, {}, ["a".repeat(64)], "A".repeat(64), "a".repeat(63), "a".repeat(65)].map(replaceVersion => ({ replaceVersion }))]) {
+    assert.equal((await credential(body)).status, 400);
+  }
+  assert.equal((await handlers.credential(post(request), "claim-one")).status, 400);
+  assert.equal((await handlers.credential(post(request, { "X-Ruvanas-QR-Test": "0" }), "claim-one")).status, 403);
+  f.env[flag] = "false";
+  assert.equal((await credential(request)).status, 403);
+  assert.equal((await handlers.credential(post(request), "claim-one")).status, 400);
+  assert.equal((await f.service.credential("claim-one", original.qrVersion)).code, "INVALID_REQUEST");
+  assert.equal(f.calls.length, before);
+  const normal = await (await handlers.credential(post({}), "claim-one")).json();
+  assert.ok(normal.ok && !("qrVersion" in normal) && !("qrTestOnly" in normal));
+  assert.equal(safeCheckoutResult("credential", normal, true), null);
+  assert.equal(safeCheckoutResult("credential", { ...normal, qrVersion: original.qrVersion }), null);
+  assert.equal(f.data.receipts.length, 0);
+});
+
+test("replacement and replay require the issuing shopper, session, claim and private rehearsal", async t => {
+  const { f, credential, getQr } = setup(t);
+  const original = await getQr(), request = { replaceVersion: original.qrVersion };
+  f.data.claims.push({ ...f.data.claims[0], id: "another-claim" });
+  await getQr({}, "another-claim");
+  const denyOthers = async () => {
+    f.afterAuth = () => ({ ...ACCESS, shopperId: "another-shopper" });
+    assert.equal((await credential(request)).status, 404);
+    f.afterAuth = () => ({ ...ACCESS, sessionId: "another-session" });
+    assert.equal((await credential(request)).status, 409);
+    f.afterAuth = null;
+    assert.equal((await credential(request, "another-claim")).status, 409);
+    Object.assign(f.env, pilotWindowFixture(+NOW - 1000));
+    assert.equal((await credential(request)).status, 409);
+    Object.assign(f.env, pilotWindowFixture(+NOW));
+  };
+  await denyOthers();
+  const replacement = await getQr(request);
+  await denyOthers();
+  assert.ok((await getQr(request)).token === replacement.token);
+  f.data.shoppers[0].status = "DISABLED";
+  assert.equal((await credential(request)).status, 404);
+  assert.equal(f.data.receipts.length, 0);
+});
+
+test("replacement and replay both stop at the original expiry", async t => {
+  const { f, credential, getQr } = setup(t);
+  const first = await getQr();
+  f.now = new Date(Date.parse(first.tokenExpiresAt));
+  assert.equal((await (await credential({ replaceVersion: first.qrVersion })).json()).code, "CLAIM_EXPIRED");
+  const next = await getQr(), request = { replaceVersion: next.qrVersion };
+  f.now = new Date(Date.parse(next.tokenExpiresAt) - 1000);
+  assert.equal((await getQr(request)).tokenExpiresAt, next.tokenExpiresAt);
+  f.now = new Date(Date.parse(next.tokenExpiresAt));
+  assert.equal((await (await credential(request)).json()).code, "CLAIM_EXPIRED");
+  assert.equal(f.data.receipts.length, 0);
 });
 
 test("only the correct location and signed-in cashier session can pair the exact original claim", async t => {

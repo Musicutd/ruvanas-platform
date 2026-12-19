@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import ShopperVoucherDashboard from "./ShopperVoucherDashboard";
 import ConnectedShopBrowsePane, { ConnectedPagination } from "./ConnectedShopBrowsePane";
 import { ClaimOfferAction } from "./ShopperClaimsClient";
+import { inspectShopperReply } from "@/lib/retail-rewards/checkout-ui.mjs";
 import { connectedRequest, connectedVoucherCard, connectedVoucherCards, connectedVoucherKey, connectedWalletCards, connectedSavingsPill } from "@/lib/retail-rewards/connected-voucher-ui.mjs";
 import { shopperReadPath, shopperCouponSummary, shopperVoucherUsage } from "@/lib/retail-rewards/shopper-ui.mjs";
 import { REWARD_CATEGORIES } from "@/lib/retail-rewards/offer-contracts.mjs";
@@ -88,11 +89,9 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
       if (alive.current && !accessLost.current && !signingOutRef.current && generation.current === epoch) clearDeniedAccess({ code: response.status === 401 ? "UNAUTHENTICATED" : "FORBIDDEN" });
       return response;
     }
-    const value = typeof response?.clone === "function" ? await response.clone().json().catch(() => null) : response;
+    const { value, reply } = await inspectShopperReply(response, options);
     if (alive.current && !accessLost.current && !signingOutRef.current && generation.current === epoch && value?.ok === false) clearDeniedAccess(value);
-    // Preserve the original response for the existing claim/credential flow.
-    // Closing checkout unmounts that flow and clears any displayed credential.
-    return response;
+    return reply;
   }
   function setStatusRows(rows) {
     setSavedStatus(previous => { const next = { ...previous }; for (const row of rows) { const key = connectedVoucherKey(row.shopSlug, row.offerSlug); if (key) next[key] = row.savedId; } return next; });
