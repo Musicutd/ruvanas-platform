@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import vm from "node:vm";
@@ -8,6 +9,9 @@ import * as checkoutUi from "../lib/retail-rewards/checkout-ui.mjs";
 import * as shopper from "../lib/retail-rewards/shopper-ui.mjs";
 import * as offers from "../lib/retail-rewards/offer-contracts.mjs";
 import { createShopperMobilePreview } from "./fixtures/shopper-mobile-preview.mjs";
+import { ACCESS, fixture as checkoutFixture } from "./fixtures/rewards-checkout.mjs";
+import { createRewardReversalService } from "../lib/retail-rewards/reversal-service.mjs";
+import { createShopperSavingsService } from "../lib/retail-rewards/shopper-savings-service.mjs";
 import { createShopperSavedWalletHttp } from "../lib/retail-rewards/shopper-saved-wallet-http.mjs";
 import { savedWalletNextRequest, SAVED_WALLET_TEST_ORIGIN } from "./fixtures/saved-wallet-next-request.mjs";
 
@@ -116,6 +120,73 @@ test("checkout from My Wallet refreshes both saved and shop cards while preservi
     assert.ok(h.tree.props.savedIds.includes(card.id));
     h.tree.props.onViewChange(view); await h.flush();
   }
+});
+
+test("ordinary checkout, receipt retry and owner correction reconcile shop, saved card and savings", async t => {
+  const f = checkoutFixture();
+  f.data.offers[0].publishedRevision = f.data.snapshots[0].revision;
+  Object.assign(f.data.snapshots[0].terms, { usage: "SINGLE_USE", perShopperLimit: 1, perShopperDailyLimit: 1 });
+  f.input.eligibleSpendMinor = 6000;
+  f.env.RUVANAS_RETAIL_REWARDS_REVERSALS_ENABLED = "true";
+  const options = { db: f.db, env: f.env, clock: () => f.now };
+  const savings = createShopperSavingsService({ ...options, loadShopper: async () => ACCESS });
+  const corrections = createRewardReversalService({ ...options, loadContext: async () => structuredClone(f.context) });
+  const id = "home-shop/home-ten", bookmark = { id: "saved-home-ten" };
+  const shopPath = "/api/rewards/discovery/shops/home-shop";
+  // Only the listing and bookmark envelopes are synthetic. Read uses and savings
+  // from the same in-memory checkout records on every dashboard refresh.
+  const h = mount({ bookmarks: new Map([[id, bookmark]]), async handler({ path }) {
+    if (path === "/api/rewards/savings") return savings.inspect();
+    if (![shopPath + "?page=1", shopPath + "/offers/home-ten", "/api/rewards/saved-wallet?page=1"].includes(path)) return;
+    const [{ shop, revision, terms, usage }] = (await f.service.wallet()).claims;
+    const offer = { slug: "home-ten", revision, terms, usage };
+    if (path === shopPath + "/offers/home-ten") return { ok: true, shop, offer };
+    const page = { ok: true, page: 1, hasMore: false };
+    if (path === shopPath + "?page=1") return { ...page, shop, offers: [offer] };
+    return { ...page, savedCount: 1, items: [{ ...bookmark, status: "AVAILABLE", shop, offer }] };
+  } });
+  t.after(() => h.unmount());
+  function check(remaining, savedMinor) {
+    const props = h.tree.props;
+    assert.equal(props.savedCount, 1);
+    assert.ok(props.savedIds.includes(id));
+    assert.equal(props.walletCards[0].savedId, bookmark.id);
+    for (const card of [props.cards[0], props.walletCards[0]]) {
+      assert.equal(card.id, id);
+      assert.equal(card.usesLeft, remaining);
+      assert.equal(card.disabled, remaining === 0);
+    }
+    assert.equal(props.totalSavedMinor, savedMinor);
+    if (savedMinor === null) assert.equal(props.savingsLabel, "No savings yet");
+    else assert.equal(props.currency, "EUR");
+  }
+  await h.pane().actions.shop("home-shop"); h.render();
+  h.tree.props.onViewChange("wallet"); await h.flush();
+  check(1, null);
+  await h.tree.props.onRedeem(h.tree.props.walletCards[0]); h.render();
+  assert.equal(h.tree.props.children.props.checkout.offer.terms.minimumSpendMinor, 5000);
+  const sale = await f.service.redeem(f.input);
+  assert.equal(sale.ok, true);
+  assert.equal(sale.receipt.discountMinor, 600);
+  h.tree.props.children.props.onClose(); await h.flush();
+  check(0, 600);
+
+  assert.deepEqual(await f.service.redeem(f.input), sale);
+  h.tree.props.onViewChange("stack"); await h.flush();
+  check(0, 600);
+  const correction = { redemptionId: sale.receipt.id, locationId: f.input.locationId,
+    reason: "PURCHASE_CANCELLED", correctionConfirmed: true, idempotencyKey: randomUUID() };
+  const reversed = await corrections.reverse(correction);
+  assert.equal(reversed.ok, true);
+  h.tree.props.onViewChange("explore"); await h.flush();
+  check(1, null);
+  assert.deepEqual(await corrections.reverse(correction), reversed);
+  h.tree.props.onViewChange("wallet"); await h.flush();
+  check(1, null);
+  assert.equal(f.data.receipts.length, 1);
+  assert.equal(f.data.reversals.length, 1);
+  assert.equal((await f.service.wallet()).claims[0].status, "REVERSED");
+  assert.ok(h.requests.every(row => row.method === "GET" || row.path === "/api/rewards/saved-wallet/status"));
 });
 
 for (const action of ["save", "remove"]) {
