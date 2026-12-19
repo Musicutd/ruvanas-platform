@@ -13,6 +13,7 @@ import * as rewardContracts from "../lib/retail-rewards/contracts.mjs";
 import * as pilotLoginUi from "../lib/retail-rewards/pilot-login-ui.mjs";
 import * as checkoutContracts from "../lib/retail-rewards/checkout-contracts.mjs";
 import * as checkoutUi from "../lib/retail-rewards/checkout-ui.mjs";
+import * as receipts from "../lib/retail-rewards/receipt-contracts.mjs";
 import * as checkoutQr from "../lib/retail-rewards/checkout-qr.mjs";
 import * as scanner from "../lib/retail-rewards/checkout-scanner.mjs";
 import * as qrTestUi from "../lib/retail-rewards/qr-test-ui.mjs";
@@ -49,6 +50,7 @@ function loadUi(file, { env = pilotPreviewEnvironment(), checkout = false, loadS
     "@/lib/retail-rewards/checkout-contracts.mjs": checkoutContracts,
     "@/lib/retail-rewards/checkout-server": { loadStaffCheckoutPage: loadStaff },
     "@/lib/retail-rewards/checkout-ui.mjs": checkoutUi,
+    "@/lib/retail-rewards/receipt-contracts.mjs": receipts,
     "@/lib/retail-rewards/checkout-qr.mjs": checkoutQr,
     "@/lib/retail-rewards/checkout-scanner.mjs": scanner,
     "@/lib/retail-rewards/qr-test-ui.mjs": qrTestUi,

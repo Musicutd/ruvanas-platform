@@ -534,11 +534,11 @@ test("RR-03c lifetime-only next-day limit with fresh shopper access", {
   } finally { await db.$disconnect(); }
 });
 
-async function privateCheckoutFixture(t, db, clock, flags) {
+async function privateCheckoutFixture(t, db, clock, flags, { monthlyRedemptions = 1 } = {}) {
   const { pilotPreviewEnvironment } = await import("./fixtures/rewards-pilot-preview.mjs");
   const { requireRewardShopperAccess } = await import("../lib/retail-rewards/shopper-access.mjs");
   const { createShopperSavingsService } = await import("../lib/retail-rewards/shopper-savings-service.mjs");
-  const f = await fixture(db, { freeShop: true, monthlyRedemptions: 1, offerTerms: {
+  const f = await fixture(db, { freeShop: true, monthlyRedemptions, offerTerms: {
     usage: "SINGLE_USE", totalLimit: 1, perShopperLimit: 1, perShopperDailyLimit: 1
   } });
   const organisationId = f.organisation.id, locationId = f.location.id, shopperId = f.shopper.shopper.id;
@@ -558,6 +558,95 @@ async function privateCheckoutFixture(t, db, clock, flags) {
   const savings = createShopperSavingsService({ db, env, clock, loadShopper });
   return { f, organisationId, locationId, pilot, env, cashier, testMode, savings, loadShopper };
 }
+
+test("RR-03c ordinary checkout reconciles a lost response, retry and owner correction across one free shop and wallet", {
+  skip: !requested && "Requires an owned disposable RR-03c cluster or dedicated checkout CI PostgreSQL."
+}, async t => {
+  const { db } = await openCheckoutDatabase(process.env);
+  try {
+    const { createRewardReversalService } = await import("../lib/retail-rewards/reversal-service.mjs");
+    const { createRewardReportingService } = await import("../lib/retail-rewards/reporting-service.mjs");
+    const { createShopperSavedWalletService } = await import("../lib/retail-rewards/shopper-saved-wallet-service.mjs");
+    let at = +NOW;
+    const clock = () => new Date(at);
+    // Leave room for a replacement claim. Corrections restore shopper capacity, not gross shop quota.
+    const { f, organisationId, locationId, cashier, env, loadShopper, testMode: checkout, savings } =
+      await privateCheckoutFixture(t, db, clock, {
+        RUVANAS_RETAIL_REWARDS_REVERSALS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_REPORTS_ENABLED: "true"
+      }, { monthlyRedemptions: 2 });
+    const owner = { db, env, clock, loadContext: freshContext(db, f) };
+    const reports = createRewardReportingService(owner);
+    const corrections = createRewardReversalService(owner);
+    const cashierCorrections = createRewardReversalService({ db, env, clock, loadContext: freshContext(db, cashier) });
+    const savedWallet = createShopperSavedWalletService({ db, env, clock, loadShopper });
+    const bookmark = ok(await savedWallet.save({ shopSlug: f.profile.publicSlug, offerSlug: f.listing.publicSlug })).item;
+    assert.equal(bookmark.offer.usage.remaining, 1);
+    const { claim, code } = await issued(checkout, f);
+    const purchase = redeemInput(f, code, { eligibleSpendMinor: 6000 });
+    const date = NOW.toISOString().slice(0, 10);
+
+    async function reconcile(status, issuedCount = 1) {
+      const gross = Number(status !== "READY"), corrected = Number(status === "REVERSED"), net = gross - corrected;
+      const report = ok(await reports.report({ locationId, fromDate: date, toDate: date }));
+      assert.deepEqual(report.summary, { issued: issuedCount, successfulUses: gross, correctedUses: corrected, netUses: net });
+      const wallet = ok(await checkout.wallet()).claims;
+      assert.equal(wallet.length, issuedCount);
+      const original = wallet.find(row => row.id === claim.id);
+      assert.equal(original.status, status);
+      assert.deepEqual([original.usage.used, original.usage.remaining], [net, 1 - net]);
+      const saved = ok(await savedWallet.list());
+      assert.equal(saved.savedCount, 1);
+      assert.equal(saved.items[0].id, bookmark.id);
+      assert.deepEqual(saved.items[0].offer.usage, original.usage);
+      assert.deepEqual(report.receipts.map(row => [row.id, row.status]),
+        gross ? [[original.receipt.id, corrected ? "CORRECTED" : "REDEEMED"]] : []);
+      const totals = ok(await savings.inspect()).currencies;
+      assert.deepEqual(totals.map(row => [row.currency, row.valuedRedemptions, row.couponSavingsMinor]),
+        net ? [["EUR", 1, 600]] : []);
+      assert.equal(await db.rewardRedemption.count({ where: { organisationId } }), gross);
+      assert.equal(await db.rewardRedemptionReversal.count({ where: { organisationId } }), corrected);
+      return original.receipt;
+    }
+
+    ok(await checkout.validate({ locationId, token: code.token }));
+    assert.equal(await reconcile("READY"), null);
+    // The response is lost after commit. A fresh service receives only the original request.
+    ok(await checkout.redeem(purchase));
+    const committed = await reconcile("REDEEMED");
+    assert.deepEqual([committed.currency, committed.eligibleSpendMinor, committed.discountMinor], ["EUR", 6000, 600]);
+    const originalRow = await db.rewardRedemption.findUniqueOrThrow({ where: { id: committed.id } });
+    assert.equal(originalRow.actorOrganisationMemberId, cashier.member.id);
+    at += 1000;
+    const retry = await serviceFor(db, cashier, f.shopper, clock, { env, loadShopper });
+    assert.deepEqual(ok(await retry.redeem(purchase)).receipt, committed);
+    denied(await retry.redeem({ ...purchase, eligibleSpendMinor: 7000 }), "CONFLICT");
+    denied(await retry.redeem({ ...purchase, idempotencyKey: randomUUID() }), "ALREADY_REDEEMED");
+    denied(await retry.claim(claimInput(f)), "LIMIT_REACHED");
+
+    const correction = { locationId, redemptionId: committed.id, reason: "PURCHASE_CANCELLED",
+      correctionConfirmed: true, idempotencyKey: randomUUID() };
+    denied(await cashierCorrections.reverse(correction), "FORBIDDEN");
+    assert.deepEqual(await reconcile("REDEEMED"), committed);
+    at += 1000;
+    const corrected = ok(await corrections.reverse(correction)).receipt;
+    assert.equal(corrected.reversal.reason, correction.reason);
+    assert.deepEqual(await reconcile("REVERSED"), corrected);
+    assert.deepEqual(ok(await corrections.reverse(correction)).receipt, corrected);
+    denied(await corrections.reverse({ ...correction, idempotencyKey: randomUUID() }), "ALREADY_REVERSED");
+    assert.deepEqual(ok(await retry.redeem(purchase)).receipt, corrected);
+    denied(await retry.credential(claim.id), "ALREADY_REDEEMED");
+    denied(await retry.validate({ locationId, token: code.token }), "ALREADY_REDEEMED");
+    denied(await retry.redeem({ ...purchase, idempotencyKey: randomUUID() }), "ALREADY_REDEEMED");
+    assert.deepEqual(await reconcile("REVERSED"), corrected);
+
+    const replacement = await issued(retry, f);
+    assert.notEqual(replacement.claim.id, claim.id);
+    assert.equal(replacement.claim.usage.remaining, 1);
+    ok(await retry.validate({ locationId, token: replacement.code.token }));
+    assert.deepEqual(await reconcile("REVERSED", 2), corrected);
+    assert.deepEqual(await db.rewardRedemption.findUniqueOrThrow({ where: { id: committed.id } }), originalRow);
+  } finally { await db.$disconnect(); }
+});
 
 test("RR-03c review-only claim rolls back on a mode switch and retries once under the original policy", {
   skip: !requested && "Requires an owned disposable RR-03c cluster or dedicated checkout CI PostgreSQL."

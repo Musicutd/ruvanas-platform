@@ -8,6 +8,7 @@ import * as shopperUi from "../lib/retail-rewards/shopper-ui.mjs";
 import * as offerUi from "../lib/retail-rewards/offer-ui.mjs";
 import * as reversalUi from "../lib/retail-rewards/reversal-ui.mjs";
 import * as checkoutQr from "../lib/retail-rewards/checkout-qr.mjs";
+import * as receipts from "../lib/retail-rewards/receipt-contracts.mjs";
 
 const require = createRequire(import.meta.url), React = require("react"), babel = require("next/dist/compiled/babel/core");
 const source = readFileSync(new URL("../app/dashboard/retail/rewards/redeem/CheckoutClient.js", import.meta.url), "utf8");
@@ -16,13 +17,14 @@ const componentCode = babel.transformSync(source, { filename: "CheckoutClient.js
 const CODE = "a".repeat(64);
 const REVIEW = { offerTitle: "Synthetic private coupon", shopName: "Synthetic shop", revision: 1,
   tokenExpiresAt: "2026-11-30T12:00:00.000Z", claimExpiresAt: "2026-11-30T12:00:00.000Z",
-  terms: { type: "PERCENT_OFF", percentBps: 1000, currency: "EUR", minimumSpendMinor: 5000,
+  terms: { schemaVersion: 1, title: "Synthetic private coupon", category: "HOME", description: "Test", totalLimit: 10,
+    type: "PERCENT_OFF", percentBps: 1000, amountMinor: null, buyQuantity: null, getQuantity: null, currency: "EUR", minimumSpendMinor: 5000,
     usage: "REUSABLE", perShopperLimit: 2, perShopperDailyLimit: 1,
     startsAt: "2026-11-01T00:00:00.000Z", endsAt: "2026-11-30T12:00:00.000Z", timezone: "Europe/Malta",
     legalTerms: "Synthetic private purchase conditions", exclusions: "Synthetic exclusions", combinable: false,
     pausedClaimsPolicy: "HONOUR_ISSUED" } };
 
-function mountCashier({ status = 401, reviewOnly = false, validate, setTimer = setTimeout,
+function mountCashier({ status = 401, reviewOnly = false, validate, redeem, setTimer = setTimeout,
   initialData = { ok: true, locations: [{ id: "shop-one", name: "Synthetic shop" }], page: 1, hasMore: false, ...(reviewOnly && { reviewOnly: true }) } } = {}) {
   const document = Object.assign(new EventTarget(), { hidden: false }), window = new EventTarget();
   const calls = [], cells = [], effects = [], camera = { stops: 0, disposes: 0, callbacks: null }; let cursor = 0, tree, keys = 0;
@@ -43,11 +45,13 @@ function mountCashier({ status = 401, reviewOnly = false, validate, setTimer = s
     calls.push({ path, body: options.body ? JSON.parse(options.body) : null, headers: options.headers });
     if (path.endsWith("/validate") && validate) return validate(calls.length);
     if (path.endsWith("/validate")) return Response.json({ ok: true, review: REVIEW });
+    if (path.endsWith("/redeem") && redeem) return redeem();
     if (path.endsWith("/redeem")) return status === 401 ? new Response(null, { status }) :
       status === 403 ? new Response("{invalid-json", { status }) : Response.json({ ok: false, code: "UNAVAILABLE" }, { status });
     throw new Error("Unexpected synthetic route");
   };
   const mocks = { react: hooks, "@/lib/retail-rewards/checkout-ui.mjs": checkoutUi,
+    "@/lib/retail-rewards/receipt-contracts.mjs": receipts,
     "@/lib/retail-rewards/shopper-ui.mjs": shopperUi, "@/lib/retail-rewards/offer-ui.mjs": offerUi,
     "@/lib/retail-rewards/reversal-ui.mjs": reversalUi, "@/lib/retail-rewards/checkout-qr.mjs": checkoutQr,
     "@/lib/retail-rewards/checkout-scanner.mjs": { createCheckoutScanner() { throw new Error("Real camera adapter must not run"); }, scannerStatusMessage: () => "Synthetic scan" },
@@ -111,6 +115,122 @@ const button = (h, text) => h.find(node => node.type === "button" && node.props.
 const visibleText = h => h.nodes().flatMap(node => React.Children.toArray(node.props.children))
   .filter(child => typeof child === "string").join(" ");
 const submit = { preventDefault() {} };
+const receipt = { id: "receipt-one", offerTitle: REVIEW.offerTitle, shopName: REVIEW.shopName, revision: 1,
+  redeemedAt: "2026-11-30T11:58:00.000Z", eligibleSpendMinor: 5000, discountMinor: 500, currency: "EUR", reversal: null };
+const reversal = { id: "correction-one", reversedAt: "2026-11-30T11:59:00.000Z", reason: "PURCHASE_CANCELLED" };
+
+test("lost sale reply keeps checkout locked to the original attempt until recovery", async t => {
+  let first = true;
+  const h = mountCashier({
+    validate: n => n === 1 ? Response.json({ ok: true, review: REVIEW }) :
+      Response.json({ ok: false, code: "ALREADY_REDEEMED" }, { status: 409 }),
+    redeem() {
+      if (first) { first = false; throw new Error("Lost response"); }
+      return Response.json({ ok: true, receipt });
+    }
+  });
+  t.after(() => h.unmount());
+  await h.beginRedemption();
+  const [check, sale] = h.nodes().filter(node => node.type === "form");
+  await check.props.onSubmit(submit); h.render();
+  assert.equal(h.calls.length, 2, "rechecking the consumed code would lose the recoverable receipt");
+  assert.ok(button(h, "Review coupon").props.disabled && button(h, "Start camera").props.disabled);
+  assert.ok(h.nodes().filter(node => ["select", "input"].includes(node.type)).every(node => node.props.disabled));
+  h.camera.callbacks.onToken("b".repeat(64)); h.render();
+  await Promise.all([sale.props.onSubmit(submit), sale.props.onSubmit(submit)]); h.render();
+  assert.equal(h.calls.length, 3);
+  assert.deepEqual(h.calls[1].body, h.calls[2].body);
+  assert.match(visibleText(h), /COUPON REDEEMED/);
+  await h.redeemHandler(submit); h.render();
+  assert.equal(h.calls.length, 3, "a completed review cannot be submitted again");
+});
+
+test("cashier can deliberately clear an unresolved checkout without another sale", async t => {
+  const h = mountCashier({ status: 503 });
+  t.after(() => h.unmount());
+  await h.beginRedemption();
+  button(h, "Clear after checking report").props.onClick(); h.render();
+  assert.equal(h.reviewPanel(), undefined);
+  assert.equal(h.codeField().props.value, "");
+  assert.equal(h.codeField().props.disabled, false);
+  await h.redeemHandler(submit); h.render();
+  assert.equal(h.calls.length, 2);
+});
+
+test("an incomplete ordinary review cannot open the purchase form", async t => {
+  const h = mountCashier({ validate: () => Response.json({ ok: true, review: {} }) });
+  t.after(() => h.unmount());
+  h.find(node => node.type === "select").props.onChange({ target: { value: "shop-one" } }); h.render();
+  h.codeField().props.onChange({ target: { value: CODE } }); h.render();
+  await h.find(node => node.type === "form").props.onSubmit(submit); h.render();
+  assert.equal(h.reviewPanel(), undefined);
+  assert.match(visibleText(h), /Review unavailable/);
+  assert.equal(h.calls.length, 1);
+});
+
+test("a receipt must have been recorded before expiry and corrected within the allowed window", () => {
+  for (const patch of [{ redeemedAt: REVIEW.tokenExpiresAt }, { redeemedAt: "2026-10-31T23:59:59.999Z" },
+    { reversal: { ...reversal, reversedAt: "2026-12-01T11:58:00.000Z" } }]) {
+    assert.equal(receipts.confirmedRedemption({ ok: true, receipt: { ...receipt, ...patch } }, REVIEW, 5000), null);
+  }
+  const lastMoment = { ...reversal, reversedAt: "2026-12-01T11:57:59.999Z" };
+  assert.ok(receipts.confirmedRedemption({ ok: true, receipt: { ...receipt, reversal: lastMoment } }, REVIEW, 5000));
+});
+
+test("cashier keeps the same sale after a lost response or mismatched receipt until a matching confirmation arrives", async t => {
+  const replies = [null, { ok: true }, ...[{ shopName: "Other" }, { offerTitle: "Other" }, { revision: 2 },
+    { eligibleSpendMinor: 4900 }, { currency: "GBP" }, { discountMinor: 600 }, { id: "" }, { reversal: {} }]
+    .map(patch => ({ ok: true, receipt: { ...receipt, ...patch } })), { ok: true, receipt }];
+  const h = mountCashier({ redeem() {
+    const reply = replies.shift();
+    if (!reply) throw new Error("Dropped after commit");
+    return Response.json(reply);
+  } });
+  t.after(() => h.unmount());
+  await h.beginRedemption();
+  while (replies.length) {
+    assert.ok(button(h, "Retry the same redemption"));
+    assert.doesNotMatch(visibleText(h), /COUPON REDEEMED/);
+    await h.nodes().filter(node => node.type === "form")[1].props.onSubmit(submit); h.render();
+  }
+  const attempts = h.calls.filter(row => row.path.endsWith("/redeem"));
+  for (const call of attempts) assert.deepEqual(call.body, attempts[0].body);
+  assert.match(visibleText(h), /COUPON REDEEMED/);
+  assert.match(visibleText(h), /receipt-one/);
+  assert.equal(h.codeField(), undefined);
+});
+
+for (const bogo of [false, true]) test(`replayed reversed receipt gives no purchase instructions (buy/get: ${bogo})`, async t => {
+  const terms = bogo ? { ...REVIEW.terms, type: "BOGO", buyQuantity: 2, getQuantity: 1, percentBps: null } : REVIEW.terms;
+  let first = true;
+  const h = mountCashier({
+    validate: () => Response.json({ ok: true, review: { ...REVIEW, terms } }),
+    redeem() {
+      if (first) { first = false; return new Response(null, { status: 503 }); }
+      return Response.json({ ok: true, receipt: { ...receipt, discountMinor: bogo ? null : 500, reversal } });
+    }
+  });
+  t.after(() => h.unmount());
+  await h.beginRedemption();
+  await h.nodes().filter(node => node.type === "form")[1].props.onSubmit(submit); h.render();
+  assert.match(visibleText(h), /REDEMPTION REVERSED/);
+  assert.match(visibleText(h), /Do not apply this discount/);
+  assert.doesNotMatch(visibleText(h), /Complete the purchase|Apply the published|Retry the same redemption/);
+  assert.deepEqual(h.calls[1].body, h.calls[2].body);
+});
+
+for (const code of ["ALREADY_REDEEMED", "CLAIM_EXPIRED", "CLAIM_UNAVAILABLE", "LOCATION_UNAVAILABLE"]) {
+  test(`cashier discards stale review after ${code}`, async t => {
+    const h = mountCashier({ redeem: () => Response.json({ ok: false, code }, { status: 409 }) });
+    t.after(() => h.unmount());
+    await h.beginRedemption();
+    assert.equal(h.reviewPanel(), undefined);
+    assert.ok(!h.codeField()?.props.value);
+    assert.ok(!button(h, "Retry the same redemption"));
+    if (code === "LOCATION_UNAVAILABLE") assert.ok(h.signIn());
+  });
+}
+
 function checkReviewOnly(h) {
   const text = visibleText(h);
   assert.match(text, /Review only · Redemption disabled/);
