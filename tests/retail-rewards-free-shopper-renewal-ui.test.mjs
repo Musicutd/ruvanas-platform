@@ -210,29 +210,16 @@ test("unmount aborts a pending review and ignores its late response", async () =
 });
 
 test("server page pins the chosen organisation and uses the rate-limited page loader after authorization", async () => {
-  const pageFile = "app/admin/retail-rewards/merchants/shopper-renewal/page.js", calls = [];
+  const calls = [];
   let allowed = true;
-  const pageCode = babel.transformSync(readFileSync(new URL(`../${pageFile}`, import.meta.url), "utf8"), {
-    filename: pageFile, babelrc: false, configFile: false, envName: "test", presets: [require.resolve("next/babel")]
-  }).code;
-  const module = { exports: {} }, mocks = {
+  const page = setupComponent("app/admin/retail-rewards/merchants/shopper-renewal/page.js", {
     "@/lib/retail-rewards/contracts.mjs": { rewardIdSchema },
     "@/lib/retail-rewards/free-shopper-renewal-server": {
       authorizeFreeShopperRenewalPage: async organisationId => { calls.push(["authorize", organisationId]); return { ok: allowed }; },
       loadFreeShopperRenewalPage: async organisationId => { calls.push(["snapshot", organisationId]); return snapshot(); }
     },
-    "./FreeShopperRenewal": props => React.createElement("div", { "data-organisation": props.organisationId }),
-    "next/link": ({ children, ...props }) => React.createElement("a", props, children),
-    "next/navigation": { redirect: path => { throw Error(`redirect:${path}`); } }
-  };
-  vm.runInNewContext(pageCode, { module, exports: module.exports,
-    require(name) {
-      if (Object.hasOwn(mocks, name)) return mocks[name];
-      if (name.endsWith(".module.css")) return { __esModule: true, default: {} };
-      if (name.startsWith("@babel/runtime/")) return require(`next/dist/compiled/${name}`);
-      return require(name);
-    } });
-  const page = module.exports.default;
+    "./FreeShopperRenewal": props => React.createElement("div", { "data-organisation": props.organisationId })
+  });
   for (const searchParams of [{}, { organisationId: ["org-one", "other"] }, { organisationId: "org-one", extra: "unreviewed" }]) {
     await page({ searchParams: Promise.resolve(searchParams) }); assert.equal(calls.length, 0);
   }
@@ -243,17 +230,177 @@ test("server page pins the chosen organisation and uses the rate-limited page lo
   assert.ok(nodes(tree).some(node => node.props.organisationId === "org-one" && node.props.initialSnapshot?.organisation.id === "org-one"));
 });
 
-test("every prepared shop has a link pinned to its own organisation", () => {
-  const merchantFile = "app/admin/retail-rewards/merchants/FreeMerchantSetup.js";
-  const merchantCode = babel.transformSync(readFileSync(new URL(`../${merchantFile}`, import.meta.url), "utf8"), {
-    filename: merchantFile, babelrc: false, configFile: false, envName: "test", presets: [require.resolve("next/babel")]
+function setupComponent(filename, mocks = {}, fetch = () => { throw Error("Unexpected request"); }) {
+  const compiled = babel.transformSync(readFileSync(new URL(`../${filename}`, import.meta.url), "utf8"), {
+    filename, babelrc: false, configFile: false, envName: "test", presets: [require.resolve("next/babel")]
   }).code, module = { exports: {} };
-  vm.runInNewContext(merchantCode, { module, exports: module.exports,
+  vm.runInNewContext(compiled, { module, exports: module.exports, process: { env: {} }, fetch,
     require(name) {
+      if (Object.hasOwn(mocks, name)) return mocks[name];
+      if (name === "react" || name.startsWith("react/jsx-")) return require(name);
+      if (name === "next/link") return ({ children, ...props }) => React.createElement("a", props, children);
+      if (name === "next/navigation") return { redirect: path => { throw Error(`redirect:${path}`); } };
       if (name.endsWith(".module.css")) return { __esModule: true, default: {} };
-      if (name.startsWith("@babel/runtime/")) return require(`next/dist/compiled/${name}`); return require(name);
+      if (name.startsWith("@babel/runtime/")) return require(`next/dist/compiled/${name}`);
+      throw Error(`Unexpected dependency: ${name}`);
     } });
-  const shops = ["org-one", "other-shop"].map(organisationId => ({ id: `participation-${organisationId}`, organisationId, name: organisationId, status: "ACTIVE", version: 1, expiresAt: null, networkOptIn: false }));
-  const html = require("react-dom/server").renderToStaticMarkup(React.createElement(module.exports.default, { initialData: { ok: true, merchants: shops } }));
-  for (const shop of shops) assert.ok(html.includes(`/admin/retail-rewards/merchants/shopper-renewal?organisationId=${shop.organisationId}`));
+  return module.exports.default;
+}
+
+const { renderToStaticMarkup } = require("react-dom/server");
+const FreeMerchantSetup = setupComponent("app/admin/retail-rewards/merchants/FreeMerchantSetup.js");
+function merchant(organisationId, overrides = {}) {
+  return { id: `participation-${organisationId}`, organisationId, name: organisationId, status: "ACTIVE", version: 1,
+    expiresAt: null, networkOptIn: false, onboarding: { prepareCashier: true, prepareShopper: true, reviewPilot: false }, ...overrides };
+}
+function merchantList(...merchants) {
+  return renderToStaticMarkup(React.createElement(FreeMerchantSetup, { initialData: { ok: true, merchants } }));
+}
+
+test("a confirmed shop change survives a failed list refresh and requires a fresh review", async () => {
+  const cells = [], requests = [];
+  let cursor, tree;
+  const hooks = { ...React,
+    useState(initial) { const key = cursor++; if (!(key in cells)) cells[key] = initial;
+      return [cells[key], value => { cells[key] = value; }]; },
+    useRef(initial) { const key = cursor++; return cells[key] ??= { current: initial }; }
+  };
+  const shop = merchant("org-one", { status: "PENDING" }), active = { ...shop, status: "ACTIVE", version: 2 };
+  const component = setupComponent("app/admin/retail-rewards/merchants/FreeMerchantSetup.js", { react: hooks }, async (_, options) => {
+    requests.push(options.method ?? "GET");
+    if (options.method === "POST") return Response.json({ ok: true, merchant: active });
+    if (requests.length === 2) throw Error("synthetic refresh error");
+    return Response.json({ ok: true, merchants: [active] });
+  });
+  const render = () => { cursor = 0; tree = component({ initialData: { ok: true, merchants: [shop] } }); };
+  const button = name => nodes(tree).find(n => n.type === "button" && text(n) === name);
+  render(); button("Review activation").props.onClick(); render();
+  nodes(tree).find(n => n.props.checked === false).props.onChange({ target: { checked: true } });
+  render(); await button("Confirm active").props.onClick(); render();
+  assert.match(text(tree), /org-one: active/);
+  assert.match(text(tree), /Refresh the list/);
+  assert.equal(button("Review activation"), undefined);
+  await button("Refresh").props.onClick(); render();
+  button("Review suspension").props.onClick(); render();
+  assert.ok(button("Confirm suspended"));
+  const pending = button("Refresh").props.onClick(); render();
+  assert.equal(button("Refresh").props.disabled, true);
+  await pending; render();
+  assert.equal(button("Confirm suspended"), undefined);
+  assert.deepEqual(requests, ["POST", "GET", "GET", "GET"]);
+});
+
+test("active free shops pin cashier, disabled shopper and renewal links to their own workspace", () => {
+  const shops = [merchant("org-one"), merchant("other-shop")];
+  const rows = merchantList(...shops).match(/<li\b[^>]*>[\s\S]*?<\/li>/g);
+  assert.equal(rows.length, 2);
+  for (const [index, shop] of shops.entries()) {
+    const row = rows[index];
+    assert.match(row, /no checkout permissions/);
+    assert.match(row, /Manage staff access/);
+    assert.match(row, /\/rewards\/pilot-sign-in/);
+    assert.match(row, /terms and an expiry date/);
+    for (const path of ["retail-rewards/preparation/cashier", "shoppers/new", "retail-rewards/merchants/shopper-renewal"])
+      assert.ok(row.includes(`href="/admin/${path}?organisationId=${shop.organisationId}"`));
+    assert.ok(!row.includes(shops[1 - index].organisationId));
+    assert.doesNotMatch(row, /href="\/admin\/retail-rewards\/pilot/);
+  }
+});
+
+test("pending, suspended, closed and non-allowlisted shops have no private setup links", () => {
+  for (const status of ["PENDING", "SUSPENDED", "CLOSED"]) {
+    const html = merchantList(merchant("shop", { status }));
+    assert.doesNotMatch(html, /href=|Set up this shop/);
+    if (status !== "CLOSED") assert.match(html, /Review activation/);
+  }
+  const unavailable = { prepareCashier: false, prepareShopper: false, reviewPilot: false };
+  for (const onboarding of [undefined, unavailable]) {
+    const html = merchantList(merchant("shop", { networkOptIn: true, onboarding }));
+    assert.match(html, /test list/);
+    assert.doesNotMatch(html, /href=/);
+  }
+  const shopperOnly = merchantList(merchant("existing-shop", { onboarding: { ...unavailable, prepareShopper: true } }));
+  assert.match(shopperOnly, /shoppers\/new\?organisationId=existing-shop/);
+  assert.doesNotMatch(shopperOnly, /preparation\/cashier/);
+});
+
+test("publication review needs discovery consent and pilot access, independently of closed-site setup", () => {
+  const onboarding = { prepareCashier: false, prepareShopper: false, reviewPilot: true };
+  const before = merchantList(merchant("shop", { onboarding }));
+  assert.match(before, /Record discovery consent/);
+  assert.doesNotMatch(before, /href=/);
+  const after = merchantList(merchant("shop", { onboarding, networkOptIn: true }));
+  assert.match(after, /href="\/admin\/retail-rewards\/pilot\?organisationId=shop"/);
+  assert.match(after, /shop profile and each published offer/);
+  assert.doesNotMatch(after, /preparation\/cashier|shoppers\/new|shopper-renewal/);
+});
+
+test("pilot review carries through only the requested approved workspace, even with identical names", async () => {
+  const organisations = [{ id: "org-one", name: "One shop" }, { id: "org-two", name: "One shop" }];
+  const page = setupComponent("app/admin/retail-rewards/pilot/page.js", {
+    "./RewardsPilotAdmin": () => null,
+    "next/navigation": { notFound() { throw Error("not found"); } },
+    "@/lib/retail-rewards/pilot-admin-contracts.mjs": { readPilotAdminPolicy: () => ({ enabled: true }) },
+    "@/lib/retail-rewards/pilot-admin-access.mjs": { freeShopperPilotDeadline: () => null },
+    "@/lib/retail-rewards/pilot-admin-server": { loadPilotAdminPage: async () => ({ ok: true, organisations }) }
+  });
+  assert.equal((await page()).props.initialOrganisations.length, 2);
+  const selected = await page({ searchParams: Promise.resolve({ organisationId: "org-two" }) });
+  assert.deepEqual(selected.props.initialOrganisations, [organisations[1]]);
+  assert.equal(selected.props.initialSelection, "org-two");
+  for (const organisationId of ["", "not-allowed", ["org-one", "org-two"]])
+    await assert.rejects(() => page({ searchParams: { organisationId } }), /not found/);
+});
+
+const CreateDisabledShopperForm = setupComponent("app/admin/shoppers/new/CreateDisabledShopperForm.js");
+function shopperPage(allowed = true) {
+  const calls = [], shops = [{ id: "org-one", name: "First shop" }, { id: "other-shop", name: "Second shop" }];
+  const page = setupComponent("app/admin/shoppers/new/page.js", {
+    "./CreateDisabledShopperForm": CreateDisabledShopperForm,
+    "@/lib/dormant-shopper-server": { authorizeDormantShopperCreation: async () => ({ ok: allowed }) },
+    "@/lib/prisma": { prisma: {
+      organisation: { findMany({ where }) {
+        calls.push(["organisations", where?.id]);
+        return shops.filter(shop => !where?.id || shop.id === where.id);
+      } },
+      rewardShopperSetup: { findMany({ where }) {
+        calls.push(["history", where?.organisationId]);
+        return shops.filter(shop => !where?.organisationId || shop.id === where.organisationId).map(organisation => ({
+          organisation, shopperId: `shopper-${organisation.id}`, emailCanonical: `${organisation.id}@example.invalid`,
+          shopper: { displayName: "Test shopper", status: "DISABLED" }
+        }));
+      } }
+    } }
+  });
+  return { calls, render: async searchParams => renderToStaticMarkup(await page({ searchParams: Promise.resolve(searchParams) })) };
+}
+
+test("the disabled shopper form and recent setups are both restricted to the selected free shop", async () => {
+  const { render, calls } = shopperPage();
+  const html = await render({ organisationId: "other-shop" });
+  assert.deepEqual(calls, [["organisations", "other-shop"], ["history", "other-shop"]]);
+  assert.match(html, /<option value="other-shop" selected="">Second shop<\/option>/);
+  assert.match(html, /other-shop@example.invalid/);
+  assert.match(html, /href="\/admin\/retail-rewards\/merchants"/);
+  assert.doesNotMatch(html, /First shop|org-one/);
+  const missing = await render({ organisationId: "missing-shop" });
+  assert.match(missing, /workspace is unavailable/);
+  assert.doesNotMatch(missing, /<form|First shop|Second shop|@example.invalid/);
+});
+
+test("invalid workspace selection and denied access cannot fall back to listing all shops", async () => {
+  const { render, calls } = shopperPage();
+  for (const organisationId of ["", null, ".", "org one", ["org-one", "other-shop"], "a".repeat(192)]) {
+    await assert.rejects(() => render({ organisationId }), /redirect:\/admin\/retail-rewards\/merchants/);
+  }
+  for (const query of [{ organisationId: "org-one", extra: "other-shop" }, { extra: "org-one" }])
+    await assert.rejects(() => render(query), /redirect:\/admin\/retail-rewards\/merchants/);
+  assert.deepEqual(calls, []);
+  const denied = shopperPage(false);
+  await assert.rejects(() => denied.render({ organisationId: "org-one" }), /redirect:\/admin\/organisations/);
+  assert.deepEqual(denied.calls, []);
+  const general = await render({});
+  assert.match(general, /First shop/);
+  assert.match(general, /Second shop/);
+  assert.match(general, /href="\/admin\/organisations"/);
 });

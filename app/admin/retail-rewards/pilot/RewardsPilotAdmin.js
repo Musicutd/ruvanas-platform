@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { checkoutRequest, checkoutTransport } from "@/lib/retail-rewards/checkout-ui.mjs";
-import { pilotOrganisations, pilotOverview, pilotPublishingReady, pilotMutationResult, pilotExpiry, pilotFormLimits, pilotMessage, PILOT_TIERS, PILOT_LIMIT_FIELDS, PILOT_LIMIT_LABELS } from "@/lib/retail-rewards/pilot-admin-ui.mjs";
+import { pilotOrganisations, pilotOverview, pilotPublishingReady, pilotMutationResult, pilotExpiry, pilotFormLimits, pilotMessage, freePilotInvitationEnd, PILOT_TIERS, PILOT_LIMIT_FIELDS, PILOT_LIMIT_LABELS } from "@/lib/retail-rewards/pilot-admin-ui.mjs";
 import { pilotReadiness, pilotReadinessRow, pilotNextStep, pilotReadinessMessage } from "@/lib/retail-rewards/pilot-readiness-ui.mjs";
 import styles from "./pilot-admin.module.css";
 import PilotAccessRenewal from "./PilotAccessRenewal";
@@ -16,9 +16,10 @@ const blankInvite = () => ({ email: "", displayName: "", expiresAt: "", confirm:
 const blankPreparedInvite = () => ({ shopperId: "", expiresAt: "", confirm: false });
 const blankActivation = () => ({ locationId: "", confirm: false });
 
-export default function RewardsPilotAdmin({ initialOrganisations = [], transport = checkoutTransport, previewOnly = false }) {
+export default function RewardsPilotAdmin({ initialOrganisations = [], initialSelection = "", transport = checkoutTransport, previewOnly = false, freePilotEndsAt = null }) {
   const organisations = pilotOrganisations(initialOrganisations);
-  const [selected, setSelected] = useState(""), [data, setData] = useState(null), [tab, setTab] = useState("access");
+  const [selected, setSelected] = useState(() => organisations.some(o => o.id === initialSelection) ? initialSelection : "");
+  const [data, setData] = useState(null), [tab, setTab] = useState("access");
   const [busy, setBusy] = useState(""), [error, setError] = useState(""), [notice, setNotice] = useState(""), [invitation, setInvitation] = useState(null);
   const [expiry, setExpiry] = useState(""), [tier, setTier] = useState("REWARDS_STARTER"), [allowances, setAllowances] = useState(blankLimits);
   const [shop, setShop] = useState(blankShop), [offer, setOffer] = useState({ id: "", publicSlug: "", confirm: false }), [invite, setInvite] = useState(blankInvite);
@@ -45,12 +46,20 @@ export default function RewardsPilotAdmin({ initialOrganisations = [], transport
   async function refresh() {
     if (!organisations.some(o => o.id === selected)) return;
     const req = start("overview"), organisationId = selected; setData(null);
-    try { const result = await read(organisationId, req.controller.signal); if (current(req)) { setData(result); if (result.participation) setTab(value => value === "shoppers" ? "access" : value); setShop(blankShop()); setOffer({ id: "", publicSlug: "", confirm: false }); setInvite(blankInvite()); setPreparedInvite(blankPreparedInvite()); setActivation(blankActivation()); if (!result.participation) await readReadiness(organisationId, req); } }
+    try { const result = await read(organisationId, req.controller.signal); if (current(req)) { resetForms(result); if (!result.participation) await readReadiness(organisationId, req); } }
     catch (problem) { if (current(req)) setError(pilotMessage(problem.code)); } finally { finish(req); }
+  }
+  function resetForms(result) {
+    setData(result);
+    if (result.participation && !freePilotInvitationEnd(result.participation, freePilotEndsAt, new Date())) setTab(value => value === "shoppers" ? "access" : value);
+    setShop(blankShop()); setOffer({ id: "", publicSlug: "", confirm: false }); setInvite(blankInvite()); setPreparedInvite(blankPreparedInvite()); setActivation(blankActivation());
   }
   async function mutate(operation, fields) {
     if (busy || !data || data.organisation.id !== selected) return;
-    if (data.participation && !["publishShop", "approveOffer"].includes(operation)) { setError("Free Rewards shops use merchant setup for access changes. Shopper memberships are managed separately."); return; }
+    if (data.participation && !["publishShop", "approveOffer", "revoke"].includes(operation) &&
+      !(["invitePrepared", "reissue"].includes(operation) && ready && freePilotInvitationEnd(data.participation, freePilotEndsAt, new Date()))) {
+      setError("Only prepared shoppers can receive an invitation during a private test. Refresh the pilot to check access."); return;
+    }
     const organisationId = selected, req = start(operation); setData(null);
     try {
       const raw = await checkoutRequest(transport, `${BASE}/${operation}`, { method: "POST", body: { organisationId, ...fields }, signal: req.controller.signal });
@@ -59,7 +68,7 @@ export default function RewardsPilotAdmin({ initialOrganisations = [], transport
       // The one-time code is not placed in state until the selected pilot has
       // been reloaded successfully. Lost responses can be recovered by reissue.
       const refreshed = await read(organisationId, req.controller.signal); if (!current(req)) return;
-      setData(refreshed); if (refreshed.participation) setTab(value => value === "shoppers" ? "access" : value); setShop(blankShop()); setOffer({ id: "", publicSlug: "", confirm: false }); setInvite(blankInvite()); setPreparedInvite(blankPreparedInvite()); setActivation(blankActivation());
+      resetForms(refreshed);
       setNotice(({ prepare: "Pilot access prepared with the explicit allowances below.", activateLocation: "The existing shop is active for Rewards setup. Review and publish its shopper-facing profile next. Audio and devices were not changed.", publishShop: "Shop profile published for eligible signed-in shoppers.", approveOffer: "This exact coupon revision is approved for shopper discovery.", invite: "A new shopper invitation was created. Its one-time code is shown below.", invitePrepared: "The prepared shopper has a one-time invitation below. The account stays disabled until the shopper accepts it.", reissue: "A replacement invitation was created. The previous code no longer works.", revoke: "The pending invitation was revoked." })[operation]);
       if (["invite", "invitePrepared", "reissue"].includes(operation)) setInvitation(saved);
       if (!refreshed.participation) await readReadiness(organisationId, req);
@@ -67,6 +76,10 @@ export default function RewardsPilotAdmin({ initialOrganisations = [], transport
   }
   function submit(event, fn) { event.preventDefault(); setError(""); try { fn(); } catch (problem) { setError(problem.message || pilotMessage("INVALID_REQUEST")); } }
   const ready = pilotPublishingReady(data, new Date()), freeMerchant = data?.participation != null;
+  const invitationEnd = freeMerchant ? freePilotInvitationEnd(data.participation, freePilotEndsAt, new Date()) : data?.grant?.expiresAt;
+  const showShoppers = !freeMerchant || !!invitationEnd;
+  const canReplace = s => ready && new Date(s.membershipExpiresAt) > new Date() && (!freeMerchant ||
+    (s.invitationStatus === "PENDING" && new Date(s.invitationExpiresAt) > new Date() && s.membershipExpiresAt <= invitationEnd));
   const accessNeeded = freeMerchant ? "Activate free merchant participation and approve shopper discovery in Free Rewards shops, then refresh here." : "Prepare current pilot access first.";
   const chosenOffer = data?.offers.find(row => row.id === offer.id);
   const chosenPrepared = data?.preparedShoppers.find(row => row.shopperId === preparedInvite.shopperId);
@@ -78,7 +91,7 @@ export default function RewardsPilotAdmin({ initialOrganisations = [], transport
     <div className={styles.container}>
       <p className={styles.eyebrow}>RUVANAS REWARDS · SUPER ADMIN</p><h1>Prepare a Rewards pilot.</h1>
       <p className={styles.lead}>Set up a test shop, approve its coupons for discovery and invite shoppers.</p>
-      <p className={styles.notice}>{freeMerchant ? "Participating shops use free Rewards access. Publish the shop profile and approve each coupon revision here. Shopper memberships and sign-in are managed separately." : "This is temporary pilot access. Each allowance is explicit; choosing a Rewards tier does not buy or alter a paid subscription. Client admins manage shop offers. Shoppers use a separate invitation and sign-in."}</p>
+      <p className={styles.notice}>{freeMerchant ? "Shops participate for free. Publish the shop profile and approve each coupon revision here. Only a Super Admin can invite prepared shoppers during a private test." : "This is temporary pilot access. Each allowance is explicit; choosing a Rewards tier does not buy or alter a paid subscription. Client admins manage shop offers. Shoppers use a separate invitation and sign-in."}</p>
       <section className={styles.card} aria-label="Select a pilot organisation">
         <div className={styles.heading}><h2>Choose a test organisation</h2><span className={styles.badge}>Allowed pilots only</span></div>
         <div className={styles.selection}><label className={styles.field}>Test organisation<select aria-label="Test organisation" value={selected} onChange={e => select(e.target.value)}><option value="">Choose an organisation</option>{organisations.map(o => <option key={o.id} value={o.id}>{o.name}</option>)}</select></label><button className={styles.primary} disabled={!selected || !!busy} onClick={refresh}>{busy === "overview" ? "Checking…" : "Review pilot"}</button></div>
@@ -108,7 +121,7 @@ export default function RewardsPilotAdmin({ initialOrganisations = [], transport
             <p className={styles.checked}>Readiness checked {dateLabel(readiness.checkedAt)} Malta time. Use Review pilot to check again. Each role signs in with its own account; this page does not impersonate another user.</p>
           </>}
         </section>}
-        <div className={styles.tabs} role="tablist" aria-label="Pilot setup steps">{[["access", "1 · Access"], ["shops", "2 · Shops"], ["coupons", "3 · Coupons"], ...(!freeMerchant ? [["shoppers", "4 · Shoppers"]] : [])].map(([key, name]) => <button key={key} role="tab" id={`pilot-tab-${key}`} aria-controls={`pilot-panel-${key}`} aria-selected={tab === key} onClick={() => { setTab(key); setPendingAction(null); }}>{name}</button>)}</div>
+        <div className={styles.tabs} role="tablist" aria-label="Pilot setup steps">{[["access", "1 · Access"], ["shops", "2 · Shops"], ["coupons", "3 · Coupons"], ...(showShoppers ? [["shoppers", "4 · Shoppers"]] : [])].map(([key, name]) => <button key={key} role="tab" id={`pilot-tab-${key}`} aria-controls={`pilot-panel-${key}`} aria-selected={tab === key} onClick={() => { setTab(key); setPendingAction(null); }}>{name}</button>)}</div>
         <section className={styles.card} role="tabpanel" id={`pilot-panel-${tab}`} aria-labelledby={`pilot-tab-${tab}`}>
           {tab === "access" && freeMerchant && <><h3>Free Rewards access</h3><p>This shop can manage its offers without a Retail Radio subscription.</p>
             <dl className={styles.summary}><div><dt>Status</dt><dd>{data.participation.status}</dd></div><div><dt>Access ends</dt><dd>{data.participation.expiresAt ? `${dateLabel(data.participation.expiresAt)} Malta time` : "No scheduled expiry"}</dd></div>{PILOT_LIMIT_FIELDS.map(k => <div key={k}><dt>{PILOT_LIMIT_LABELS[k]}</dt><dd>{data.participation.limits[k]}</dd></div>)}<div><dt>Shopper discovery consent</dt><dd>{data.program?.networkOptIn ? "Approved" : "Not approved"}</dd></div></dl>
@@ -148,24 +161,24 @@ export default function RewardsPilotAdmin({ initialOrganisations = [], transport
               <label className={styles.check}><input type="checkbox" required checked={offer.confirm} onChange={e => setOffer(v => ({ ...v, confirm: e.target.checked }))} />I approve this exact revision and its published shop profiles for discovery.</label><button className={styles.primary} disabled={!!busy || !chosenOffer || !offer.confirm}>Approve coupon discovery</button>
             </form>}
           </>}
-          {tab === "shoppers" && !freeMerchant && <>
+          {tab === "shoppers" && showShoppers && <>
             <h3>Invite a prepared shopper</h3><p>Choose the disabled shopper prepared for this workspace. The same account stays disabled until the shopper accepts their invitation and chooses a password.</p>
-            {!ready ? <p className={styles.empty}>Prepare current pilot access first.</p> : !data.preparedShoppers.length ? <p className={styles.empty}>No untouched prepared shoppers are available in this workspace.</p> : <form onSubmit={e => submit(e, () => {
-              if (chosenPrepared) mutate("invitePrepared", { shopperId: chosenPrepared.shopperId, email: chosenPrepared.email, authVersion: chosenPrepared.authVersion, preparedAt: chosenPrepared.preparedAt, expiresAt: pilotExpiry(preparedInvite.expiresAt, new Date(), data.grant.expiresAt), confirm: preparedInvite.confirm });
+            {!ready ? <p className={styles.empty}>{accessNeeded}</p> : !data.preparedShoppers.length ? <p className={styles.empty}>No untouched prepared shoppers are available in this workspace.</p> : <form onSubmit={e => submit(e, () => {
+              if (chosenPrepared) mutate("invitePrepared", { shopperId: chosenPrepared.shopperId, email: chosenPrepared.email, authVersion: chosenPrepared.authVersion, preparedAt: chosenPrepared.preparedAt, expiresAt: pilotExpiry(preparedInvite.expiresAt, new Date(), invitationEnd), confirm: preparedInvite.confirm });
             })}>
               <label className={styles.field}>Prepared shopper<select aria-label="Prepared shopper" required value={preparedInvite.shopperId} onChange={e => setPreparedInvite({ shopperId: e.target.value, expiresAt: "", confirm: false })}><option value="">Choose a prepared shopper</option>{data.preparedShoppers.map(s => <option key={s.shopperId} value={s.shopperId}>{s.displayName} · {s.email}</option>)}</select></label>
               {chosenPrepared && <p className={styles.help}>Prepared {dateLabel(chosenPrepared.preparedAt)} Malta time · disabled account</p>}
               <label className={styles.field}>Prepared shopper access expiry (Malta time)<input required type="datetime-local" value={preparedInvite.expiresAt} onChange={e => setPreparedInvite(v => ({ ...v, expiresAt: e.target.value }))} /></label>
-              <p className={styles.help}>The code expires within 24 hours and access cannot outlast this pilot. No email is sent.</p>
+              <p className={styles.help}>{freeMerchant ? `Choose an end time no later than ${dateLabel(invitationEnd)} Malta time. This temporary invitation creates no subscription or charge.` : "The code expires within 24 hours and access cannot outlast this pilot."} No email is sent.</p>
               <label className={styles.check}><input required type="checkbox" checked={preparedInvite.confirm} onChange={e => setPreparedInvite(v => ({ ...v, confirm: e.target.checked }))} />I approve an invitation for this prepared shopper.</label>
               <button className={styles.primary} disabled={!!busy || !chosenPrepared || !preparedInvite.confirm}>Invite prepared shopper</button>
             </form>}
-            <details className={styles.review}><summary>Invite a different, new shopper</summary><p>Create a separate shopper account for claiming and using coupons. An invitation is not a client-admin login, and no email is sent.</p>
+            {!freeMerchant && <details className={styles.review}><summary>Invite a different, new shopper</summary><p>Create a separate shopper account for claiming and using coupons. An invitation is not a client-admin login, and no email is sent.</p>
             {!ready ? <p className={styles.empty}>Prepare current pilot access first.</p> : <form onSubmit={e => submit(e, () => mutate("invite", { ...invite, expiresAt: pilotExpiry(invite.expiresAt, new Date(), data.grant.expiresAt) }))}>
               <div className={styles.grid}><label className={styles.field}>Shopper display name<input required maxLength={80} autoComplete="off" value={invite.displayName} onChange={e => setInvite(v => ({ ...v, displayName: e.target.value }))} /></label><label className={styles.field}>Shopper email<input required type="email" maxLength={254} autoComplete="off" value={invite.email} onChange={e => setInvite(v => ({ ...v, email: e.target.value }))} /></label><label className={styles.field}>Shopper access expiry (Malta time)<input required type="datetime-local" value={invite.expiresAt} onChange={e => setInvite(v => ({ ...v, expiresAt: e.target.value }))} /></label></div>
               <p className={styles.help}>The invitation code expires within 24 hours. Shopper access cannot outlast this pilot’s expiry. Existing accounts are never attached by matching an email.</p><label className={styles.check}><input required type="checkbox" checked={invite.confirm} onChange={e => setInvite(v => ({ ...v, confirm: e.target.checked }))} />I approve invitation-only access for this test shopper.</label><button className={styles.primary} disabled={!!busy || !invite.confirm}>Create shopper invitation</button>
-            </form>}</details>
-            <div className={styles.invites}><h3>Shopper invitations from this pilot</h3>{!data.shoppers.length && <p className={styles.empty}>No shopper invitations have been created here.</p>}{data.shoppers.map(s => <article className={styles.invite} key={s.shopperId}><div><strong>{s.displayName}</strong><p>{s.invitationStatus.toLowerCase()} · shopper {s.status.toLowerCase()}</p><small>Code expires {dateLabel(s.invitationExpiresAt)} · access ends {dateLabel(s.membershipExpiresAt)}</small></div>{s.status === "DISABLED" && s.invitationStatus !== "ACCEPTED" && <div className={styles.actions}>{ready && new Date(s.membershipExpiresAt) > new Date() && <button className={styles.secondary} disabled={!!busy} onClick={() => { setInvitation(null); setPendingAction({ shopperId: s.shopperId, displayName: s.displayName, operation: "reissue" }); }}>Replace invitation</button>}{s.invitationStatus !== "REVOKED" && <button className={styles.secondary} disabled={!!busy} onClick={() => { setInvitation(null); setPendingAction({ shopperId: s.shopperId, displayName: s.displayName, operation: "revoke" }); }}>Revoke invitation</button>}</div>}</article>)}</div>
+            </form>}</details>}
+            <div className={styles.invites}><h3>Shopper invitations from this pilot</h3>{!data.shoppers.length && <p className={styles.empty}>No shopper invitations have been created here.</p>}{data.shoppers.map(s => <article className={styles.invite} key={s.shopperId}><div><strong>{s.displayName}</strong><p>{s.invitationStatus.toLowerCase()} · shopper {s.status.toLowerCase()}</p><small>Code expires {dateLabel(s.invitationExpiresAt)} · access ends {dateLabel(s.membershipExpiresAt)}</small></div>{s.status === "DISABLED" && s.invitationStatus !== "ACCEPTED" && <div className={styles.actions}>{canReplace(s) && <button className={styles.secondary} disabled={!!busy} onClick={() => { setInvitation(null); setPendingAction({ shopperId: s.shopperId, displayName: s.displayName, operation: "reissue" }); }}>Replace invitation</button>}{s.invitationStatus !== "REVOKED" && <button className={styles.secondary} disabled={!!busy} onClick={() => { setInvitation(null); setPendingAction({ shopperId: s.shopperId, displayName: s.displayName, operation: "revoke" }); }}>Revoke invitation</button>}</div>}</article>)}</div>
             {pendingAction && <section className={styles.review} aria-label="Confirm invitation change"><h4>{pendingAction.operation === "reissue" ? "Replace" : "Revoke"} {pendingAction.displayName}’s invitation?</h4><p>{pendingAction.operation === "reissue" ? "The old code will stop working. Save the replacement code when it appears." : "The pending code will stop working. This does not revoke an accepted shopper’s account."}</p><div className={styles.actions}><button className={styles.primary} onClick={() => mutate(pendingAction.operation, { shopperId: pendingAction.shopperId, confirm: true })}>Confirm {pendingAction.operation === "reissue" ? "replacement" : "revocation"}</button><button className={styles.secondary} onClick={() => setPendingAction(null)}>Cancel</button></div></section>}
           </>}
         </section>

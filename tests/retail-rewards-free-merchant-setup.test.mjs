@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createFreeMerchantSetupService } from "../lib/retail-rewards/free-merchant-setup-service.mjs";
 import { FREE_MERCHANT_SETUP_LIMITS, freeMerchantSetupSchema, freeMerchantSetupPolicyValid } from "../lib/retail-rewards/free-merchant-setup-contracts.mjs";
+import { pilotPreviewEnvironment } from "./fixtures/rewards-pilot-preview.mjs";
 
 const NOW = new Date("2026-12-07T10:00:00Z"), PASSWORD = "synthetic merchant password", HASH = `$2b$12$${"a".repeat(53)}`;
 const input = patch => ({ operation: "create", name: "Synthetic Free Shop", ownerName: "Synthetic Owner", ownerEmail: "merchant@example.invalid",
@@ -194,6 +195,32 @@ test("private preparation listing returns bounded public fields without password
 
 const consent = patch => ({ operation: "setDiscoveryConsent", organisationId: "org-1", expectedVersion: 2,
   expectedNetworkOptIn: false, networkOptIn: true, confirm: true, ...patch });
+
+test("pilot review navigation respects the preview bridge while preserving ordinary admin access", async () => {
+  const h = harness();
+  await h.service.run(input()); await h.transition("ACTIVE"); await h.service.run(consent());
+  const reviewPilot = async () => {
+    const result = await h.service.list();
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.merchants[0].networkOptIn, true);
+    return result.merchants[0].onboarding.reviewPilot;
+  };
+  Object.assign(h.env, { RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_PILOT_ADMIN_ENABLED: "true",
+    RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS: '["org-1"]' });
+  assert.equal(await reviewPilot(), true);
+  Object.assign(h.env, pilotPreviewEnvironment(["org-1"]));
+  h.session.authMethod = "PREVIEW_PASSWORD";
+  h.session.user.email = h.env.RUVANAS_PRIVATE_PREVIEW_ADMIN_EMAIL;
+  h.session.user.privatePreviewAccess = { userId: h.session.userId, enabled: true, passwordEnabled: true,
+    organisationId: null, expiresAt: null, pillars: [] };
+  for (const flag of [undefined, "false", "invalid", "true"]) {
+    h.env.RUVANAS_RETAIL_REWARDS_PILOT_PREVIEW_ENABLED = flag;
+    assert.equal(await reviewPilot(), flag === "true");
+  }
+  h.env.RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS = '["another-shop"]';
+  assert.equal(await reviewPilot(), false);
+});
+
 test("discovery consent is separate from activation, reviewed and audited without publishing a shop or offer", async () => {
   const h = harness(); await h.service.run(input()); await h.transition("ACTIVE");
   assert.equal(h.state.programs[0].networkOptIn, false);

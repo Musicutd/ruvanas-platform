@@ -1,6 +1,6 @@
 # Free Rewards merchant access
 
-Status: local implementation and release review, updated 11 December 2026. No hosted migration, deployment or account conversion is part of this change. See [the release review](rewards-free-shop-release-review.md) for fixes and current evidence.
+Independent onboarding was tested locally on 20 December 2026. The new workflow uses the existing database schema. The [earlier release review](rewards-free-shop-release-review.md) covers the original free participation model.
 
 ## Product decision
 
@@ -18,7 +18,19 @@ Presence of participation takes precedence over the legacy radio-linked Rewards 
 
 Session, organisation membership, role, staff expiry, shop scope, quota and action-specific feature flags remain mandatory. Merchant participation is server-loaded; a browser cannot choose an authority mode. Transactional services lock the common Rewards programme row, lock the exact merchant authority and repeat authorisation before commit. First preparation advances the Organisation and RewardProgram row versions without changing saved values so a waiting Serializable transaction retries and observes the new participation. Version changes invalidate stale requests. Ongoing merchant access does not make staff access indefinite.
 
-Shopper discovery still needs explicit programme consent, a published shop profile and approval of the exact offer revision. Free participation does not publish shops or offers automatically. Existing controlled pilot publication supports free merchants; legacy radio-trial preparation and manual shopper access renewal remain unavailable for them.
+Shopper discovery still needs explicit programme consent, a published shop profile and approval of the exact offer revision. Free participation does not publish shops or offers automatically. Free shops use their own [shopper renewal process](retail-rewards-free-shopper-renewal.md) for eligible previously accepted shoppers.
+
+## Onboard an independent shop
+
+1. As Super Admin, open **Organisations → Prepare free Rewards shop → Create a new free Rewards shop**. Enter the owner and first shop, then review and confirm activation for that workspace. Record discovery consent separately with the shop’s permission.
+2. Select **Set up this shop**. In private preview, **Prepare a separate cashier** is available for a newly created, approved free shop on the private test list while Rewards, payment switches and public registration are off. Existing organisations converted from a trial do not have the same creation record. The [cashier setup checks](retail-rewards-pilot-cashier-setup.md) verify the original owner, active shop and participation history. The new staff member starts as a Viewer with no checkout permission.
+3. During an authorised private window, the owner signs in at `/rewards/pilot-sign-in`, saves a draft with terms and expiry, reviews the details and publishes it. The Super Admin follows the review link in **Set up this shop**, checks the selected workspace, then selects **Review pilot** to publish the profile and approve the published revision. A later revision needs its own approval.
+4. With staff management enabled, the owner opens **Manage staff access**, selects the team member, chooses **Cashier**, selects the shop and sets an expiry. The cashier uses a separate login at `/rewards/pilot-sign-in`. Only the selected location receives checkout access. Removing that grant releases the staff seat and preserves its history.
+5. To test shopper discovery separately, prepare a disabled shopper for that workspace while closed. During an authorised private window with shopper sign-in available, the Super Admin can invite that prepared shopper and replace a pending code while membership is current. The deadline cannot exceed either the private window or any earlier participation expiry. The shopper accepts privately. This creates a temporary manual test membership with no Stripe activity.
+
+Replacement preserves the original deadline. A revoked or expired free-shop invitation cannot be replaced. If a shopper misses the first window, stop for administrator review. The separate renewal process requires a previously accepted invitation. Shopper accounts with billing activity are ineligible for these free test invitations.
+
+The private test list remains an independent operator control. Preparing a shop cannot add it to the list, open sign-up or switch on a pilot. The shopper and cashier are separate accounts. Neither is required to create an owner or draft offers.
 
 ## User experience and configuration
 
@@ -33,6 +45,8 @@ Private-preview sign-in restrictions and explicit pilot allowlists are unchanged
 Application rollback keeps the additive tables and audit history. The previous application can read the expanded database but cannot operate a free-only merchant, so rollback is not a promise of free-merchant feature availability. Keep Rewards disabled during an application rollback and review access before reopening. Do not drop participation or audit tables to roll back the website.
 
 ## Verification
+
+The guarded PostgreSQL test **Independent free shop onboarding** in `tests/integration/retail-rewards-free-merchants-database.test.mjs` uses the real setup services, owner and cashier password sign-in, offer publication and approval, shopper invitation replacement and acceptance, claim and cashier review. It checks access before, during and after a location grant, the audit history, suspension and zero radio or billing records. It creates no redemption. Use the existing disposable free-merchant database target. The test passes a bounded policy object directly to services, with no change to process settings.
 
 Focused service and HTTP tests cover free-only owners, cancelled radio independence, cross-shop denial, finite cashier access, repeated and concurrent redemption, reports, stale authority and suspended legacy fallback. On 10 December, 414 focused tests and 24 PostgreSQL 16 checks passed, including migration replay, real transactions, full restore and baseline-client compatibility. The production build passed. A local synthetic-owner browser walkthrough verified the free dashboard with Rewards disabled and the player-page redirect; the Super Admin preparation and confirmation screens were inspected. Eight HTTP checks verified closed access. This does not claim an enabled hosted rehearsal. Earlier interrupted-run harness failures and successful follow-up are recorded in [the continuation alignment review](rewards-continuation-alignment-20261210.md).
 

@@ -68,9 +68,10 @@ function fixture({ prepared = true } = {}) {
       tier: "REWARDS_STARTER", status: "TRIAL", startsAt: START, expiresAt: END, revokedAt: null, limitsVersion: 1, updatedAt: START, ...LIMITS }] : [],
     rewardPublicShopProfile: [], rewardOffer: [], rewardOfferDiscovery: [], rewardShopper: [], rewardShopperCredential: [],
     rewardShopperMembership: [], rewardShopperStripeCustomerBinding: [], rewardShopperStripeCheckoutAttempt: [], rewardShopperInvitation: [], rewardPilotShopperEnrollment: [], rewardPilotAuditEvent: [],
+    rewardShopperStripeMembership: [], rewardShopperBillingBinding: [], rewardShopperPaymentEvent: [],
     rewardShopperSession: [], rewardClaim: [], rewardRedemption: [], rewardStaffGrant: [], auditLog: []
   };
-  const env = { ...ENV }, calls = []; let serial = 0, beforeTransaction, afterWrite, failAudit = false, current = NOW;
+  const env = { ...ENV }, calls = []; let serial = 0, beforeTransaction, afterWrite, committedCount, failAudit = false, current = NOW;
   function hydrated(model, row, data) {
     if (!row) return null;
     const r = copy(row);
@@ -89,7 +90,10 @@ function fixture({ prepared = true } = {}) {
       async findUnique(args) { calls.push({ model, method: "findUnique" }); return project(hydrated(model, data[model].find(r => matches(r, args.where)), data), args.select); },
       async findFirst(args) { calls.push({ model, method: "findFirst", args: copy(args) }); return project(hydrated(model, data[model].find(r => matches(r, args.where)), data), args.select); },
       async findMany(args = {}) { return data[model].map(row => hydrated(model, row, data)).filter(row => matches(row, args.where)).slice(0, args.take).map(row => project(row, args.select)); },
-      async count(args) { return data[model].map(row => hydrated(model, row, data)).filter(row => matches(row, args.where)).length; },
+      async count(args) {
+        if (data === source && committedCount) return committedCount(model, args.where);
+        return data[model].map(row => hydrated(model, row, data)).filter(row => matches(row, args.where)).length;
+      },
       async create(args) {
         calls.push({ model, method: "create" });
         if (model === "rewardPilotAuditEvent" && failAudit) throw new Error("Synthetic audit failure");
@@ -135,6 +139,7 @@ function fixture({ prepared = true } = {}) {
   }; return client(source)[key]; } });
   const service = createRewardPilotAdminService({ db, env, loadContext: async currentClient => copy(currentClient._data.context), clock: () => new Date(current) });
   return { service, env, calls, get data() { return source; }, set beforeTransaction(value) { beforeTransaction = value; },
+    set committedCount(value) { committedCount = value; },
     set afterWrite(value) { afterWrite = value; }, set failAudit(value) { failAudit = value; }, set now(value) { current = value; },
     addPreparedShopper() {
       env.RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED = "true"; env.RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED = "true";
@@ -201,6 +206,185 @@ test("legacy pilot preparation and shopper invitation cannot overwrite or extend
   assert.equal((await f.service.prepare(PREPARE)).ok, false);
   assert.equal((await f.service.invite(INVITE)).ok, false);
   assert.deepEqual(f.data, before);
+});
+
+function freeInvitationFixture() {
+  const f = freeMerchant(fixture());
+  f.data.rewardEntitlementGrant = [];
+  f.addPreparedShopper();
+  Object.assign(f.env, pilotPreviewEnvironment());
+  f.data.context = pilotPreviewOwnerContext(NOW);
+  return f;
+}
+const PRIVATE_INVITE = { ...PREPARED_INVITE, expiresAt: new Date(+NOW + 3600000).toISOString() };
+const PRIVATE_REISSUE = { ...RENEWAL_REVIEW, confirm: true };
+
+test("free shop invites only a prepared shopper, rotates the code and revokes without Radio or a legacy grant", async t => {
+  t.mock.method(Date, "now", () => +NOW);
+  const f = freeInvitationFixture(), before = copy(f.data);
+  assert.equal((await f.service.invite({ ...INVITE, expiresAt: PRIVATE_INVITE.expiresAt })).code, "NOT_ENTITLED");
+  assert.deepEqual(f.data, before);
+  const issued = await f.service.invitePrepared(PRIVATE_INVITE);
+  assert.equal(issued.ok, true, issued.code);
+  assert.equal(issued.membershipExpiresAt, PRIVATE_INVITE.expiresAt);
+  assert.equal(issued.invitationExpiresAt, PRIVATE_INVITE.expiresAt);
+  const rotated = await f.service.reissue(PRIVATE_REISSUE);
+  assert.equal(rotated.ok, true, rotated.code);
+  assert.notEqual(rotated.invitationToken, issued.invitationToken);
+  assert.equal(rotated.invitationExpiresAt, PRIVATE_INVITE.expiresAt);
+  assert.equal((await f.service.revoke(PRIVATE_REISSUE)).ok, true);
+  assert.deepEqual(f.data.rewardPilotAuditEvent.map(a => a.action), ["SHOPPER_INVITED", "INVITATION_REISSUED", "INVITATION_REVOKED"]);
+  assert.equal(f.data.rewardShopperMembership.length, 1);
+  assert.equal(f.data.rewardShopperMembership[0].source, "MANUAL_INTERNAL");
+  assert.deepEqual(f.data.rewardShopper, before.rewardShopper);
+  assert.deepEqual(f.data.rewardShopperSetup, before.rewardShopperSetup);
+  assert.deepEqual(f.data.rewardMerchantParticipation, before.rewardMerchantParticipation);
+  assert.deepEqual(f.data.organisation, before.organisation);
+  assert.deepEqual(f.data.rewardEntitlementGrant, []);
+  const locks = f.calls.filter(c => c.model === "lock");
+  assert.equal(locks.filter(c => c.sql.includes('FROM "RewardMerchantParticipation"') && c.sql.includes("FOR SHARE")).length, 3);
+  assert.equal(locks.some(c => /FROM "(?:Subscription|BillingContract|RewardEntitlementGrant)"/.test(c.sql)), false);
+});
+
+test("free replacement requires a pending invitation through commit and cannot extend the old code deadline", async t => {
+  t.mock.method(Date, "now", () => +NOW);
+  for (const state of ["revoked", "expired", "expiresDuringWrite", "pending"]) {
+    const f = freeInvitationFixture();
+    assert.equal((await f.service.invitePrepared(PRIVATE_INVITE)).ok, true);
+    const end = new Date(+NOW + 60_000);
+    if (state === "revoked") assert.equal((await f.service.revoke(PRIVATE_REISSUE)).ok, true);
+    else {
+      f.data.rewardShopperInvitation[0].expiresAt = end;
+      if (state === "expired") f.now = end;
+      if (state === "expiresDuringWrite") f.afterWrite = () => { f.now = end; };
+    }
+    const before = copy(f.data), result = await f.service.reissue(PRIVATE_REISSUE);
+    if (state === "pending") {
+      assert.equal(result.ok, true);
+      assert.equal(result.invitationExpiresAt, end.toISOString());
+      assert.equal(result.membershipExpiresAt, PRIVATE_INVITE.expiresAt);
+    } else {
+      assert.equal(result.code, "INVITATION_UNAVAILABLE", state);
+      assert.deepEqual(f.data, before);
+    }
+  }
+});
+
+async function freeInvitationAttempt(operation) {
+  const f = freeInvitationFixture();
+  if (operation === "reissue") assert.equal((await f.service.invitePrepared(PRIVATE_INVITE)).ok, true);
+  f.calls.length = 0;
+  const input = operation === "reissue" ? PRIVATE_REISSUE : PRIVATE_INVITE;
+  return { f, attempt: () => f.service[operation](input) };
+}
+
+test("free invitations and replacements refuse billing records committed while waiting for the shopper lock", async t => {
+  t.mock.method(Date, "now", () => +NOW);
+  for (const operation of ["invitePrepared", "reissue"]) {
+    for (const model of ["rewardShopperStripeCustomerBinding", "rewardShopperStripeCheckoutAttempt",
+      "rewardShopperStripeMembership", "rewardShopperBillingBinding", "rewardShopperPaymentEvent"]) {
+      const { f, attempt } = await freeInvitationAttempt(operation);
+      const before = copy(f.data), reads = [];
+      f.committedCount = (name, where) => {
+        reads.push({ name, where, locked: f.calls.some(c => c.model === "lock" && /FROM "RewardShopper" .*FOR UPDATE/.test(c.sql)) });
+        return name === model ? 1 : 0;
+      };
+      assert.equal((await attempt()).code, "INVITATION_UNAVAILABLE", model);
+      assert.deepEqual(reads.find(row => row.name === model), { name: model, where: { shopperId: PRIVATE_INVITE.shopperId }, locked: true });
+      assert.deepEqual(f.data, before);
+    }
+  }
+});
+
+test("free invitations and replacements fail closed on failed or stalled committed payment reads", async t => {
+  t.mock.method(Date, "now", () => +NOW);
+  const attempts = await Promise.all(["invitePrepared", "reissue"].map(freeInvitationAttempt));
+  for (const { f, attempt } of attempts) {
+    const before = copy(f.data);
+    f.committedCount = () => { throw new Error("Synthetic read failure"); };
+    assert.equal((await attempt()).code, "INVITATION_UNAVAILABLE");
+    assert.deepEqual(f.data, before);
+  }
+  const delays = [];
+  t.mock.method(globalThis, "setTimeout", (callback, delay) => { delays.push(delay); queueMicrotask(callback); });
+  for (const { f, attempt } of attempts) {
+    const before = copy(f.data);
+    f.committedCount = () => new Promise(() => {});
+    assert.equal((await attempt()).code, "INVITATION_UNAVAILABLE");
+    assert.deepEqual(f.data, before);
+  }
+  assert.deepEqual(delays, [2000, 2000]);
+});
+
+test("free overview excludes prepared shoppers with a saved billing identity", async t => {
+  t.mock.method(Date, "now", () => +NOW);
+  const f = freeInvitationFixture();
+  f.data.rewardShopperBillingBinding.push({ shopperId: PRIVATE_INVITE.shopperId });
+  const before = copy(f.data);
+  assert.deepEqual((await f.service.overview({ organisationId: PRIVATE_INVITE.organisationId })).preparedShoppers, []);
+  assert.equal((await f.service.invitePrepared(PRIVATE_INVITE)).code, "INVITATION_UNAVAILABLE");
+  assert.deepEqual(f.data, before);
+});
+
+test("free participation without expiry still needs an explicit private window and caps temporary access", async t => {
+  t.mock.method(Date, "now", () => +NOW);
+  for (const change of [
+    f => f.env.RUVANAS_RETAIL_REWARDS_PILOT_EXPIRES_AT = new Date(Date.parse(PRIVATE_INVITE.expiresAt) - 1).toISOString(),
+    f => f.data.rewardMerchantParticipation[0].expiresAt = new Date(Date.parse(PRIVATE_INVITE.expiresAt) - 1),
+    f => f.data.rewardMerchantParticipation[0].status = "SUSPENDED",
+    f => f.data.rewardProgram[0].networkOptIn = false,
+    f => f.data.rewardShopperSetup[0].organisationId = "other-org",
+    f => f.env.RUVANAS_RETAIL_REWARDS_PILOT_PREVIEW_ENABLED = "false",
+    f => { for (const k of Object.keys(f.env)) if (!(k in ENV)) delete f.env[k]; f.data.context = context();
+      f.env.RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED = "true"; f.env.RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED = "true"; }
+  ]) {
+    const f = freeInvitationFixture(); change(f); const before = copy(f.data);
+    assert.equal((await f.service.invitePrepared(PRIVATE_INVITE)).ok, false, String(change));
+    assert.deepEqual(f.data, before);
+  }
+  const f = freeInvitationFixture();
+  f.data.rewardMerchantParticipation[0].expiresAt = new Date(PRIVATE_INVITE.expiresAt);
+  assert.equal((await f.service.invitePrepared(PRIVATE_INVITE)).ok, true);
+});
+
+test("free reissue refuses direct invitations, mismatched preparation, stale authority and billing identities", async t => {
+  t.mock.method(Date, "now", () => +NOW);
+  for (const change of [
+    f => f.data.rewardShopperSetup.splice(0),
+    f => f.data.rewardShopperSetup[0].organisationId = "other-org",
+    f => f.data.rewardPilotShopperEnrollment[0].organisationId = "other-org",
+    f => f.data.rewardShopperInvitation[0].emailCanonical = "someone@example.invalid",
+    f => f.data.rewardShopperStripeCustomerBinding.push({ shopperId: PRIVATE_INVITE.shopperId }),
+    f => f.data.auditLog[0].details.accessGranted = true,
+    f => f.data.rewardMerchantParticipation[0].expiresAt = new Date(+NOW + 60000),
+    f => f.env.RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED = "false"
+  ]) {
+    const f = freeInvitationFixture(); assert.equal((await f.service.invitePrepared(PRIVATE_INVITE)).ok, true);
+    change(f); const before = copy(f.data);
+    assert.equal((await f.service.reissue(PRIVATE_REISSUE)).ok, false, String(change));
+    assert.deepEqual(f.data, before);
+  }
+});
+
+test("free invitation and reissue roll back when locked authority or pilot policy changes before commit", async t => {
+  t.mock.method(Date, "now", () => +NOW);
+  for (const operation of ["invitePrepared", "reissue"]) {
+    for (const change of [
+      d => d.rewardMerchantParticipation[0].version++,
+      d => d.rewardMerchantParticipation[0].status = "SUSPENDED",
+      d => d.rewardProgram[0].networkOptIn = false,
+      d => d.rewardProgram[0].id = "replacement-program",
+      (_d, f) => f.env.RUVANAS_RETAIL_REWARDS_PILOT_EXPIRES_AT = new Date(+NOW + 60000).toISOString(),
+      (_d, f) => f.env.RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED = "false"
+    ]) {
+      const f = freeInvitationFixture();
+      if (operation === "reissue") assert.equal((await f.service.invitePrepared(PRIVATE_INVITE)).ok, true);
+      const before = copy(f.data);
+      f.afterWrite = (data, model) => { if (model === "rewardPilotAuditEvent") change(data, f); };
+      assert.equal((await f.service[operation](operation === "reissue" ? PRIVATE_REISSUE : PRIVATE_INVITE)).ok, false, String(change));
+      assert.deepEqual(f.data, before);
+    }
+  }
 });
 
 test("pilot policy requires explicit default-off gate and exact bounded unique organisation allowlist", () => {

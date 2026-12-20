@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 import Link from "next/link";
 import styles from "../../organisations/new-client-admin/client-admin.module.css";
 
-export default function CreateDisabledShopperForm({ organisations }) {
+export default function CreateDisabledShopperForm({ organisations, initialOrganisationId = "" }) {
   const inFlight = useRef(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
@@ -32,13 +32,14 @@ export default function CreateDisabledShopperForm({ organisations }) {
       <dt>Status</dt><dd>Disabled — cannot sign in or use coupons</dd>
     </dl>
     <p>No password, invitation or membership was created. Activation is a separate step.</p>
-    <Link href="/admin/organisations">Return to organisations →</Link>
+    {initialOrganisationId ? <Link href="/admin/retail-rewards/merchants">Return to free Rewards shops →</Link> :
+      <Link href="/admin/organisations">Return to organisations →</Link>}
   </section>;
   return <form method="post" action="/api/admin/shoppers/disabled" onSubmit={submit} className={styles.panel}>
     <noscript>Enable JavaScript to use this form.</noscript>
     <fieldset disabled={saving || !organisations.length} className={styles.fields}>
       <legend>Disabled shopper details</legend>
-      <label>Test workspace<select name="organisationId" required defaultValue="">
+      <label>Test workspace<select name="organisationId" required defaultValue={initialOrganisationId}>
         <option value="" disabled>Choose the test workspace</option>
         {organisations.map(org => <option key={org.id} value={org.id}>{org.name}</option>)}
       </select></label>

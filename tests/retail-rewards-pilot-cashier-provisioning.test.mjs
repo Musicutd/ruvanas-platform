@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import bcrypt from "bcryptjs";
 import { authorizePilotCashierSession, createPilotCashierService, pilotCashierInputSchema } from "../lib/retail-rewards/pilot-cashier-provisioning.mjs";
+import { FREE_MERCHANT_SETUP_LIMITS } from "../lib/retail-rewards/free-merchant-setup-contracts.mjs";
 
 const NOW = new Date("2026-11-29T12:00:00Z"), START = new Date("2026-11-18T10:00:00Z"), END = new Date("2026-11-28T10:00:00Z");
 const PASSWORD = "synthetic cashier password", HASH = `$2b$12$${"a".repeat(53)}`;
@@ -37,6 +38,20 @@ function fixture() {
     credentials: [], shopperInvitations: [], teamInvitations: [], staff: [], channels: [], subscriptions: []
   };
 }
+function independentShop(f) {
+  f.env.RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS = '["org-one"]';
+  f.organisations[0].subscription = null;
+  f.setups = []; f.enrollments = []; f.grants = [];
+  f.locations = [{ id: "shop-one", organisationId: "org-one", status: "ACTIVE", correctionsFacility: null }];
+  f.participations = [{ id: "participation-one", organisationId: "org-one", policyVersion: 1, version: 2, status: "ACTIVE",
+    startsAt: START, expiresAt: null, revokedAt: null, ...FREE_MERCHANT_SETUP_LIMITS }];
+  const origin = { organisationId: "org-one", participationId: "participation-one", actorUserId: "admin-one" };
+  f.transitions = [{ ...origin, version: 1, action: "PREPARED", fromStatus: null, toStatus: "PENDING" },
+    { ...origin, version: 2, action: "ACTIVATED", fromStatus: "PENDING", toStatus: "ACTIVE" }];
+  f.audits = [{ id: "audit-shop", organisationId: "org-one", actorUserId: "admin-one",
+    action: "FREE_REWARDS_MERCHANT_PREPARED", entityType: "Organisation", entityId: "org-one",
+    details: { ownerUserId: "owner-one", locationId: "shop-one", participationId: "participation-one", audioChanged: false } }];
+}
 function project(row, select) {
   if (row == null || !select) return clone(row);
   return Object.fromEntries(Object.entries(select).map(([key, value]) => [key, value === true || value.include ? clone(row[key]) :
@@ -47,6 +62,7 @@ function matches(row, where = {}) {
     if (key === "OR") return value.some(part => matches(row, part));
     if (value && typeof value === "object") {
       if ("in" in value) return value.in.includes(row[key]);
+      if ("is" in value) return value.is === row[key];
       if ("equals" in value) return String(row[key]).toLowerCase() === value.equals.toLowerCase();
       if ("gt" in value) return row[key] > value.gt;
     }
@@ -78,6 +94,7 @@ function harness(options = {}) {
       session: table("session", "sessions"), organisation: table("organisation", "organisations"), rewardProgram: table("rewardProgram", "programs"),
       rewardEntitlementGrant: table("rewardEntitlementGrant", "grants"), rewardShopperSetup: table("rewardShopperSetup", "setups"),
       rewardMerchantParticipation: table("rewardMerchantParticipation", "participations"),
+      rewardMerchantParticipationAudit: table("rewardMerchantParticipationAudit", "transitions"), location: table("location", "locations"),
       auditLog: table("auditLog", "audits"), organisationMember: table("organisationMember", "members"), user: table("user", "users"),
       rewardPilotShopperEnrollment: table("rewardPilotShopperEnrollment", "enrollments"), rewardShopperCredential: table("rewardShopperCredential", "credentials"),
       rewardShopperInvitation: table("rewardShopperInvitation", "shopperInvitations"), organisationInvitation: table("organisationInvitation", "teamInvitations"),
@@ -86,6 +103,12 @@ function harness(options = {}) {
         if (sql.includes('FROM "Organisation"')) return f.organisations.filter(row => row.id === values[0]).map(row => ({ id: row.id }));
         if (sql.includes('FROM "User"')) return f.sessions[0]?.userId === values[0] ? [{ id: values[0] }] : [];
         if (sql.includes('FROM "Session"')) return f.sessions[0]?.id === values[0] ? [{ id: values[0] }] : [];
+        if (sql.includes('FROM "RewardProgram"')) return f.programs.filter(row => row.organisationId === values[0]);
+        if (sql.includes('FROM "RewardMerchantParticipation"')) return f.participations.filter(row =>
+          row.organisationId === values[0] && row.id === values[1] && row.version === values[2]);
+        if (sql.includes('FROM "Location"')) return f.locations.filter(row => row.organisationId === values[0] && row.id === values[1]);
+        if (sql.includes('FROM "OrganisationMember" m')) return f.members.filter(row =>
+          row.organisationId === values[0] && row.userId === values[1] && row.role === "OWNER");
         return [];
       }
     };
@@ -103,6 +126,7 @@ function harness(options = {}) {
   return h;
 }
 const protectedState = f => clone({ organisations: f.organisations, programs: f.programs, grants: f.grants, setups: f.setups,
+  locations: f.locations, participations: f.participations, transitions: f.transitions,
   sessions: f.sessions, staff: f.staff, channels: f.channels, subscriptions: f.subscriptions, enrollments: f.enrollments });
 
 test("closed, expired preparation creates only explicit VIEWER user/member and scrubbed audit; roster confirms saved result", async () => {
@@ -125,6 +149,79 @@ test("default hasher stores usable bcrypt cost 12, with no raw password in the r
   assert.equal(result.ok, true); const hash = h.f.users.at(-1).passwordHash;
   assert.equal(bcrypt.getRounds(hash), 12); assert.equal(await bcrypt.compare(PASSWORD, hash), true);
   assert.ok(!JSON.stringify({ result, user: h.f.users.at(-1), audit: h.f.audits.at(-1) }).includes(PASSWORD));
+});
+
+test("an approved independent shop can prepare a Viewer before its first shopper without radio, billing or checkout access", async () => {
+  const h = harness({ change: independentShop }), before = protectedState(h.f);
+  const target = { organisationId: "org-one" };
+  const first = await h.service.inspect(target);
+  assert.equal(first.freeMerchant, true, JSON.stringify(first)); assert.deepEqual(first.cashiers, []);
+  const result = await h.service.create(input());
+  assert.equal(result.ok, true, JSON.stringify(result)); assert.equal(result.accessGranted, false);
+  assert.equal(result.cashier.role, "VIEWER"); assert.equal(h.f.members.at(-1).organisationId, target.organisationId);
+  assert.deepEqual((await h.service.inspect(target)).cashiers, [result.cashier]);
+  assert.deepEqual(h.writes, ["user", "organisationMember", "auditLog"]); assert.deepEqual(protectedState(h.f), before);
+  assert.equal(h.f.audits.at(-1).details.rewardsAccessGranted, false);
+  assert.ok(!h.calls.some(call => call.model === "rewardEntitlementGrant" || call.args?.select?.subscription ||
+    /Subscription|BillingContract|RewardEntitlementGrant/.test(call.sql) || call.model === "rewardPilotShopperEnrollment"));
+  for (const table of ["RewardProgram", "RewardMerchantParticipation", "Location", "OrganisationMember"])
+    assert.ok(h.calls.some(call => call.transaction && call.sql?.includes(`FROM "${table}"`)), table);
+  assert.equal((await h.service.create(input())).code, "EMAIL_EXISTS");
+  assert.equal((await h.service.create(input({ freeMerchant: true }))).code, "INVALID_REQUEST");
+});
+
+test("free cashier setup requires a closed allowlisted independent shop, approved participation and original owner and location", async () => {
+  for (const change of [
+    f => { f.env.RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS = '["org-two"]'; },
+    f => { f.env.RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS = '["org-one","org-one"]'; },
+    f => { f.env.RUVANAS_RETAIL_REWARDS_STRIPE_WEBHOOK_ENABLED = "true"; },
+    f => { f.env.RUVANAS_PUBLIC_REGISTRATION_ENABLED = "true"; },
+    f => { f.participations[0].status = "SUSPENDED"; }, f => { f.participations[0].revokedAt = NOW; },
+    f => { f.participations[0].expiresAt = NOW; }, f => { f.participations[0].startsAt = new Date(+NOW + 1); },
+    f => { f.participations[0].organisationId = "foreign"; }, f => { f.participations[0].policyVersion = 2; },
+    f => { f.programs[0].status = "PAUSED"; }, f => { f.programs[0].organisationId = "foreign"; },
+    f => { f.audits[0].details.participationId = "foreign"; }, f => { f.audits[0].details.audioChanged = true; },
+    f => { f.audits[0].details.ownerUserId = "foreign"; }, f => { f.audits[0].organisationId = "foreign"; },
+    f => { f.audits.push(clone(f.audits[0])); }, f => { f.audits = []; },
+    f => { f.transitions[0].actorUserId = "foreign"; }, f => { f.transitions[1].participationId = "foreign"; },
+    f => { f.transitions[1].version = 3; }, f => { f.transitions[1].action = "CLOSED"; },
+    f => { f.users[0].role = "VIEWER"; }, f => { f.users[0].privatePreviewAccess = { userId: "owner-one" }; },
+    f => { f.members[0].organisationId = "foreign"; }, f => { f.locations[0].organisationId = "foreign"; },
+    f => { f.locations[0].status = "PAUSED"; }, f => { f.locations[0].correctionsFacility = { id: "facility" }; }
+  ]) {
+    const h = harness({ change: f => { independentShop(f); change(f); } });
+    assert.equal((await h.service.inspect({ organisationId: "org-one" })).ok, false, String(change));
+    assert.equal((await h.service.create(input())).ok, false, String(change)); assert.equal(h.hashCalls, 0); assert.deepEqual(h.writes, []);
+    const raced = harness({ change: independentShop, onHash: h => change(h.f) });
+    assert.equal((await raced.service.create(input())).ok, false, String(change)); assert.deepEqual(raced.writes, []);
+  }
+});
+
+test("converted trial shops cannot bypass creation provenance or fall back to their trial grant", async () => {
+  for (const status of ["ACTIVE", "SUSPENDED", "PENDING", "CLOSED"]) {
+    const h = harness({ change: f => {
+      const trial = fixture(); independentShop(f);
+      for (const key of ["organisations", "setups", "enrollments", "grants", "audits"]) f[key] = trial[key];
+      f.participations[0].status = status;
+    } });
+    assert.equal((await h.service.create(input())).code, "PREPARATION_UNAVAILABLE");
+    assert.equal(h.hashCalls, 0); assert.deepEqual(h.writes, []);
+  }
+});
+
+test("free cashier setup rejects replaced approvals across hashing and rolls back lost authority after writes", async () => {
+  const change = f => { f.participations[0].version = 4; f.transitions[1].version = 4; f.transitions[1].fromStatus = "SUSPENDED"; };
+  const h = harness({ change: independentShop, onHash: h => change(h.f) });
+  assert.equal((await h.service.create(input())).code, "PREPARATION_UNAVAILABLE"); assert.deepEqual(h.writes, []);
+  for (const mutate of [change, f => { f.participations[0].expiresAt = NOW; }, f => { f.members[0].role = "VIEWER"; },
+    f => { f.env.RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS = "[]"; }]) {
+    const raced = harness({ change: independentShop, hook: ({ model, operation, h }) => {
+      if (model === "auditLog" && operation === "create") mutate(h.f);
+    } });
+    const before = clone(raced.f);
+    assert.equal((await raced.service.create(input())).code, "PREPARATION_UNAVAILABLE");
+    assert.deepEqual(raced.f, before);
+  }
 });
 
 test("requires valid private preview ON and Rewards OFF, including after hashing", async () => {
