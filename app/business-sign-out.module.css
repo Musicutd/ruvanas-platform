@@ -1,0 +1,6 @@
+.signOutControl { min-width: 0; max-width: 320px; }
+.signOutControl button:disabled { opacity: .55; cursor: not-allowed; }
+.signOutError, .signOutStatus { font-size: .75rem; line-height: 1.5; margin: 10px 0 0; overflow-wrap: anywhere; }
+.signOutError { color: #ffe3bb; }
+.signOutStatus { color: #d3e7db; }
+.signOutStatus a { color: inherit; text-decoration: underline; }

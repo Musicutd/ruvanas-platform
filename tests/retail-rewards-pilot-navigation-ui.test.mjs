@@ -70,7 +70,10 @@ function loadUi(file, { env = pilotPreviewEnvironment(), checkout = false, loadS
     "@/lib/retail-rewards/contracts.mjs": rewardContracts,
     "@/lib/retail-rewards/pilot-login-ui.mjs": pilotLoginUi,
     "./RewardOffersClient": () => h("main", null, "Offers"),
-    "./PilotSignOutButton": () => h("button", { type: "button", disabled: true }, "Sign out"),
+    "../BusinessSignOutButton": ({ pilot }) => {
+      assert.equal(pilot, true);
+      return h("button", { type: "button", disabled: true }, "Sign out");
+    },
     "./reward-offers.module.css": styles,
     "./pilot-business-shell.module.css": styles,
     "../shopper-auth.module.css": styles
