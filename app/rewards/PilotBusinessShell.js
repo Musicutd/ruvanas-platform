@@ -1,5 +1,5 @@
 import styles from "./pilot-business-shell.module.css";
-import PilotSignOutButton from "./PilotSignOutButton";
+import BusinessSignOutButton from "../BusinessSignOutButton";
 
 export default function PilotBusinessShell({ session, children }) {
   const admin = session.user.role === "SUPER_ADMIN";
@@ -9,7 +9,7 @@ export default function PilotBusinessShell({ session, children }) {
       <a className={styles.brand} href={landing}><span>RUVANAS</span> Rewards pilot</a>
       <div className={styles.identity}><span>{session.user.name || session.user.email}</span><strong>{admin ? "Super Admin" : "Business account"}</strong></div>
       <nav aria-label="Private Rewards workspace"><a href={landing}>{admin ? "Pilot setup" : landing.endsWith("/redeem") ? "Shop checkout" : "Rewards workspace"}</a></nav>
-      <PilotSignOutButton />
+      <BusinessSignOutButton pilot />
     </div></header>
     <p className={styles.notice}>Private Rewards pilot · Your existing permissions still apply. Public registration remains closed.</p>
     <div>{children}</div>
