@@ -9,6 +9,7 @@ const transport = (path, options) => fetch(path, options);
 export default function PilotCashierForm({ organisationId, initialSnapshot, request = transport }) {
   const form = useRef(null), inFlight = useRef(false), alive = useRef(true), active = useRef(null);
   const [snapshot, setSnapshot] = useState(() => safePilotCashierInspection(initialSnapshot, organisationId));
+  const [returnToFreeShops] = useState(snapshot?.freeMerchant === true);
   const [saving, setSaving] = useState(false), [message, setMessage] = useState("");
   const [created, setCreated] = useState(null), [reviewRequired, setReviewRequired] = useState(false);
   const data = snapshot?.organisation.id === organisationId ? snapshot : null;
@@ -67,10 +68,12 @@ export default function PilotCashierForm({ organisationId, initialSnapshot, requ
   }
 
   return <section className={styles.page}>
-    <a href={`/admin/retail-rewards/preparation?organisationId=${encodeURIComponent(organisationId)}`}>← Test shop preparation</a>
+    {returnToFreeShops ? <a href="/admin/retail-rewards/merchants">← Free Rewards shops</a>
+      : <a href={`/admin/retail-rewards/preparation?organisationId=${encodeURIComponent(organisationId)}`}>← Test shop preparation</a>}
     <h1>Prepare a pilot cashier</h1>
-    {data && <p>Test shop: <strong>{data.organisation.name}</strong></p>}
-    <p>Create a separate cashier account for this test shop. Rewards stays off; checkout permissions are assigned separately for an approved rehearsal.</p>
+    {data && <p><strong>{data.organisation.name}</strong></p>}
+    {data?.freeMerchant && <p>This shop participates in Rewards for free. No Retail Radio subscription is required.</p>}
+    <p>Prepare a separate cashier account while Rewards stays off. The shop owner can assign checkout permissions separately during an approved rehearsal.</p>
     {message && <p className={styles.error} role="alert">{message}</p>}
     {data && <section className={styles.panel} aria-labelledby="saved-cashiers-heading">
       <h2 id="saved-cashiers-heading">Saved pilot cashiers</h2>
@@ -84,7 +87,7 @@ export default function PilotCashierForm({ organisationId, initialSnapshot, requ
     {created ? <section className={styles.panel} role="status">
       <h2>Pilot cashier prepared</h2>
       <p>{created.cashier.name} · {created.cashier.email}</p>
-      <p>No checkout access was granted. Rewards remains off; the existing owner and shopper are unchanged.</p>
+      <p>No checkout access was granted. Rewards remains off and existing accounts are unchanged.</p>
     </section> : data && <form ref={form} method="post" action={endpoint} onSubmit={submit} className={styles.panel}>
       <noscript>Enable JavaScript to prepare a cashier using this form.</noscript>
       <fieldset disabled={saving || reviewRequired} className={styles.fields}>

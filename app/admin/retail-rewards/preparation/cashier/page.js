@@ -9,11 +9,14 @@ export const metadata = { title: "Prepare pilot cashier | Ruvanas", robots: { in
 export default async function PilotCashierPage({ searchParams }) {
   const query = await searchParams, organisationId = query?.organisationId;
   if (!rewardIdSchema.safeParse(organisationId).success || Object.keys(query || {}).some(key => key !== "organisationId")) return <section className={styles.page}>
-    <h1>Choose the prepared test shop</h1><p>Open cashier preparation from the test shop&apos;s verified preparation page.</p>
+    <h1>Choose the prepared test shop</h1><p>Open cashier preparation from Free Rewards shops or from the test shop&apos;s preparation page.</p>
+    <p><a href="/admin/retail-rewards/merchants">Free Rewards shops →</a></p>
     <a href="/admin/organisations">Open Organisations →</a>
   </section>;
   const result = await loadPilotCashierPage(organisationId), snapshot = safePilotCashierInspection(result, organisationId);
   if (!snapshot) return <section className={styles.page} role="alert"><h1>Cashier preparation unavailable</h1>
-    <p>{pilotCashierMessage(result?.code)}</p><a href="/admin/organisations">Back to Organisations →</a></section>;
+    <p>{pilotCashierMessage(result?.code)}</p>
+    <p><a href="/admin/retail-rewards/merchants">Free Rewards shops →</a></p>
+    <a href="/admin/organisations">Back to Organisations →</a></section>;
   return <PilotCashierForm key={organisationId} organisationId={organisationId} initialSnapshot={snapshot} />;
 }

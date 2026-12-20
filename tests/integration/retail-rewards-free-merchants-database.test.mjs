@@ -169,6 +169,175 @@ async function prepareWhileRewardQueued(db,admin,f,operation){
  return pending;
 }
 
+test("Independent free shop onboarding from an empty workspace through approved offer and scoped checkout", {
+  skip: !requested && "Requires the owned PostgreSQL 16 free merchant fixture."
+}, async t => {
+  const { createPilotCashierService } = await import("../../lib/retail-rewards/pilot-cashier-provisioning.mjs");
+  const { createDormantShopperService } = await import("../../lib/dormant-shopper-provisioning.mjs");
+  const { createRewardPilotAdminService } = await import("../../lib/retail-rewards/pilot-admin-service.mjs");
+  const { safePilotAdminResult } = await import("../../lib/retail-rewards/pilot-admin-dtos.mjs");
+  const { pilotPublishingReady } = await import("../../lib/retail-rewards/pilot-admin-ui.mjs");
+  const { createRewardStaffAdminService } = await import("../../lib/retail-rewards/staff-admin-service.mjs");
+  const { createPilotLoginService } = await import("../../lib/retail-rewards/pilot-login-service.mjs");
+  const { createRewardsContextLoader } = await import("../../lib/retail-rewards/context-loader.mjs");
+  const { getSessionFromToken, hashSessionToken } = await import("../../lib/session-lookup.js");
+  const { createShopperAuthService } = await import("../../lib/retail-rewards/shopper-auth-service.mjs");
+  const { pilotPreviewEnvironment } = await import("../fixtures/rewards-pilot-preview.mjs");
+  const { db } = await openFreeMerchantDatabase(process.env);
+  const unique = randomUUID(), email = role => `${role}-${unique}@example.invalid`;
+  const adminToken = randomUUID(), password = randomUUID(), cashierPassword = randomUUID();
+  const closed = {
+    RUVANAS_PRIVATE_PREVIEW_ENABLED: "1", RUVANAS_PRIVATE_PREVIEW_ALLOWED_EMAILS: email("admin"),
+    RUVANAS_PRIVATE_PREVIEW_ADMIN_EMAIL: email("admin"), RUVANAS_PUBLIC_URL: "https://preview.example.invalid",
+    RUVANAS_PUBLIC_COMING_SOON_URL: "https://public.example.invalid/", RUVANAS_PUBLIC_REGISTRATION_ENABLED: "false",
+    RUVANAS_RETAIL_REWARDS_ENABLED: "false", RUVANAS_RETAIL_REWARDS_STRIPE_WEBHOOK_ENABLED: "false",
+    RUVANAS_RETAIL_REWARDS_PUBLIC_CLAIMS_ENABLED: "false", SESSION_SECRET: randomUUID()
+  };
+  const expectOk = (value, step) => { assert.equal(value.ok, true, `${step} declined (${value.code})`); return value; };
+  const later = minutes => new Date(Date.now() + minutes * 60_000);
+  try {
+    // Only the platform administrator exists initially. No merchant, member,
+    // location, staff grant, offer, profile or shopper is inserted by this fixture.
+    const admin = await db.user.create({ data: { email: email("admin"), role: "SUPER_ADMIN", passwordHash: "fixture-only" } });
+    await db.privatePreviewAccess.create({ data: { userId: admin.id, enabled: true, passwordEnabled: true, pillars: [] } });
+    const adminSession = await db.session.create({ data: { userId: admin.id, authMethod: "PREVIEW_PASSWORD",
+      tokenHash: hashSessionToken(adminToken, closed.SESSION_SECRET), expiresAt: later(60) } });
+    const loadSession = (client = db) => client.session.findUnique({ where: { id: adminSession.id }, select: PILOT_PREPARATION_SESSION_SELECT });
+    const setup = createFreeMerchantSetupService({ db, env: closed, loadSession });
+    const plans = await db.plan.count();
+    const created = expectOk(await setup.run({ operation: "create", name: `Independent shop ${unique}`,
+      ownerName: "Local shop owner", ownerEmail: email("owner"), password, locationName: "Independent branch",
+      city: "Hamrun", timezone: "Europe/Malta", countryCode: "MT", confirmCreate: true }), "create shop");
+    const { organisationId } = created.merchant, { locationId } = created;
+    const cashierSetup = createPilotCashierService({ db, env: closed, loadSession });
+    const listing = async () => expectOk(await setup.list(), "setup list").merchants.find(row => row.organisationId === organisationId);
+    const noMediaOrBilling = async () => {
+      assert.equal(await db.plan.count(), plans);
+      for (const model of ["subscription", "billingAccount", "rewardEntitlementGrant", "station", "channel", "player"])
+        assert.equal(await db[model].count({ where: { organisationId } }), 0, model);
+      assert.equal(await db.zone.count({ where: { locationId } }), 0);
+    };
+    assert.equal(created.merchant.status, "PENDING");
+    refused(await cashierSetup.inspect({ organisationId }));
+    expectOk(await setup.run({ operation: "transition", organisationId, expectedVersion: 1, status: "ACTIVE", confirm: true }), "activate shop");
+    assert.equal((await listing()).onboarding.prepareCashier, false);
+    refused(await cashierSetup.inspect({ organisationId }));
+    closed.RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS = JSON.stringify([organisationId]);
+    assert.deepEqual((await listing()).onboarding, { prepareCashier: true, prepareShopper: true, reviewPilot: false });
+    assert.equal(expectOk(await cashierSetup.inspect({ organisationId }), "cashier setup").freeMerchant, true);
+    const cashier = expectOk(await cashierSetup.create({ organisationId, email: email("cashier"),
+      password: cashierPassword, name: "Local cashier", confirmCreate: true }), "create cashier");
+    assert.equal(cashier.accessGranted, false);
+    assert.equal(cashier.cashier.role, "VIEWER");
+    assert.equal(await db.rewardStaffGrant.count({ where: { organisationId } }), 0);
+    assert.equal(await db.rewardShopperSetup.count({ where: { organisationId } }), 0);
+    const prepared = expectOk(await createDormantShopperService({ db, env: closed, loadSession }).create({
+      organisationId, displayName: "Prepared shopper", email: email("shopper"), confirmCreate: true }), "prepare shopper");
+    assert.equal(prepared.shopper.status, "DISABLED");
+    await noMediaOrBilling();
+    refused(await createPilotLoginService({ db, env: closed }).login({ email: email("owner"), password }), "FEATURE_DISABLED");
+    t.diagnostic("Closed setup created a shop, owner and separate Viewer without radio, billing or checkout access.");
+
+    // Use an expiring service fixture only. No process settings, provider or website changes.
+    const env = { ...closed, ...pilotPreviewEnvironment([organisationId]), RUVANAS_PRIVATE_PREVIEW_ADMIN_EMAIL: admin.email,
+      RUVANAS_PRIVATE_PREVIEW_ALLOWED_EMAILS: admin.email, RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true",
+      RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED: "true", RUVANAS_RETAIL_REWARDS_STAFF_ADMIN_ENABLED: "true",
+      RUVANAS_RETAIL_REWARDS_CHECKOUT_ENABLED: "true" };
+    const business = async (role, secret, landing) => {
+      const login = expectOk(await createPilotLoginService({ db, env }).login({ email: email(role), password: secret }), role);
+      assert.equal(login.landing, landing);
+      return { db, env, loadContext: createRewardsContextLoader({ db, env, token: login.rawSessionToken,
+        authenticate: (token, options) => getSessionFromToken(token, { ...options, secret: env.SESSION_SECRET }) }) };
+    };
+    const owner = await business("owner", password, "/dashboard/retail/rewards");
+    const clerk = await business("cashier", cashierPassword, "/dashboard/retail/rewards/redeem");
+    const staff = createRewardStaffAdminService(owner), checkout = createRewardCheckoutService(clerk);
+    const offers = createRewardOfferService(owner);
+    const dashboard = expectOk(await offers.list({}), "owner dashboard");
+    assert.deepEqual(dashboard.capabilities, { manage: true, publish: true });
+    assert.deepEqual(dashboard.locations.map(row => row.id), [locationId]);
+    refused(await createRewardOfferService({ ...owner, env: closed }).list({}), "FEATURE_DISABLED");
+    const pilot = createRewardPilotAdminService({ db, env, loadContext: async tx => {
+      const session = await loadSession(tx);
+      return { session, user: session.user };
+    } });
+    const shopSlug = `shop-${unique}`, offerSlug = `offer-${unique}`;
+    assert.deepEqual(expectOk(await pilot.organisations(), "admin workspace picker").organisations.map(row => row.id), [organisationId]);
+    const profile = { organisationId, locationId, publicSlug: shopSlug, displayName: "Independent shop",
+      description: "Local shop", locality: "Hamrun", countryCode: "MT", confirm: true };
+    refused(await pilot.publishShop(profile), "NOT_ENTITLED");
+    expectOk(await setup.run({ operation: "setDiscoveryConsent", organisationId, expectedVersion: 2,
+      expectedNetworkOptIn: false, networkOptIn: true, confirm: true }), "record consent");
+    const terms = { ...offerTerms(locationId), startsAt: later(-1).toISOString(), endsAt: later(1440).toISOString() };
+    refused(await createRewardOfferService(clerk).create({ terms }));
+    refused(await offers.create({ terms: { ...terms, legalTerms: "" } }));
+    refused(await offers.create({ terms: { ...terms, endsAt: null } }));
+    const draft = expectOk(await offers.create({ terms }), "save draft").offer;
+    const edited = expectOk(await offers.update(draft.id, { expectedVersion: draft.version,
+      terms: { ...terms, title: "10% off a purchase of EUR 50" } }), "edit offer").offer;
+    const offer = expectOk(await offers.transition(edited.id, "PUBLISH", { expectedVersion: edited.version }), "publish").offer;
+    assert.equal(offer.publishedRevision, 1);
+    const approval = { organisationId, offerId: offer.id, revision: 1, publicSlug: offerSlug, confirm: true };
+    refused(await pilot.approveOffer(approval), "LOCATION_UNAVAILABLE");
+    expectOk(await pilot.publishShop(profile), "publish shop");
+    refused(await pilot.approveOffer({ ...approval, revision: 2 }), "CONFLICT");
+    expectOk(await pilot.approveOffer(approval), "approve published revision");
+    t.diagnostic("Owner sign-in, offer terms, edit, publish, consent, profile and revision approval verified.");
+
+    const snapshot = expectOk(await pilot.overview({ organisationId }), "pilot overview");
+    assert.ok(pilotPublishingReady(safePilotAdminResult("overview", snapshot)));
+    assert.equal(snapshot.grant, null);
+    assert.equal(snapshot.preparedShoppers.length, 1);
+    const { shopperId, authVersion, preparedAt } = snapshot.preparedShoppers[0];
+    assert.equal(shopperId, prepared.shopper.id);
+    const invitation = expectOk(await pilot.invitePrepared({ organisationId, shopperId, authVersion, preparedAt,
+      email: email("shopper"), expiresAt: later(50).toISOString(), confirm: true }), "prepared invitation");
+    const replacement = expectOk(await pilot.reissue({ organisationId, shopperId, confirm: true }), "reissue");
+    const auth = createShopperAuthService({ db, env });
+    refused(await auth.acceptInvite({ token: invitation.invitationToken, password: randomUUID() }));
+    const shopperPassword = randomUUID();
+    const accepted = expectOk(await auth.acceptInvite({ token: replacement.invitationToken, password: shopperPassword }), "accept invitation");
+    const shopper = expectOk(await auth.login({ email: email("shopper"), password: shopperPassword }), "separate shopper sign-in");
+    assert.notEqual(shopper.rawSessionToken, accepted.rawSessionToken);
+    const shopping = createRewardCheckoutService({ db, env,
+      loadShopper: tx => requireRewardShopperAccess({ db: tx, env, token: shopper.rawSessionToken }) });
+    const claim = expectOk(await shopping.claim({ shopSlug, offerSlug, expectedRevision: 1, idempotencyKey: randomUUID() }), "claim").claim;
+    const { token } = expectOk(await shopping.credential(claim.id), "checkout credential");
+    refused(await checkout.validate({ locationId, token }));
+    refused(await createRewardStaffAdminService(clerk).overview());
+    const roster = expectOk(await staff.overview(), "staff overview");
+    assert.equal(roster.grantExpiresAt, null);
+    assert.equal(roster.seatUsage.used, 0);
+    const member = roster.members.find(row => row.id === cashier.cashier.id);
+    const grant = { memberId: member.id, expectedVersion: member.version, locationIds: [locationId],
+      capabilities: ["REDEEM"], expiresAt: later(40).toISOString(), confirm: true };
+    refused(await staff.save({ ...grant, capabilities: ["PUBLISH_OFFERS"] }));
+    refused(await staff.save({ ...grant, locationIds: ["wrong-location"] }));
+    const granted = expectOk(await staff.save(grant), "scoped cashier access");
+    assert.equal(expectOk(await staff.overview(), "allocated seat").seatUsage.used, 1);
+    assert.deepEqual(expectOk(await checkout.staffLocations(), "checkout locations").locations.map(row => row.id), [locationId]);
+    assert.equal(expectOk(await checkout.validate({ locationId, token }), "review").review.offerTitle, edited.draft.title);
+    refused(await checkout.validate({ locationId: "wrong-location", token }));
+    refused(await createRewardOfferService(clerk).create({ terms }));
+    expectOk(await staff.revoke({ memberId: member.id, expectedVersion: granted.version, confirm: true }), "revoke cashier");
+    refused(await checkout.validate({ locationId, token }));
+    assert.equal(expectOk(await staff.overview(), "recheck").seatUsage.used, 0);
+    const history = await db.rewardAuditEvent.findMany({ where: { organisationId, targetType: "STAFF_GRANT" },
+      select: { action: true, actorUserId: true, targetId: true } });
+    assert.deepEqual(history.map(row => row.action).sort(), ["STAFF_GRANT_CREATED", "STAFF_GRANT_REVOKED"]);
+    assert.ok(history.every(row => row.actorUserId === created.ownerId && row.targetId === history[0].targetId));
+    assert.equal(await db.rewardRedemption.count({ where: { organisationId } }), 0);
+    assert.equal(await db.rewardShopperStripeCustomerBinding.count({ where: { shopperId } }), 0);
+    assert.equal(await db.rewardShopperPaymentEvent.count({ where: { shopperId } }), 0);
+    expectOk(await setup.run({ operation: "transition", organisationId, expectedVersion: 2, status: "SUSPENDED", confirm: true }), "suspend");
+    refused(await cashierSetup.inspect({ organisationId }));
+    refused(await offers.list({}), "NOT_ENTITLED");
+    assert.equal((await listing()).onboarding.prepareCashier, false);
+    await noMediaOrBilling();
+    t.diagnostic("Prepared shopper accepted a replacement invitation and signed in again. Cashier review required a scoped grant and failed again after revocation. No sale recorded.");
+  } finally { await db.$disconnect(); }
+});
+
 test("Free-only merchant service journey retains tenant, quota and replay protections",{skip:!requested&&"Requires owned local PostgreSQL16 fixture."},async t=>{
  const{db}=await openFreeMerchantDatabase(process.env);let setup,f,saved,offer,profile,listing,shopper,service,admin;
  try{

@@ -2,7 +2,7 @@
 
 This Super Admin preparation flow renews one existing, accepted shopper’s expired internal test membership for a free Rewards shop. It changes the membership deadline and version, and appends an audit event. It does not open Rewards or establish that sign-in, wallet access or checkout works. The reported end-to-end status remains `NOT_VERIFIED`.
 
-The entry point is **Free Rewards shops → Review existing shopper renewal**. Each link pins the shop’s `organisationId` to `/admin/retail-rewards/merchants/shopper-renewal`. The page and API require an established, current Super Admin session under the existing private-preview policy. The renewal adapter reads that session without extending its expiry or using a pilot sign-in bridge; the shared admin layout may update the existing administrator session’s normal `lastSeenAt` heartbeat. Server authorization, policy and merchant authority are checked again during the transaction.
+The entry point is **Free Rewards shops → Set up this shop → Optional test shopper → Review existing shopper renewal**. Each link pins the shop’s `organisationId` to `/admin/retail-rewards/merchants/shopper-renewal`. The page and API require an established, current Super Admin session under the existing private-preview policy. The renewal adapter reads that session without extending its expiry or using a pilot sign-in bridge. The shared admin layout may update the existing administrator session’s normal `lastSeenAt` heartbeat. The service checks authorisation, policy and merchant participation again during the transaction.
 
 The policy permits this preparation only when all of the following hold:
 

@@ -73,6 +73,18 @@ test("cashier submission pins organisation and sends no role or access input; pa
   assert.equal(nodes(h.tree).some(n => n.type === "form"), false);
   assert.doesNotMatch(JSON.stringify(h.cells), /synthetic test password only/);
 });
+test("only a verified free shop gets the free-shop return link, with the same Viewer-only submission", async () => {
+  const h = mount({ snapshot: { ...inspection(), freeMerchant: true } });
+  assert.match(text(h.tree), /No Retail Radio subscription is required/);
+  assert.ok(nodes(h.tree).some(node => node.props.href === "/admin/retail-rewards/merchants"));
+  assert.ok(!nodes(h.tree).some(node => node.props.href?.includes("/preparation?")));
+  await h.submit();
+  assert.equal(Object.hasOwn(JSON.parse(h.calls[0].body), "freeMerchant"), false);
+  assert.match(text(h.tree), /No checkout access was granted/);
+  assert.ok(nodes(h.tree).some(node => node.props.href === "/admin/retail-rewards/merchants"));
+  assert.equal(ui.safePilotCashierInspection({ ...inspection(), freeMerchant: "true" }, "org-one"), null);
+  assert.ok(nodes(mount().tree).some(node => node.props.href === "/admin/retail-rewards/preparation?organisationId=org-one"));
+});
 test("cashier invalid passwords are cleared without a request", async () => {
   for (const values of [{ ...input, confirmPassword: "different" }, { ...input, password: "short", confirmPassword: "short" },
     { ...input, password: "€".repeat(25), confirmPassword: "€".repeat(25) }]) {
@@ -94,6 +106,16 @@ test("cashier auth denial clears private data without reading an error body", as
     const response = new Response("PRIVATE_DETAIL", { status }); const h = mount({ handler: () => response });
     await h.submit(); assert.equal(response.bodyUsed, false); assert.doesNotMatch(text(h.tree), /Synthetic Test Shop|PRIVATE_DETAIL/);
     assert.equal(nodes(h.tree).some(n => n.type === "form"), false); assert.equal(h.form.values.password, "");
+  }
+});
+test("access loss clears the cashier roster but keeps the verified free-shop return link", async () => {
+  for (const status of [401, 403, 409]) {
+    const h = mount({ snapshot: { ...inspection(), freeMerchant: true, cashiers: [cashier] },
+      handler: () => Response.json({ ok: false, code: "PREPARATION_UNAVAILABLE" }, { status }) });
+    await h.submit();
+    assert.doesNotMatch(text(h.tree), /Synthetic Test Shop|Synthetic cashier|cashier@example/);
+    assert.ok(!nodes(h.tree).some(node => node.type === "form" || node.props.href?.includes("/preparation?")));
+    assert.ok(nodes(h.tree).some(node => node.props.href === "/admin/retail-rewards/merchants"));
   }
 });
 test("cashier upstream role, target and access mismatches cannot become success", async () => {

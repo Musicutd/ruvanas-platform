@@ -33,7 +33,7 @@ function text(tree) {
   return typeof tree === "string" || typeof tree === "number" ? String(tree) : "";
 }
 const settle = () => new Promise(resolve => setImmediate(resolve));
-function mount({ expired = false, freeMerchant = false, discoveryConsent = true } = {}) {
+function mount({ expired = false, freeMerchant = false, discoveryConsent = true, freePilotEndsAt = null, invitationStatus, initialSelection } = {}) {
   const cells = []; let cursor = 0;
   const hookReact = { ...React,
     useState(initial) { const slot = cursor++; if (!(slot in cells)) cells[slot] = typeof initial === "function" ? initial() : initial;
@@ -52,6 +52,9 @@ function mount({ expired = false, freeMerchant = false, discoveryConsent = true 
     data.preparedShoppers = [];
     data.shoppers = [{ shopperId: "expired-one", displayName: "Expired shopper", status: "DISABLED", invitationStatus: "REVOKED", invitationExpiresAt: data.grant.expiresAt, membershipExpiresAt: data.grant.expiresAt }];
   }
+  if (invitationStatus) data.shoppers = [{ shopperId: "invited-one", displayName: "Invited shopper", status: "DISABLED",
+    invitationStatus, invitationExpiresAt: invitationStatus === "EXPIRED" ? NOW : "2026-11-18T12:15:00.000Z",
+    membershipExpiresAt: "2026-11-18T12:30:00.000Z" }];
   const transport = async (path, options) => {
     requests.push({ path, method: options.method, body: options.body ? JSON.parse(options.body) : null });
     if (path.includes("/readiness?")) return Response.json({ ok: false, code: "FEATURE_DISABLED" }, { status: 403 });
@@ -64,8 +67,14 @@ function mount({ expired = false, freeMerchant = false, discoveryConsent = true 
     }
     if (path.endsWith("/invitePrepared")) {
       const shopper = data.preparedShoppers.pop();
-      data.shoppers.push({ shopperId: shopper.shopperId, displayName: shopper.displayName, status: "DISABLED", invitationStatus: "PENDING", invitationExpiresAt: "2026-11-19T12:00:00.000Z", membershipExpiresAt: END });
-      return Response.json({ ok: true, shopperId: shopper.shopperId, invitationToken: "a".repeat(64), invitationExpiresAt: "2026-11-19T12:00:00.000Z", membershipExpiresAt: END });
+      const membershipExpiresAt = JSON.parse(options.body).expiresAt;
+      const invitationExpiresAt = freeMerchant ? membershipExpiresAt : "2026-11-19T12:00:00.000Z";
+      data.shoppers.push({ shopperId: shopper.shopperId, displayName: shopper.displayName, status: "DISABLED", invitationStatus: "PENDING", invitationExpiresAt, membershipExpiresAt });
+      return Response.json({ ok: true, shopperId: shopper.shopperId, invitationToken: "a".repeat(64), invitationExpiresAt, membershipExpiresAt });
+    }
+    if (path.endsWith("/reissue")) {
+      const { shopperId, invitationExpiresAt, membershipExpiresAt } = data.shoppers[0];
+      return Response.json({ ok: true, shopperId, invitationToken: "b".repeat(64), invitationExpiresAt, membershipExpiresAt });
     }
     throw new Error(`Unexpected fixture request: ${path}`);
   };
@@ -81,7 +90,7 @@ function mount({ expired = false, freeMerchant = false, discoveryConsent = true 
     fetch() { throw new Error("Real network access is forbidden"); } });
   const Component = module.exports.default;
   let tree;
-  const render = () => { cursor = 0; tree = Component({ initialOrganisations: [{ id: "org-one", name: "Synthetic test shop" }], transport, previewOnly: true }); return tree; };
+  const render = () => { cursor = 0; tree = Component({ initialOrganisations: [{ id: "org-one", name: "Synthetic test shop" }], initialSelection, transport, previewOnly: true, freePilotEndsAt }); return tree; };
   const find = predicate => { const found = nodes(tree).find(predicate); assert.ok(found, "Expected UI control"); return found; };
   const label = value => find(n => n.props["aria-label"] === value);
   const button = value => find(n => n.type === "button" && text(n) === value);
@@ -90,6 +99,22 @@ function mount({ expired = false, freeMerchant = false, discoveryConsent = true 
   async function open() { render(); change(label("Test organisation"), "org-one"); await button("Review pilot").props.onClick(); render(); }
   return { open, render, find, label, button, form, change, requests, get tree() { return tree; } };
 }
+
+test("a workspace link preselects only the allowed shop and still requires explicit review", () => {
+  for (const initialSelection of ["org-one", "not-listed"]) {
+    const h = mount({ initialSelection }); h.render();
+    assert.equal(h.label("Test organisation").props.value, initialSelection === "org-one" ? "org-one" : "");
+    assert.equal(h.requests.length, 0);
+  }
+});
+
+test("only legacy pilots allow replacing a revoked or expired invitation while membership remains current", async () => {
+  for (const freeMerchant of [true, false]) for (const invitationStatus of ["REVOKED", "EXPIRED"]) {
+    const h = mount({ freeMerchant, invitationStatus, freePilotEndsAt: "2026-11-18T13:00:00.000Z" });
+    await h.open(); h.button("4 · Shoppers").props.onClick(); h.render();
+    assert.equal(text(h.tree).includes("Replace invitation"), !freeMerchant);
+  }
+});
 
 test("free merchant UI publishes shop and coupon without trial, renewal, invitation or audio setup", async () => {
   const h = mount({ freeMerchant: true }); await h.open();
@@ -123,6 +148,29 @@ test("free shop without discovery consent links to its separate preparation and 
   h.button("2 · Shops").props.onClick(); h.render();
   assert.equal(nodes(h.tree).some(n => n.type === "form"), false);
   assert.equal(h.requests.some(r => r.method === "POST"), false);
+});
+
+test("private free shop invites only a prepared shopper within the pilot deadline and can replace a pending code", async () => {
+  const h = mount({ freeMerchant: true, freePilotEndsAt: "2026-11-18T13:00:00.000Z" });
+  await h.open(); h.button("4 · Shoppers").props.onClick(); h.render();
+  assert.equal(text(h.tree).includes("Invite a different, new shopper"), false);
+  assert.ok(text(h.tree).includes("no later than"));
+  h.change(h.label("Prepared shopper"), "prepared-one");
+  const field = type => nodes(h.form("Invite prepared shopper")).find(n => n.type === "input" && n.props.type === type);
+  const submit = async () => { h.form("Invite prepared shopper").props.onSubmit({ preventDefault() {} }); await settle(); h.render(); };
+  h.change(field("datetime-local"), "2026-11-18T14:01"); h.change(field("checkbox"), true);
+  await submit();
+  assert.equal(h.requests.some(r => r.method === "POST"), false);
+  h.change(field("datetime-local"), "2026-11-18T14:00"); await submit();
+  assert.equal(h.label("One-time invitation code").props.value, "a".repeat(64));
+  assert.equal(h.button("4 · Shoppers").props["aria-selected"], true);
+  h.button("Replace invitation").props.onClick(); h.render(); await h.button("Confirm replacement").props.onClick(); h.render();
+  assert.equal(h.label("One-time invitation code").props.value, "b".repeat(64));
+  const writes = h.requests.filter(r => r.method === "POST");
+  assert.deepEqual(writes.map(r => r.path.split("/").at(-1)), ["invitePrepared", "reissue"]);
+  assert.equal(writes[0].body.expiresAt, "2026-11-18T13:00:00.000Z");
+  assert.deepEqual(writes[1].body, { organisationId: "org-one", shopperId: "prepared-one", confirm: true });
+  assert.equal(h.requests.some(r => r.path.includes("/readiness?")), false);
 });
 
 test("pilot UI activates only the selected draft and exposes no audio fields", async () => {

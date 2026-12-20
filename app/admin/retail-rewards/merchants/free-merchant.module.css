@@ -11,5 +11,10 @@
 .page :focus-visible { outline: 3px solid #2563eb; outline-offset: 3px; }.row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: flex-start; }
 .row h2 { flex: 1; }.small { font-size: .85rem; color: #475569; overflow-wrap: anywhere; }
 .shops { list-style: none; padding: 0; }.shops li { padding: 16px 0; border-top: 1px solid #e2e8f0; }.shops h3 { margin: 0; }
+.steps { margin-top: 16px; padding: 16px; border-radius: 10px; background: #f3f7fc; overflow-wrap: anywhere; }
+.steps > summary { font-size: 1.05rem; }
+.steps p { margin: 12px 0; }
+.steps p strong { display: block; }
+.steps a { font-weight: 650; text-underline-offset: 3px; }
 .confirm, .fields .confirm { display: flex; align-items: flex-start; gap: 10px; padding: 15px 0; line-height: 1.5; }
 .confirm input { margin-top: 5px; }@media(max-width: 520px) { .panel { padding: 18px; }.row button { width: 100%; } }

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { pilotOrganisations, pilotOverview, pilotPublishingReady, pilotMutationResult, pilotExpiry, pilotFormLimits } from "../lib/retail-rewards/pilot-admin-ui.mjs";
+import { pilotOrganisations, pilotOverview, pilotPublishingReady, pilotMutationResult, pilotExpiry, pilotFormLimits, freePilotInvitationEnd } from "../lib/retail-rewards/pilot-admin-ui.mjs";
 import { safePilotAdminResult } from "../lib/retail-rewards/pilot-admin-dtos.mjs";
 
 const until = "2026-11-30T12:00:00.000Z";
@@ -18,6 +18,17 @@ test("free publishing readiness needs active participation and separate discover
   }
   assert.equal(pilotOverview({ ...value, grant: overview().grant }, "pilot-one"), null);
   assert.equal(pilotOverview({ ...value, participation: { ...value.participation, version: 0 } }, "pilot-one"), null);
+});
+
+test("free invitation controls require a finite, active pilot even for a shop with no scheduled expiry", () => {
+  const now = new Date("2026-11-14T08:00:00.000Z"), pilot = "2026-11-14T10:00:00.000Z", shop = "2026-11-14T09:00:00.000Z";
+  assert.equal(freePilotInvitationEnd({ expiresAt: null }, pilot, now), pilot);
+  assert.equal(freePilotInvitationEnd({ expiresAt: shop }, pilot, now), shop);
+  assert.equal(freePilotInvitationEnd({ expiresAt: until }, pilot, now), pilot);
+  for (const end of [null, undefined, "later", now.toISOString()]) {
+    assert.equal(freePilotInvitationEnd({ expiresAt: null }, end, now), null);
+  }
+  assert.equal(freePilotInvitationEnd({ expiresAt: now.toISOString() }, pilot, now), null);
 });
 
 test("pilot overview is bound to its requested organisation and rejects secrets or duplicate rows", () => {
