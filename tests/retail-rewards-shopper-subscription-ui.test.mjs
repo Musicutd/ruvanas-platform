@@ -36,6 +36,11 @@ function fixture(status = null, amount = 999) {
     attempt: status ? { id: "checkout-one", status, paymentStatus: status === "COMPLETE" ? "paid" : null,
       expiresAt: "2035-12-02T18:00:00.000Z", membershipChanged: false, requestKey: key } : null };
 }
+function dual(status = null) {
+  const data = fixture(status);
+  const year = { ...data.plan, interval: "year", unitAmountMinor: 9900 };
+  return { ...data, plans: [data.plan, year], catalogVersion: "a".repeat(64), plan: status ? year : data.plan };
+}
 function children(tree) { return tree && typeof tree.type === "function" ? tree.type(tree.props) : tree?.props?.children; }
 function nodes(tree) { return Array.isArray(tree) ? tree.flatMap(nodes) : tree && typeof tree === "object" && tree.props ? [tree, ...nodes(children(tree))] : []; }
 function text(tree) { return Array.isArray(tree) ? tree.map(text).join("") : tree && typeof tree === "object" ? text(children(tree)) : typeof tree === "string" || typeof tree === "number" ? String(tree) : ""; }
@@ -242,4 +247,72 @@ test("unmount aborts a pending refresh and late results cannot write into the re
   assert.equal(h.requests[0].signal.aborted, true);
   release(Response.json(fixture("COMPLETE"))); await pending;
   assert.equal(h.writesAfterUnmount, 0); assert.equal(h.navigations.length, 0);
+});
+
+const radios = tree => nodes(tree).filter(n => n.type === "input" && n.props.type === "radio");
+test("monthly and yearly choices display test totals, update locally and submit the selected interval", async () => {
+  const initialData = dual();
+  const h = mount({ initialData, handler: request => {
+    if (request.method === "GET") return Response.json(initialData);
+    const { requestKey: _, ...attempt } = fixture("OPEN").attempt;
+    return Response.json({ ok: true, attempt, checkoutUrl: "https://checkout.stripe.com/c/pay/cs_test_fixture" });
+  } });
+  assert.match(text(h.tree), /No real payment is taken/);
+  assert.match(text(h.tree), /Monthly€9\.99Yearly€99\.00/);
+  assert.match(text(h.tree), /€9\.99 each month/);
+  assert.ok(nodes(h.tree).some(n => n.type === "fieldset" && n.props["aria-labelledby"] === "membership-plan-heading"));
+  assert.deepEqual(radios(h.tree).map(n => [n.props.value, n.props.checked]), [["month", true], ["year", false]]);
+  radios(h.tree)[1].props.onChange(); h.render();
+  assert.match(text(h.tree), /€99\.00 each year/);
+  assert.deepEqual(radios(h.tree).map(n => n.props.checked), [false, true]);
+  assert.equal(h.requests.length, 0);
+  await h.click("Start test checkout");
+  assert.deepEqual(JSON.parse(h.requests.at(-1).body), { requestKey: key, interval: "year", catalogVersion: initialData.catalogVersion });
+  assert.deepEqual(h.navigations, ["https://checkout.stripe.com/c/pay/cs_test_fixture"]);
+});
+
+test("a stale checkout shows the revised totals and requires a fresh selection before continuing", async () => {
+  const updated = { ...dual(), catalogVersion: "b".repeat(64) };
+  updated.plans[1].unitAmountMinor = 11900;
+  const h = mount({ initialData: dual(), handler: () => Response.json(updated) });
+  radios(h.tree)[1].props.onChange(); h.render();
+  await h.click("Start test checkout");
+  assert.match(text(h.tree), /Your checkout changed/);
+  assert.equal(paymentButtons(h.tree).length, 0);
+  await h.click("Refresh status");
+  assert.match(text(h.tree), /Yearly€119\.00/);
+  assert.match(text(h.tree), /Choose a billing cycle to confirm the current price/);
+  assert.deepEqual(radios(h.tree).map(n => n.props.checked), [false, false]);
+  assert.equal(paymentButtons(h.tree).length, 0);
+  radios(h.tree)[1].props.onChange(); h.render();
+  assert.match(text(h.tree), /€119\.00 each year/);
+  assert.equal(paymentButtons(h.tree).length, 1);
+  assert.deepEqual(h.requests.map(r => r.method), ["GET", "GET"]);
+  assert.equal(h.navigations.length, 0);
+  assert.equal(h.madeKeys, 0);
+});
+
+test("a saved annual checkout shows the full yearly price, with no switch on resume or completion", async () => {
+  for (const status of ["OPEN", "CREATING", "COMPLETE", "REVIEW_REQUIRED", "EXPIRED", "CLOSED_NO_SESSION"]) {
+    const h = mount({ initialData: dual(status), returnKind: "return" });
+    assert.equal(h.requests.length, 0);
+    assert.match(text(h.tree), /Returning from Stripe does not confirm payment/);
+    if (["EXPIRED", "CLOSED_NO_SESSION"].includes(status)) {
+      assert.equal(radios(h.tree).length, 2);
+      assert.equal(radios(h.tree)[1].props.checked, true);
+    } else {
+      assert.match(text(h.tree), /€99\.00per year/);
+      assert.doesNotMatch(text(h.tree), /€9\.99|per month/);
+      assert.equal(radios(h.tree).length, 0);
+    }
+  }
+});
+
+test("annual choices and amounts disappear when private shopper access is lost", async () => {
+  const h = mount({ initialData: dual(), handler: () => new Response(null, { status: 403 }) });
+  radios(h.tree)[1].props.onChange(); h.render();
+  await h.click("Refresh status");
+  assert.equal(radios(h.tree).length, 0);
+  assert.doesNotMatch(text(h.tree), /€|Yearly|Monthly/);
+  assert.equal(paymentButtons(h.tree).length, 0);
 });

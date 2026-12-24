@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createCheckoutNoSessionReconciliation } from '../lib/retail-rewards/checkout-no-session-reconciliation.mjs';
-import { reconciliationProviderFixture } from './fixtures/checkout-reconciliation-provider.mjs';
+import { dualCheckoutFixture, reconciliationProviderFixture } from './fixtures/checkout-reconciliation-provider.mjs';
 const NOW=new Date('2026-12-03T10:00:00Z');
 const input={organisationId:'org-one',shopperId:'shopper-one',attemptId:'attempt-one',expectedVersion:1,confirmClose:true};
 function fixture(options={}) {
@@ -31,6 +31,35 @@ test('closed reconciliation uses fresh opaque proof and atomically preserves int
  assert.equal(f.audit.attemptVersion,1);assert.equal(f.audit.actorUserId,'admin-one');assert.match(f.audit.evidenceDigest,/^[a-f0-9]{64}$/);
  assert.equal(f.p.calls.length,14);assert.ok(f.p.calls.every(x=>x.init.method==='GET'));assert.doesNotMatch(JSON.stringify(f.audit),/secret|sk_test|Authorization/);
  const calls=f.p.calls.length;assert.equal((await f.run()).replayed,true);assert.equal(f.p.calls.length,calls);assert.equal(f.writes.length,1);
+});
+test('no-session recovery accepts either saved plan only after rechecking both prices on the unused customer', async () => {
+  for (const interval of ["month", "year"]) {
+    const provider = dualCheckoutFixture(interval);
+    const f = fixture({ provider, row: interval === "year" ? provider.config.yearly : {} });
+    const before = structuredClone(f.row);
+    assert.equal((await f.run()).status, "CLOSED_NO_SESSION");
+    assert.equal(f.row.priceId, before.priceId);
+    assert.equal(f.row.unitAmountMinor, before.unitAmountMinor);
+    assert.equal((await f.run()).replayed, true);
+    assert.equal(f.writes.length, 1);
+    for (const priceId of [f.p.config.priceId, f.p.config.yearly.priceId]) {
+      assert.equal(f.p.calls.filter(c => new URL(c.url).pathname === "/v1/prices/" + priceId).length, 2);
+    }
+  }
+});
+test('no-session recovery rejects an annual price mismatch, a changed price proof or a changed catalog', async () => {
+  const provider = dualCheckoutFixture("year"), row = provider.config.yearly;
+  const f = fixture({provider, row:{...row, unitAmountMinor:1500}});
+  assert.equal((await f.run()).code, "SCOPE_MISMATCH");
+  assert.equal(f.p.calls.length, 0);
+  const g = fixture({provider, row});
+  g.p.values.annualPrice.recurring.interval = "month";
+  assert.equal((await g.run()).ok, false);
+  assert.equal(g.audit, null);
+  const h = fixture({provider, row, inTransaction: ({env}) => { env.RUVANAS_REWARDS_STRIPE_TEST_YEARLY_UNIT_AMOUNT_MINOR = "15001"; }});
+  assert.equal((await h.run()).ok, false);
+  assert.equal(h.row.status, "REVIEW_REQUIRED");
+  assert.equal(h.audit, null);
 });
 test('all disabled-policy violations and revoked authority stop before provider work',async()=>{
  for(const change of [f=>f.env.RUVANAS_RETAIL_REWARDS_ENABLED='true',f=>f.env.RUVANAS_RETAIL_REWARDS_FUTURE_ENABLED='true',f=>f.env.RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS='[]',f=>f.session.user.role='OWNER',f=>f.session.revokedAt=NOW]){

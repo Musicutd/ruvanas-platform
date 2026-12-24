@@ -14,7 +14,7 @@ The signed webhook is only a request to refresh evidence. Browser redirects, Che
 
 The provider returns a process-local, short-lived capability. JSON or a copied object cannot recreate it. The service revalidates it before writes and before commit. This is bounded current evidence, not an atomic lock on Stripe or a proof of lifetime payment history.
 
-Verified initial payment creates a `STRIPE_TEST` membership only for its paid interval. Renewal extends the saved paid-through date only to the end of another verified current paid invoice. A subscription update alone cannot add a month. After an unpaid gap, the current access interval starts at the new paid period; no retroactive access is inferred.
+Verified initial payment creates a `STRIPE_TEST` membership only for its paid interval. Renewal extends the saved paid-through date only to the end of another verified current paid invoice. A subscription update alone cannot extend access. The saved Checkout price determines which interval to verify on each [subscription event](https://docs.stripe.com/billing/subscriptions/webhooks). A yearly grant requires a one-year recurring price and a paid period of 365 or 366 days. Monthly periods retain their 35-day upper bound. An interval mismatch blocks the grant. After an unpaid gap, the current access interval starts at the new paid period; no retroactive access is inferred.
 
 ## Cancellation and failed payment
 

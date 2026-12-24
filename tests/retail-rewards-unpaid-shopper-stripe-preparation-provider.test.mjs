@@ -52,6 +52,50 @@ function fixture(options = {}) {
       validateUnpaidShopperStripePreparationEvidence(evidence, { env, config, customerId: CUSTOMER, now: time, ...override }) };
 }
 
+test("annual pricing is optional, paired, EUR only and distinct from the existing monthly price", () => {
+  const extra = { RUVANAS_REWARDS_STRIPE_TEST_YEARLY_PRICE_ID:"price_Annual",
+    RUVANAS_REWARDS_STRIPE_TEST_YEARLY_UNIT_AMOUNT_MINOR:"15000" };
+  assert.deepEqual(readUnpaidShopperStripePreparationConfig(ENV),BASE);
+  assert.deepEqual(readUnpaidShopperStripePreparationConfig({...ENV,...extra}),
+    {...BASE,yearly:{priceId:"price_Annual",unitAmountMinor:15000}});
+  for (const id of [undefined, "", "bad", BASE.priceId]) {
+    assert.equal(readUnpaidShopperStripePreparationConfig({...ENV,...extra,RUVANAS_REWARDS_STRIPE_TEST_YEARLY_PRICE_ID:id}),null);
+  }
+  for (const amount of [undefined,"","0","01","15.0","1e4","-1","100000001"]) {
+    assert.equal(readUnpaidShopperStripePreparationConfig({...ENV,...extra,RUVANAS_REWARDS_STRIPE_TEST_YEARLY_UNIT_AMOUNT_MINOR:amount}),null);
+  }
+  assert.equal(readUnpaidShopperStripePreparationConfig({...ENV,...extra,RUVANAS_REWARDS_STRIPE_TEST_CURRENCY:"USD"}),null);
+});
+
+test("preparing one shopper verifies each price twice without enabling checkout and binds the whole catalog",async()=>{
+  const yearly={priceId:"price_Annual",unitAmountMinor:15000};
+  function dual(wrong=false) {
+    return fixture({config:{yearly:{...yearly}},env:{RUVANAS_REWARDS_STRIPE_TEST_YEARLY_PRICE_ID:yearly.priceId,
+      RUVANAS_REWARDS_STRIPE_TEST_YEARLY_UNIT_AMOUNT_MINOR:"15000"},
+      response:({key,calls,values})=>{
+        const value=structuredClone(values[key]);
+        if (key==="price" && calls.at(-1).url.includes("/price_Annual?")) {
+          Object.assign(value,{id:yearly.priceId,unit_amount:15000,unit_amount_decimal:"15000",currency_options:null});
+          value.recurring.interval=wrong?"month":"year";
+        }
+        return Response.json(value);
+      }});
+  }
+  const f=dual(), result=await f.inspect();
+  assert.equal(result.ok,true);
+  assert.equal(f.calls.length,16);
+  assert.ok(f.calls.every(c=>c.init.method==="GET"));
+  assert.equal(f.calls.filter(c=>c.url.includes("/price_Annual?")).length,2);
+  const verified = f.validate(result.evidence);
+  assert.deepEqual(verified.yearly, yearly);
+  assert.ok(Object.isFrozen(verified.yearly));
+  assert.throws(() => { verified.yearly.unitAmountMinor = 15001; }, TypeError);
+  assert.deepEqual(f.validate(result.evidence).yearly, yearly);
+  f.env.RUVANAS_REWARDS_STRIPE_TEST_YEARLY_UNIT_AMOUNT_MINOR="15001";
+  assert.equal(f.validate(result.evidence),null);
+  unavailable(await dual(true).inspect());
+});
+
 test("closed preparation uses fourteen bounded GETs in the exact sandbox and yields only opaque evidence", async () => {
   const f = fixture(), result = await f.inspect();
   assert.equal(result.ok, true); assert.deepEqual(result.evidence, {}); assert.equal(Object.isFrozen(result.evidence), true);

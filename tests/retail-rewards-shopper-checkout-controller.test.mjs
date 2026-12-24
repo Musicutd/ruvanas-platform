@@ -7,6 +7,11 @@ const URL = "https://checkout.stripe.com/c/pay/cs_test_example#fixture";
 const OVERVIEW = "/api/rewards/billing/stripe/overview", CHECKOUT = "/api/rewards/billing/stripe/checkout";
 const attempt = (status = "OPEN", more = {}) => ({ id: "attempt1", status, paymentStatus: "unpaid", expiresAt: expiry, membershipChanged: false, requestKey: OLD, ...more });
 const overview = (value = null, plan = {}) => ({ ok: true, plan: { currency: "EUR", unitAmountMinor: 500, interval: "month", testMode: true, ...plan }, attempt: value });
+const catalogVersion = "ac".repeat(32), revisedVersion = "bd".repeat(32);
+const choices = (saved = null, interval = "month") => {
+  const plans = [overview().plan, overview(null, { interval: "year", unitAmountMinor: 4900 }).plan];
+  return { ok: true, plan: { ...plans.find(p => p.interval === interval) }, plans, catalogVersion, attempt: saved };
+};
 const reply = (value = attempt(), url = URL) => { const { requestKey, ...row } = value; return { ok: true, attempt: row, ...(url ? { checkoutUrl: url } : {}) }; };
 const deferred = () => { let resolve; const promise = new Promise(r => resolve = r); return { promise, resolve }; };
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -142,5 +147,221 @@ test("navigation failure is redacted and leaves a recoverable non-busy screen", 
 test("oversized, non-JSON and rate-limited replies clear stale price and checkout data", async () => {
   for (const response of [Response.json({ ok: true, value: "x".repeat(17000) }), new Response("<html>login</html>"), new Response(null, { status: 429 })]) {
     const f = fixture(overview(), () => response); await f.controller.refresh(); assert.equal(f.controller.snapshot().overview, null); assert.equal(f.navigations.length, 0);
+  }
+});
+
+test("the dual plan projection must contain exactly two matched, ordered EUR test amounts", () => {
+  for (const change of [
+    v => { delete v.catalogVersion; }, v => { v.catalogVersion = null; }, v => { v.catalogVersion = [catalogVersion]; },
+    v => { v.catalogVersion = "g".repeat(64); }, v => { v.catalogVersion = "A".repeat(64); },
+    v => { v.catalogVersion = "a".repeat(63); }, v => { v.catalogVersion = "a".repeat(65); },
+    v => { v.plans = null; }, v => { v.plans.reverse(); }, v => { v.plans.pop(); },
+    v => { v.plans.push(v.plans[0]); }, v => { v.plans[1].interval = "month"; },
+    v => { v.plans[1].currency = "USD"; }, v => { v.plans[1].testMode = false; },
+    v => { v.plans[1].unitAmountMinor = 0; }, v => { v.plans[1].priceId = "price_private"; },
+    v => { v.plan.unitAmountMinor += 1; }, v => { v.plan = v.plans[1]; }
+  ]) {
+    const data = choices(); change(data);
+    assert.equal(parseShopperCheckoutOverview(data), null);
+  }
+  assert.equal(parseShopperCheckoutOverview(overview(null, { interval: "year" })), null);
+  assert.equal(parseShopperCheckoutOverview({ ...overview(), catalogVersion }), null);
+  assert.deepEqual(parseShopperCheckoutOverview(choices(attempt(), "year")), choices(attempt(), "year"));
+});
+
+test("month and year send the request key, interval and server catalog version", async () => {
+  for (const interval of ["month", "year"]) {
+    const f = fixture(choices());
+    assert.equal(f.controller.selectInterval("week"), false);
+    assert.equal(f.controller.selectInterval(interval), true);
+    assert.equal(f.requests.length, 0);
+    await f.controller.refresh();
+    assert.equal(f.controller.snapshot().selectedPlan.interval, interval);
+    const post = f.controller.continueCheckout();
+    assert.equal(f.controller.selectInterval(interval === "year" ? "month" : "year"), false);
+    await post;
+    assert.deepEqual(JSON.parse(f.requests.at(-1).body), { requestKey: KEY, interval, catalogVersion });
+    assert.equal(f.controller.snapshot().overview.plan.interval, interval);
+    assert.deepEqual(f.navigations, [URL]);
+  }
+});
+
+test("changed or removed yearly offer, changed saved interval or new attempt blocks POST", async () => {
+  const changed = choices(); changed.plans[1].unitAmountMinor += 50;
+  for (const [before, after] of [
+    [choices(), changed], [choices(), overview()], [choices(), choices(attempt())],
+    [choices(attempt(), "year"), choices(attempt(), "month")],
+    [choices(attempt(), "year"), choices(attempt("OPEN", { requestKey: KEY }), "year")]
+  ]) {
+    const f = fixture(before, () => Response.json(after));
+    if (!before.attempt) f.controller.selectInterval("year");
+    await f.controller.continueCheckout();
+    assert.equal(f.controller.snapshot().error, "CONFLICT");
+    assert.deepEqual(f.requests.map(r => r.method), ["GET"]);
+    assert.equal(f.navigations.length, 0);
+  }
+});
+
+test("a new catalog version blocks a click even when the displayed amounts are unchanged", async () => {
+  for (const before of [choices(), overview(), choices(attempt("OPEN"), "year")]) {
+    const after = { ...choices(before.attempt, before.plan.interval), catalogVersion: revisedVersion };
+    const f = fixture(before, r => Response.json(r.path === OVERVIEW ? after : reply()));
+    await f.controller.continueCheckout();
+    assert.equal(f.controller.snapshot().error, "CONFLICT");
+    assert.deepEqual(f.requests.map(r => r.method), ["GET"]);
+    assert.equal(f.generated, 0);
+    await f.controller.refresh();
+    if (before.attempt) {
+      assert.equal(f.controller.selectInterval("month"), false);
+      assert.equal(f.controller.snapshot().selectedPlan.interval, "year");
+    } else {
+      assert.equal(f.controller.snapshot().selectedPlan, null);
+      assert.equal(await f.controller.continueCheckout(), false);
+      assert.equal(f.controller.selectInterval("year"), true);
+    }
+    await f.controller.continueCheckout();
+    assert.deepEqual(JSON.parse(f.requests.at(-1).body),
+      { requestKey: before.attempt ? OLD : KEY, interval: "year", catalogVersion: revisedVersion });
+    assert.deepEqual(f.navigations, [URL]);
+  }
+});
+
+test("a rejected new checkout releases its choice after a fresh read without replaying the rejected key", async () => {
+  for (const status of [400, 409, 429]) {
+    let rejected = false, keys = [KEY, OLD];
+    const f = fixture(choices(), r => {
+      if (r.path === OVERVIEW) return Response.json(choices());
+      if (rejected) return Response.json(reply());
+      rejected = true;
+      return Response.json({ ok: false, code: status === 409 ? "CONFLICT" : status === 429 ? "RATE_LIMITED" : "INVALID_REQUEST" }, { status });
+    }, { makeRequestKey: () => keys.shift() });
+    f.controller.selectInterval("year");
+    await f.controller.continueCheckout();
+    assert.equal(f.controller.snapshot().overview, null);
+    assert.equal(f.navigations.length, 0);
+    await f.controller.refresh();
+    assert.equal(f.controller.snapshot().selectedPlan, null);
+    assert.equal(await f.controller.continueCheckout(), false);
+    assert.equal(f.controller.selectInterval("month"), true);
+    await f.controller.continueCheckout();
+    assert.deepEqual(f.requests.filter(r => r.body).map(r => JSON.parse(r.body)), [
+      { requestKey: KEY, interval: "year", catalogVersion }, { requestKey: OLD, interval: "month", catalogVersion }
+    ]);
+    assert.deepEqual(f.navigations, [URL]);
+  }
+});
+
+test("a failed yearly preflight never replaces the choice with a monthly default", async () => {
+  const f = fixture(choices(), (_, requests) => requests.length === 1
+    ? new Response(null, { status: 503 }) : Response.json(choices()));
+  f.controller.selectInterval("year");
+  await f.controller.continueCheckout();
+  await f.controller.refresh();
+  assert.equal(f.controller.snapshot().selectedPlan, null);
+  assert.equal(await f.controller.continueCheckout(), false);
+  assert.equal(f.controller.selectInterval("year"), true);
+  assert.deepEqual(f.requests.map(r => r.method), ["GET", "GET"]);
+});
+
+test("after a conflict the other tab's saved checkout wins over a rejected choice", async () => {
+  let latest = choices();
+  const f = fixture(latest, r => {
+    if (r.path === OVERVIEW) return Response.json(latest);
+    if (latest.attempt) return Response.json(reply());
+    latest = choices(attempt("OPEN"), "month");
+    return Response.json({ ok: false, code: "CONFLICT" }, { status: 409 });
+  });
+  f.controller.selectInterval("year");
+  await f.controller.continueCheckout();
+  await f.controller.refresh();
+  assert.equal(f.controller.selectInterval("year"), false);
+  assert.equal(f.controller.snapshot().selectedPlan.interval, "month");
+  assert.equal(f.navigations.length, 0);
+  await f.controller.continueCheckout();
+  assert.deepEqual(JSON.parse(f.requests.at(-1).body), { requestKey: OLD, interval: "month", catalogVersion });
+  assert.equal(f.generated, 1);
+});
+
+test("a rate-limited retry cannot clear an earlier lost yearly POST", async () => {
+  let posts = 0;
+  const f = fixture(choices(), r => {
+    if (r.path === OVERVIEW) return Response.json(choices());
+    if (++posts === 1) throw Error("offline");
+    if (posts === 2) return new Response(null, { status: 429 });
+    return Response.json(reply());
+  });
+  f.controller.selectInterval("year");
+  for (const error of ["UNAVAILABLE", "RATE_LIMITED"]) {
+    await f.controller.continueCheckout();
+    assert.equal(f.controller.snapshot().error, error);
+    await f.controller.refresh();
+    assert.equal(f.controller.selectInterval("month"), false);
+  }
+  await f.controller.continueCheckout();
+  assert.equal(f.generated, 1);
+  assert.deepEqual(f.requests.filter(r => r.body).map(r => JSON.parse(r.body)),
+    Array(3).fill({ requestKey: KEY, interval: "year", catalogVersion }));
+  assert.deepEqual(f.navigations, [URL]);
+});
+
+test("a lost yearly reply cannot be retried under a revised quote", async () => {
+  let latest = choices(), keys = [KEY, OLD];
+  const f = fixture(latest, r => {
+    if (r.path === OVERVIEW) return Response.json(latest);
+    if (latest.catalogVersion !== catalogVersion) return Response.json(reply());
+    throw new Error("offline");
+  }, { makeRequestKey: () => keys.shift() });
+  f.controller.selectInterval("year");
+  await f.controller.continueCheckout();
+  latest = { ...choices(), catalogVersion: revisedVersion };
+  await f.controller.refresh();
+  assert.equal(f.controller.snapshot().selectedPlan, null);
+  assert.equal(await f.controller.continueCheckout(), false);
+  assert.equal(f.navigations.length, 0);
+  f.controller.selectInterval("year");
+  await f.controller.continueCheckout();
+  assert.deepEqual(f.requests.filter(r => r.body).map(r => JSON.parse(r.body)), [
+    { requestKey: KEY, interval: "year", catalogVersion },
+    { requestKey: OLD, interval: "year", catalogVersion: revisedVersion }
+  ]);
+  assert.deepEqual(f.navigations, [URL]);
+});
+
+test("saved yearly checkout locks the plan and key until an expired or closed disposition", async () => {
+  for (const status of ["OPEN", "CREATING", "COMPLETE", "REVIEW_REQUIRED", "EXPIRED", "CLOSED_NO_SESSION"]) {
+    const f = fixture(choices(attempt(status), "year"));
+    const fresh = ["EXPIRED", "CLOSED_NO_SESSION"].includes(status);
+    assert.equal(f.controller.snapshot().canChoosePlan, fresh);
+    assert.equal(f.controller.selectInterval("month"), fresh);
+    await f.controller.continueCheckout();
+    if (["COMPLETE", "REVIEW_REQUIRED"].includes(status)) assert.equal(f.requests.length, 0);
+    else assert.deepEqual(JSON.parse(f.requests.at(-1).body), fresh ?
+      { requestKey: KEY, interval: "month", catalogVersion } : { requestKey: OLD, interval: "year", catalogVersion });
+  }
+});
+
+test("lost yearly replies pin the interval even before the saved attempt is visible", async () => {
+  for (const persisted of [false, true]) {
+    let response = choices(), lost = false;
+    const f = fixture(response, request => {
+      if (request.method === "GET") return Response.json(response);
+      if (!lost) {
+        lost = true;
+        if (persisted) response = choices(attempt("CREATING", { requestKey: KEY }), "year");
+        throw Error("offline");
+      }
+      return Response.json(reply());
+    });
+    f.controller.selectInterval("year");
+    await f.controller.continueCheckout();
+    assert.equal(f.controller.snapshot().selectedPlan, null);
+    await f.controller.refresh();
+    assert.equal(f.controller.snapshot().selectedPlan.interval, "year");
+    assert.equal(f.controller.selectInterval("month"), false);
+    await f.controller.continueCheckout();
+    assert.equal(f.generated, 1);
+    assert.deepEqual(f.requests.filter(r => r.body).map(r => JSON.parse(r.body)),
+      Array(2).fill({ requestKey: KEY, interval: "year", catalogVersion }));
+    assert.deepEqual(f.navigations, [URL]);
   }
 });

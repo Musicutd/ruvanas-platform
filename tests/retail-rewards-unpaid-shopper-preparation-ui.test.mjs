@@ -57,6 +57,9 @@ test("unpaid form presents disabled preparation, never password/API key inputs o
   assert.doesNotMatch(html, /type="password"|checked=|type="hidden"|name=".*[Kk]ey"/); assert.match(html, /no membership/);
   const h = mount({ snapshot: { ...inspection(), configurationReady: false } }); assert.ok(nodes(h.tree).filter(n => n.type === "fieldset").every(n => n.props.disabled));
   assert.match(text(h.tree), /not configured/);
+  assert.match(text(h.tree), /monthly price/);
+  assert.match(text(h.tree), /yearly billing.*EUR.*price ID.*amount/);
+  assert.doesNotMatch(html, /yearly billing/);
 });
 test("unpaid form sends pinned target and preserves disabled saved status without granting access", async () => {
   const h = mount(); await h.submit({ ...values, email: " UNPAID@example.invalid ", displayName: ` ${values.displayName} ` });

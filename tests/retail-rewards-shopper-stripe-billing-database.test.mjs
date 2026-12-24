@@ -79,7 +79,9 @@ async function serviceFixture(db, hooks = {}) {
       return value;
     }
   };
-  const service = createShopperStripeBillingService({ db, env, ...access, config, provider, clock: () => NOW });
+  if (hooks.dual) config.yearly = { priceId: "price_SandboxAnnual", unitAmountMinor: 15000 };
+  const service = createShopperStripeBillingService({ db, env, ...access, config, provider,
+    providerForPlan: hooks.dual ? () => provider : undefined, clock: () => NOW });
   const bound = await service.bindCustomer({ shopperId: shopper.id, customerId });
   assert.equal(bound.ok, true, JSON.stringify(bound));
   return { service, shopper, session, membership, operatorSession, env, config, calls, providerCalls, values, keys, customerId, bindingId: bound.bindingId };
@@ -175,6 +177,29 @@ test("PostgreSQL16 durable Checkout and webhook service with real shopper author
       const different = await Promise.all([other.service.createCheckout({ requestKey: randomUUID() }), other.service.createCheckout({ requestKey: randomUUID() })]);
       assert.equal(different.filter(r => r.ok).length, 1, JSON.stringify(different));
       assert.equal(different.filter(r => r.code === "CONFLICT").length, 1); assert.equal(other.keys.size, 1);
+    });
+    await t.test("monthly and annual requests racing across tabs persist just one exact recurring price", async () => {
+      for (const sameKey of [true, false]) {
+        const f = await serviceFixture(db, { dual: true });
+        const key = randomUUID();
+        const { catalogVersion } = await f.service.checkoutOverview();
+        const choices = [{ requestKey: key, interval: "year", catalogVersion },
+          { requestKey: sameKey ? key : randomUUID(), interval: "month", catalogVersion }];
+        const results = await Promise.all(choices.map(i => f.service.createCheckout(i)));
+        assert.equal(results.filter(r => r.ok).length, 1);
+        assert.equal(results.filter(r => r.code === "CONFLICT").length, 1);
+        const winner = choices[results.findIndex(r => r.ok)];
+        const stored = await db.rewardShopperStripeCheckoutAttempt.findMany({ where: { bindingId: f.bindingId } });
+        assert.equal(stored.length, 1);
+        assert.equal(stored[0].requestKey, winner.requestKey);
+        const expected = winner.interval === "year" ? f.config.yearly : f.config;
+        assert.equal(stored[0].priceId, expected.priceId);
+        assert.equal(stored[0].unitAmountMinor, expected.unitAmountMinor);
+        assert.equal(f.keys.size, 1);
+        const overview = await f.service.checkoutOverview();
+        assert.equal(overview.plan.interval, winner.interval);
+        assert.equal(overview.attempt.id, stored[0].id);
+      }
     });
     await t.test("webhook before create response wins over a late open response", async () => {
       const started = latch(), release = latch(); let pending;

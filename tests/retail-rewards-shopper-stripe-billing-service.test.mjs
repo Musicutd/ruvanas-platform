@@ -13,7 +13,7 @@ const envEnabled = () => ({ RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETA
 const secret = `whsec_${"s".repeat(32)}`;
 const at = new Date("2026-11-30T12:00:00.000Z");
 const copy = value => structuredClone(value);
-function fixture({ membershipService } = {}) {
+function fixture({ membershipService, yearly } = {}) {
   const env = envEnabled(), clock = { at: new Date(at) }, calls = [], bindings = new Map(), attempts = new Map(), events = new Map();
   let seq = 0, revoked = false;
   const match = (row, where) => Object.entries(where).every(([key, value]) => {
@@ -62,9 +62,12 @@ function fixture({ membershipService } = {}) {
       expiresAt: row.expiresAt, status: "complete", paymentStatus: "paid", subscriptionId: "sub_example", url: null }; }
   };
   const { customerId: unused, ...settings } = config;
+  const selections = [];
+  if (yearly) settings.yearly = yearly;
   const service = createShopperStripeBillingService({ db, env, config: settings, provider, loadShopper, membershipService,
+    providerForPlan: yearly ? plan => { selections.push(plan); return provider; } : undefined,
     loadOperator: async () => ({ ok:true,userId:"owner_one",sessionId:"owner_session",role:"SUPER_ADMIN" }), clock: () => new Date(clock.at) });
-  return { service, db, env, calls, bindings, attempts, events, access, provider, clock, revoke() { revoked = true; } };
+  return { service, db, env, calls, bindings, attempts, events, access, provider, clock, selections, settings, revoke() { revoked = true; } };
 }
 function proof(f, { id = "evt_example", type = "checkout.session.completed", customer = config.customerId, session = "cs_test_example", status = "complete", objectId } = {}) {
   const object = type.startsWith("invoice.") ? { id: objectId || "in_example", object: "invoice", livemode: false, customer } :
@@ -136,6 +139,129 @@ test("status is shopper-scoped and return reads never create payment or membersh
   const f=fixture(), result=await f.service.createCheckout({requestKey});
   const current=await f.service.checkoutStatus({attemptId:result.attempt.id});assert.equal(current.attempt.status,"OPEN");assert.equal(current.checkoutUrl,undefined);
   f.access.shopperId="another_shopper"; assert.equal((await f.service.checkoutStatus({attemptId:result.attempt.id})).code,"FORBIDDEN");
+});
+
+const annualPrice = { priceId: "price_Annual", unitAmountMinor: 15000 };
+const displayPlans = [{ currency: "EUR", unitAmountMinor: 1500, interval: "month", testMode: true },
+  { currency: "EUR", unitAmountMinor: 15000, interval: "year", testMode: true }];
+
+test("two prices require an explicit interval, show no Stripe IDs, and pin the retry and signed refresh to one price", async () => {
+  for (const interval of ["month", "year"]) {
+    const f = fixture({ yearly: { ...annualPrice } });
+    const { catalogVersion } = await f.service.checkoutOverview();
+    assert.match(catalogVersion, /^[0-9a-f]{64}$/);
+    const input = { requestKey, interval, catalogVersion };
+    const chosen = displayPlans.find(p => p.interval === interval);
+    assert.deepEqual(await f.service.checkoutOverview(), { ok:true, plan:displayPlans[0], plans:displayPlans, catalogVersion, attempt:null });
+    assert.equal((await f.service.createCheckout({ requestKey })).code, "INVALID_REQUEST");
+    assert.equal(f.selections.length, 0);
+    const first = await f.service.createCheckout(input);
+    assert.equal(first.attempt.status, "OPEN");
+    const stored = f.attempts.get(first.attempt.id);
+    assert.equal(stored.priceId, interval === "year" ? annualPrice.priceId : config.priceId);
+    assert.equal(stored.unitAmountMinor, chosen.unitAmountMinor);
+    const before = f.selections.length;
+    for (const key of [requestKey, "60000000-0000-4000-8000-000000000002"]) {
+      const wrong = { requestKey:key, interval:interval === "year" ? "month" : "year", catalogVersion };
+      assert.equal((await f.service.createCheckout(wrong)).code, "CONFLICT");
+    }
+    assert.equal(f.selections.length, before);
+    const overview = await f.service.checkoutOverview();
+    assert.deepEqual(overview.plan, chosen);
+    assert.deepEqual(overview.plans, displayPlans);
+    assert.doesNotMatch(JSON.stringify(overview), /acct_|price_|prod_|cus_|cs_test_/);
+    const event = await f.service.ingestWebhook(proof(f));
+    assert.equal((await f.service.processWebhook({ eventId:event.eventId })).processed, true);
+    assert.equal((await f.service.createCheckout(input)).attempt.status,"COMPLETE");
+    assert.equal((await f.service.checkoutStatus({attemptId:stored.id})).attempt.status,"COMPLETE");
+    assert.ok(f.selections.length >= 3 && f.selections.every(p => p.interval === interval && p.priceId === stored.priceId));
+    assert.equal(f.attempts.size, 1);
+  }
+});
+
+test("price revisions between overview and checkout require a new review before any provider or database write", async () => {
+  for (const interval of ["month","year"]) {
+    const f = fixture({ yearly: { ...annualPrice } });
+    const { catalogVersion } = await f.service.checkoutOverview();
+    assert.equal((await f.service.createCheckout({requestKey, interval})).code, "INVALID_REQUEST");
+    const chosen = interval === "month" ? f.settings : f.settings.yearly;
+    chosen.unitAmountMinor += 1000;
+    assert.equal((await f.service.createCheckout({requestKey, interval, catalogVersion})).code, "CONFLICT");
+    const updated = await f.service.checkoutOverview();
+    assert.notEqual(updated.catalogVersion, catalogVersion);
+    chosen.priceId = "price_Replaced";
+    assert.equal((await f.service.createCheckout({requestKey, interval, catalogVersion: updated.catalogVersion})).code, "CONFLICT");
+    assert.equal(f.attempts.size, 0);
+    assert.equal(f.selections.length, 0);
+    assert.equal(f.calls.includes("preflight"), false);
+    const current = await f.service.checkoutOverview();
+    const result = await f.service.createCheckout({ requestKey, interval, catalogVersion: current.catalogVersion });
+    assert.equal(result.attempt.status, "OPEN");
+    assert.equal(f.attempts.get(result.attempt.id).unitAmountMinor, chosen.unitAmountMinor);
+  }
+});
+
+test("retiring an annual price leaves only definitively closed history behind and never reuses its key", async () => {
+  for (const status of ["OPEN","CREATING","COMPLETE","REVIEW_REQUIRED","EXPIRED","CLOSED_NO_SESSION"]) {
+    const f = fixture({ yearly: { ...annualPrice } });
+    const { catalogVersion } = await f.service.checkoutOverview();
+    const previous = {requestKey, interval:"year", catalogVersion};
+    const result = await f.service.createCheckout(previous);
+    const row = f.attempts.get(result.attempt.id);
+    row.status = status;
+    const history = copy(row);
+    delete f.settings.yearly;
+    const fresh = await f.service.checkoutOverview();
+    assert.equal((await f.service.createCheckout(previous)).code, "CONFLICT");
+    assert.equal((await f.service.createCheckout({requestKey})).code, "CONFLICT");
+    const next = await f.service.createCheckout({requestKey:"60000000-0000-4000-8000-000000000002"});
+    if (["EXPIRED","CLOSED_NO_SESSION"].includes(status)) {
+      assert.deepEqual(fresh, {ok:true,plan:displayPlans[0],attempt:null});
+      assert.equal(next.attempt.status, "OPEN");
+      assert.equal(f.attempts.get(next.attempt.id).priceId, config.priceId);
+    } else {
+      assert.equal(fresh.code,"CONFLICT");
+      assert.equal(next.code,"CONFLICT");
+    }
+    assert.deepEqual(f.attempts.get(row.id),history);
+  }
+});
+
+test("annual retries reuse the same idempotency key and an expired attempt allows a new monthly selection", async () => {
+  const f = fixture({ yearly: { ...annualPrice } }), original = f.provider.createSession;
+  let firstKey;
+  f.provider.createSession = async input => { firstKey = input.idempotencyKey; throw Error("simulated lost reply"); };
+  const { catalogVersion } = await f.service.checkoutOverview();
+  const input = { requestKey, interval:"year", catalogVersion };
+  assert.equal((await f.service.createCheckout(input)).ok, false);
+  const pending = await f.service.checkoutOverview();
+  assert.equal(pending.plan.interval,"year");
+  assert.equal(pending.attempt.status,"CREATING");
+  f.provider.createSession = original;
+  const retry = await f.service.createCheckout(input);
+  assert.equal(retry.attempt.id,pending.attempt.id);
+  assert.equal(f.calls.find(c => c.create).create.idempotencyKey,firstKey);
+  Object.assign(f.attempts.get(retry.attempt.id), {status:"EXPIRED"});
+  const monthly = await f.service.createCheckout({requestKey:"60000000-0000-4000-8000-000000000002", interval:"month", catalogVersion});
+  assert.equal(monthly.attempt.status,"OPEN");
+  assert.equal((await f.service.checkoutOverview()).plan.interval,"month");
+});
+
+test("an unconfigured year or a changed annual price cannot start or reinterpret checkout", async () => {
+  const only = fixture();
+  assert.equal((await only.service.createCheckout({requestKey,interval:"year"})).code,"INVALID_REQUEST");
+  assert.equal(only.calls.length,0);
+  const f = fixture({ yearly: { ...annualPrice } });
+  const { catalogVersion } = await f.service.checkoutOverview();
+  const first = await f.service.createCheckout({requestKey,interval:"year",catalogVersion});
+  f.settings.yearly.unitAmountMinor++;
+  assert.equal((await f.service.checkoutOverview()).code,"CONFLICT");
+  assert.equal((await f.service.checkoutStatus({attemptId:first.attempt.id})).code,"CONFLICT");
+  assert.equal((await f.service.createCheckout({requestKey,interval:"year",catalogVersion})).code,"CONFLICT");
+  const event = await f.service.ingestWebhook(proof(f));
+  assert.equal((await f.service.processWebhook({ eventId:event.eventId })).code,"CONFLICT");
+  assert.equal(f.events.get(event.eventId).status,"PENDING");
+  assert.equal(f.calls.includes("retrieve"),false);
 });
 
 test("overview exposes only the configured test plan and own saved retry key without provider work", async () => {

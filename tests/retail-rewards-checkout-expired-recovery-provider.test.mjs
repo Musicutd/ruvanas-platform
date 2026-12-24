@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {expiredRecoveryProviderFixture as fixture} from './fixtures/checkout-expired-recovery-provider.mjs';
+import {dualCheckoutFixture} from './fixtures/checkout-reconciliation-provider.mjs';
 import {validateExpiredCheckoutRecoveryEvidence} from '../lib/retail-rewards/checkout-expired-recovery-provider.mjs';
 import {validateUnpaidShopperStripePreparationEvidence} from '../lib/retail-rewards/unpaid-shopper-stripe-preparation-provider.mjs';
 
@@ -10,6 +11,48 @@ test('closed provider verifies one exact expired session with bounded fixed-host
  assert.equal(validateUnpaidShopperStripePreparationEvidence(r.evidence,{env:f.env,config:f.config,customerId:f.target.customerId}),null);
  assert.equal(f.validate({}),null);assert.equal(f.validate(r.evidence,{sessionId:'cs_test_Other'}),null);
  assert.doesNotMatch(JSON.stringify(r),/cs_test|sk_test|https:|Authorization/);
+});
+test('dual-price recovery requires explicit cadence and binds the proof to both prices and the selected interval', async () => {
+  for (const interval of [undefined, null, "week"]) {
+    const f = fixture(dualCheckoutFixture(interval));
+    assert.equal((await f.inspect()).ok, false);
+    assert.equal(f.calls.length, 0);
+  }
+  for (const interval of ["month", "year"]) {
+    for (const changed of [undefined, interval === "month" ? "year" : "month"]) {
+      const f = fixture(dualCheckoutFixture(interval, 1500));
+      const r = await f.inspect();
+      assert.equal(r.ok, true);
+      const plan = interval === "month" ? f.config : f.config.yearly;
+      const priceReads = f.calls.map(c => new URL(c.url).pathname).filter(path => path.startsWith("/v1/prices/"));
+      assert.deepEqual(priceReads, Array(2).fill("/v1/prices/" + plan.priceId));
+      const proof = f.validate(r.evidence);
+      assert.equal(proof.priceId, plan.priceId);
+      assert.equal(proof.interval, interval);
+      assert.equal(f.validate(r.evidence, { interval: changed }), null);
+      assert.equal(f.validate(r.evidence), null);
+    }
+  }
+  const f = fixture(dualCheckoutFixture("month")), r = await f.inspect();
+  assert.equal(r.ok, true);
+  f.config.yearly.unitAmountMinor++;
+  assert.equal(f.validate(r.evidence), null);
+});
+test('annual recovery verifies the expanded Stripe price and the exact annual session line', async () => {
+  for (const mutate of [
+    v => v.price.recurring.interval = "month",
+    v => v.price.recurring.interval_count = 2,
+    v => v.price.recurring.trial_period_days = 7,
+    v => v.line_items.data[0].price.recurring.interval = "month",
+    v => v.line_items.data[0].price.id = "price_MonthlyFixture",
+    v => v.line_items.data[0].amount_total = 1500,
+    v => v.session.amount_subtotal = 1500
+  ]) {
+    const f = fixture(dualCheckoutFixture("year"));
+    f.values.line_items.data[0].price = structuredClone(f.values.price);
+    mutate(f.values);
+    assert.equal((await f.inspect()).ok, false);
+  }
 });
 test('ownership, state, expiry, exact amount and return URL changes fail closed',async()=>{
  const mutations=[v=>v.customer='cus_Other',v=>v.id='cs_test_Other',v=>v.client_reference_id='other',v=>v.metadata.ruvanasCheckoutAttempt='other',v=>v.livemode=true,
