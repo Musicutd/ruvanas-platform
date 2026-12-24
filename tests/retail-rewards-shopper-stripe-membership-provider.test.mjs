@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createShopperStripeMembershipProvider, readVerifiedShopperStripeMembership, SHOPPER_STRIPE_MEMBERSHIP_PROVIDER_LIMITS } from "../lib/retail-rewards/shopper-stripe-membership-provider.mjs";
-import { stripeMembershipProviderFixture } from "./fixtures/stripe-membership-provider.mjs";
+import { annualMembershipFixture, stripeMembershipProviderFixture } from "./fixtures/stripe-membership-provider.mjs";
 
 const unavailable = promise => assert.rejects(promise, error => error.message === "Stripe membership evidence is unavailable.");
 function fixture(options = {}) {
@@ -37,6 +37,47 @@ test("renewal uses the current item period and exact paid current invoice", asyn
   const f = fixture(); f.renew(); const value = f.read(await f.inspect());
   assert.equal(value.periodStart.getTime(), f.invoice.lines.data[0].period.start * 1000);
   assert.deepEqual(value.periodStart, value.paidInvoice.periodStart); assert.deepEqual(value.periodEnd, value.paidInvoice.periodEnd);
+});
+
+test("annual evidence binds the exact interval, including a leap-year renewal and a February 29 start", async () => {
+  const f = fixture({ config: annualMembershipFixture });
+  const first = await f.inspect(), initial = f.read(first).paidInvoice;
+  assert.equal(initial.amountMinor, annualMembershipFixture.unitAmountMinor);
+  assert.equal(initial.periodEnd - initial.periodStart, 365 * 86_400_000);
+  assert.equal(readVerifiedShopperStripeMembership(first, { ...f, config: { ...f.config, interval: "month" } }), null);
+  assert.ok(f.calls.some(c => new URL(c.url).pathname === "/v1/prices/price_MembershipYear"));
+  f.renew();
+  const renewal = f.read(await f.inspect()).paidInvoice;
+  assert.notEqual(renewal.id, initial.id);
+  assert.deepEqual(renewal.periodStart, initial.periodEnd);
+  assert.equal(renewal.periodEnd - renewal.periodStart, 366 * 86_400_000);
+  assert.equal(renewal.amountMinor, initial.amountMinor);
+  const leap = fixture({ now: "2028-02-29T00:01:00Z", config: annualMembershipFixture });
+  assert.equal(leap.read(await leap.inspect()).paidInvoice.periodEnd.toISOString(), "2029-02-28T00:00:00.000Z");
+});
+
+test("annual evidence rejects mixed periods, monthly prices and mismatched charge or invoice terms", async () => {
+  for (const mutate of [
+    f => f.price.recurring.interval = "month",
+    f => f.subscription.items.data[0].price.recurring.interval = "month",
+    f => f.price.recurring.interval_count = 2,
+    f => f.invoice.lines.data[0].pricing.price_details.price = "price_Membership",
+    f => f.invoice.amount_paid = 1500,
+    f => f.charge.amount_captured = 1500,
+    f => f.invoice.lines.data[0].period.end -= 86400,
+    f => f.renew({ start: f.subscription.created, end: f.subscription.created + 30 * 86400 }),
+    f => f.renew({ start: f.subscription.created, end: f.subscription.created + 367 * 86400 })
+  ]) {
+    const f = fixture({ config: annualMembershipFixture });
+    mutate(f); await unavailable(f.inspect());
+  }
+  const f = fixture({ config: annualMembershipFixture });
+  f.renew({ paid: false });
+  assert.equal(f.read(await f.inspect()).paidInvoice, null);
+  f.subscription.cancel_at_period_end = true; f.price.recurring.interval = "month";
+  const stop = f.read(await f.inspect());
+  assert.equal(stop.restrictionOnly, true);
+  assert.equal(stop.paidInvoice, null);
 });
 
 test("unpaid current invoice and missing latest invoice never mint paid access", async () => {

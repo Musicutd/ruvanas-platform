@@ -38,6 +38,33 @@ test("Stripe-test member authority needs enabled policy and exact recorded Check
   }
 });
 
+test("legacy zero-padded monthly amounts preserve paid membership and still reject zero", async () => {
+  const f = fixture();
+  f.env.RUVANAS_REWARDS_STRIPE_TEST_UNIT_AMOUNT_MINOR = "00" + f.env.RUVANAS_REWARDS_STRIPE_TEST_UNIT_AMOUNT_MINOR;
+  assert.equal((await f.access()).ok, true);
+  f.env.RUVANAS_REWARDS_STRIPE_TEST_UNIT_AMOUNT_MINOR = "0000";
+  assert.equal(await f.read(), null);
+});
+
+test("annual paid membership demands its exact configured price, while existing monthly members still qualify", async () => {
+  const f = fixture();
+  Object.assign(f.env,{RUVANAS_REWARDS_STRIPE_TEST_YEARLY_PRICE_ID:"price_Annual",
+    RUVANAS_REWARDS_STRIPE_TEST_YEARLY_UNIT_AMOUNT_MINOR:"15000"});
+  assert.equal((await f.access()).ok,true);
+  Object.assign(f.attempt,{priceId:"price_Annual",unitAmountMinor:15000});
+  f.state.paidThrough = f.member.expiresAt = new Date("2027-12-01T00:00:00Z");
+  assert.deepEqual(await f.read({lock:true}),f.member);
+  assert.equal((await f.access()).ok,true);
+  f.attempt.unitAmountMinor=1500;
+  assert.equal(await f.read(),null);
+  f.attempt.unitAmountMinor=15000;
+  f.afterRead=key=>{ if(key==="attempt") f.env.RUVANAS_REWARDS_STRIPE_TEST_YEARLY_PRICE_ID="price_Changed"; };
+  assert.equal(await f.read(),null);
+  delete f.env.RUVANAS_REWARDS_STRIPE_TEST_YEARLY_PRICE_ID;
+  delete f.env.RUVANAS_REWARDS_STRIPE_TEST_YEARLY_UNIT_AMOUNT_MINOR;
+  assert.equal(await f.read(),null);
+});
+
 test("Stripe policy shutdown never blocks an otherwise valid manual pilot member", async () => {
   const f = fixture(); f.member.source = "MANUAL_INTERNAL"; f.env.RUVANAS_RETAIL_REWARDS_STRIPE_MEMBERSHIP_TEST_ENABLED = "invalid";
   f.db.rewardShopperStripeMembership.findUnique = () => { throw new Error("Manual members must not read Stripe state."); };

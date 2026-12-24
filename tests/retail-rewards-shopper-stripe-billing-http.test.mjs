@@ -110,6 +110,38 @@ test("page overview uses the same HTTP read and throttles, and is closed before 
   assert.match(source,/new URL\("\/rewards\/subscription\?billing=cancel", base\)/);
 });
 
+test("the shopper chooses a cadence without submitting any price or currency", async () => {
+  for (const interval of ["month","year"]) {
+    const h = fixture(), selected = { ...input, interval, catalogVersion:"a".repeat(64) };
+    const res = await h.http.createCheckout(request(CHECKOUT, "POST", selected));
+    assert.equal(res.status,200);
+    assert.deepEqual(h.calls.at(-1), ["create", selected]);
+  }
+  for (const extra of [{interval:"year"},{catalogVersion:"a".repeat(64)},{interval:"month",catalogVersion:"wrong"},
+    {interval:"weekly"},{interval:"YEAR"},{interval:null},{interval:["year"]},
+    {interval:"year",currency:"EUR"},{interval:"year",unitAmountMinor:1},{interval:"year",priceId:"price_Test"}]) {
+    const h = fixture();
+    assert.equal((await h.http.createCheckout(request(CHECKOUT,"POST",{ ...input, ...extra }))).status,400);
+    assert.equal(h.calls.includes("load"),false);
+  }
+});
+
+test("overview returns both approved terms and only a matching saved selection", async () => {
+  const month = {currency:"EUR",unitAmountMinor:1500,interval:"month",testMode:true};
+  const year = {...month,interval:"year",unitAmountMinor:15000};
+  const selected = {ok:true,plan:year,plans:[month,year],catalogVersion:"a".repeat(64),attempt:{...attempt(),requestKey:input.requestKey}};
+  const h = fixture();
+  h.service.checkoutOverview = async () => selected;
+  assert.deepEqual(await (await h.http.checkoutOverview(request(OVERVIEW,"GET"))).json(),selected);
+  for (const bad of [{catalogVersion:undefined},{catalogVersion:"bad"},{plans:[year,month]}, {plans:[year,year]}, {plans:[month]}, {plans:undefined},
+    {plans:[month,{...year,priceId:"price_secret"}]}, {plans:[{...month,currency:"GBP"},year]},
+    {plan:{...year,unitAmountMinor:1}}, {attempt:null}]) {
+    h.service.checkoutOverview = async () => ({...selected,...bad});
+    const r = await h.http.checkoutOverview(request(OVERVIEW,"GET"));
+    assert.equal(r.status,503); assert.doesNotMatch(await r.text(),/price_secret/);
+  }
+});
+
 test("Checkout rejects caller price, customer, shopper, amount and redirect fields", async () => {
   for (const field of ["priceId", "customerId", "shopperId", "accountId", "amount", "successUrl", "subscriptionId"]) {
     const h = fixture(), response = await h.http.createCheckout(request(CHECKOUT, "POST", { ...input, [field]: "foreign" }));

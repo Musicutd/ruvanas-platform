@@ -51,6 +51,38 @@ function fixture(options = {}) {
 }
 const unavailable = promise => assert.rejects(promise, error => error.message === "Stripe Checkout is unavailable.");
 
+function yearlyFixture() {
+  const f = fixture({ config:{ priceId:"price_Year", interval:"year", unitAmountMinor:15000 } });
+  const { price, lines, session } = f.values;
+  Object.assign(price, {id:"price_Year", unit_amount:15000, unit_amount_decimal:"15000"});
+  price.recurring.interval = "year";
+  lines.data[0].price = structuredClone(price);
+  for (const value of [session,lines.data[0]]) Object.assign(value,{amount_subtotal:15000,amount_total:15000});
+  return f;
+}
+
+test("yearly Checkout pins a single annual price on creation and retrieval", async () => {
+  const f = yearlyFixture();
+  assert.equal((await f.preflight()).ready,true);
+  assert.equal((await f.create()).sessionId,"cs_test_One");
+  assert.equal((await f.retrieve()).status,"open");
+  const posts = f.calls.filter(c=>c.init.method==="POST");
+  assert.equal(posts.length,1);
+  assert.equal(new URLSearchParams(posts[0].init.body).get("line_items[0][price]"),"price_Year");
+  assert.ok(f.calls.filter(c=>c.url.includes("/prices/")).every(c=>c.url.endsWith("/prices/price_Year")));
+  for (const mutate of [v=>v.price.recurring.interval="month", v=>v.price.recurring.interval_count=2,
+    v=>v.price.recurring.trial_period_days=7, v=>v.price.recurring.meter="meter_Test",
+    v=>v.price.unit_amount=1500, v=>v.price.active=false]) {
+    const g=yearlyFixture(); mutate(g.values); await unavailable(g.create());
+    assert.equal(g.calls.some(c=>c.init.method==="POST"),false);
+  }
+  for (const mutate of [v=>v.lines.data[0].price.recurring.interval="month",
+    v=>v.lines.data[0].price.id="price_One", v=>v.session.amount_total=1500]) {
+    const g=yearlyFixture(); mutate(g.values); await unavailable(g.retrieve());
+  }
+  assert.throws(()=>fixture({config:{interval:"week"}}));
+});
+
 test("verified g/pay Checkout replies retain the exact session, expiry and signed fragment", async () => {
   const f = fixture();
   f.values.session.url = "https://checkout.stripe.com/g/pay/cs_test_One#signed-fragment";

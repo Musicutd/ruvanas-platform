@@ -1,4 +1,5 @@
 import { createExpiredCheckoutRecoveryProvider, validateExpiredCheckoutRecoveryEvidence } from "../../lib/retail-rewards/checkout-expired-recovery-provider.mjs";
+import { annualPriceFixture } from "./checkout-reconciliation-provider.mjs";
 const NOW = new Date("2026-12-03T10:00:00.000Z"), CUSTOMER = "cus_UnpaidFixture";
 const BASE = { accountId: "acct_SandboxFixture", priceId: "price_MonthlyFixture", productId: "prod_MembershipFixture",
   currency: "EUR", unitAmountMinor: 1500 };
@@ -28,11 +29,13 @@ export function expiredRecoveryProviderFixture(options = {}) {
     subscriptions: empty(), subscription_schedules: empty(), invoices: empty(), invoiceitems: empty(),
     charges: empty(), payment_intents: empty(), sessions: empty() };
   const target={customerId:CUSTOMER,sessionId:'cs_test_ExpiredFixture',attemptId:'attempt-one',createdAt:new Date(+NOW-10800000),expiresAt:new Date(+NOW-7200000),...options.target};
+  if (target.interval === "year" && config.yearly) values.price = annualPriceFixture(values.price, config.yearly);
+  const amount = values.price.unit_amount;
   values.session={object:'checkout.session',id:target.sessionId,livemode:false,mode:'subscription',status:'expired',payment_status:'unpaid',subscription:null,payment_intent:null,invoice:null,url:null,
-   customer:CUSTOMER,client_reference_id:target.attemptId,metadata:{ruvanasCheckoutAttempt:target.attemptId},currency:'eur',amount_subtotal:1500,amount_total:1500,
+   customer:CUSTOMER,client_reference_id:target.attemptId,metadata:{ruvanasCheckoutAttempt:target.attemptId},currency:'eur',amount_subtotal:amount,amount_total:amount,
    total_details:{amount_discount:0,amount_tax:0,amount_shipping:0},automatic_tax:{enabled:false},payment_method_types:['card'],created:Math.floor(+target.createdAt/1000),expires_at:+target.expiresAt/1000,
    success_url:'https://example.invalid/rewards/subscription?billing=return',cancel_url:'https://example.invalid/rewards/subscription?billing=cancel'};
-  values.sessions.data=[values.session];values.line_items={object:'list',has_more:false,data:[{object:'item',quantity:1,currency:'eur',amount_subtotal:1500,amount_total:1500,amount_discount:0,amount_tax:0,price:values.price}]};
+  values.sessions.data=[values.session];values.line_items={object:'list',has_more:false,data:[{object:'item',quantity:1,currency:'eur',amount_subtotal:amount,amount_total:amount,amount_discount:0,amount_tax:0,price:values.price}]};
   const fetchImpl = async (url, init) => {
     calls.push({ url, init });
     const requestUrl = new URL(url), path = requestUrl.pathname;

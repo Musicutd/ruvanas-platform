@@ -8,7 +8,7 @@ import styles from "./shopper-subscription.module.css";
 const browserFetch = (url, options) => fetch(url, options);
 const browserRequestKey = () => window.crypto.randomUUID();
 const browserNavigate = url => window.location.assign(url);
-const emptyState = () => ({ overview: null, busy: false, action: "idle", error: null });
+const emptyState = () => ({ overview: null, selectedPlan: null, canChoosePlan: false, busy: false, action: "idle", error: null });
 const errorMessage = code => ({
   ACCESS_UNAVAILABLE: "Your shopper access could not be confirmed. Please sign in again.",
   RATE_LIMITED: "Please wait a moment, then refresh your checkout status.",
@@ -46,9 +46,10 @@ export default function ShopperSubscriptionClient({ initialData = null, returnKi
   }, [initialData, fetchImpl, makeRequestKey, navigate]);
   useEffect(() => { if (state.error) errorFocus.current?.focus(); }, [state.error]);
 
-  const overview = state.overview, attempt = overview?.attempt, copy = attempt ? statusCopy[attempt.status] : notStarted;
+  const { overview, selectedPlan, canChoosePlan } = state;
+  const attempt = overview?.attempt, copy = attempt ? statusCopy[attempt.status] : notStarted;
   const accessUnavailable = state.error === "ACCESS_UNAVAILABLE";
-  const canContinue = Boolean(ready && overview && copy?.action && !state.error);
+  const canContinue = Boolean(ready && overview && selectedPlan && copy?.action && !state.error);
   const working = state.action === "redirect" ? "Opening Stripe…" : state.action === "checkout" ? "Preparing checkout…" : "Refreshing status…";
 
   return <main className={styles.page} data-theme={theme}>
@@ -67,8 +68,8 @@ export default function ShopperSubscriptionClient({ initialData = null, returnKi
       <a className={styles.backLink} href="/rewards"><ShopperIcon name="back" width="17" height="17" />Back to Rewards</a>
       <section className={styles.heading}>
         <p className={styles.eyebrow}>YOUR MEMBERSHIP</p>
-        <h1 tabIndex={-1} ref={heading}>A simple way to check out.</h1>
-        <p>Try your membership checkout with Stripe test mode.</p>
+        <h1 tabIndex={-1} ref={heading}>Your Rewards membership</h1>
+        <p>Try a shopper subscription with Stripe test mode. No real payment is taken.</p>
       </section>
 
       {returnKind === "return" && <p className={styles.returnNotice} role="status">Welcome back. Returning from Stripe does not confirm payment. Check your saved checkout status below.</p>}
@@ -85,9 +86,23 @@ export default function ShopperSubscriptionClient({ initialData = null, returnKi
         <section className={styles.plan} aria-labelledby="membership-plan-heading">
           <div className={styles.planTop}><span className={styles.planMark} aria-hidden="true"><ShopperIcon name="savings" width="24" height="24" /></span><span className={styles.planTag}>Stripe test mode</span></div>
           <p className={styles.planEyebrow}>RUVANAS REWARDS</p>
-          <h2 id="membership-plan-heading">Your test membership</h2>
-          <p className={styles.price}>{money(overview.plan)}<span>per month</span></p>
-          <p className={styles.planNote}>The amount above is for this test checkout. No real payment is taken.</p>
+          <h2 id="membership-plan-heading">{canChoosePlan ? "Choose your billing cycle" : "Your test membership"}</h2>
+          {canChoosePlan ? <fieldset className={styles.planChoices} aria-labelledby="membership-plan-heading" disabled={state.busy || Boolean(state.error)}>
+            {overview.plans.map(plan => <label key={plan.interval} className={styles.choice} data-selected={selectedPlan?.interval === plan.interval}>
+              <input type="radio" name="billing-interval" value={plan.interval} checked={selectedPlan?.interval === plan.interval}
+                onChange={() => controller.current?.selectInterval(plan.interval)} />
+              <span>{plan.interval === "year" ? "Yearly" : "Monthly"}</span>
+              <strong>{money(plan)}</strong>
+            </label>)}
+          </fieldset> : <p className={styles.price}>{money(selectedPlan)}<span>per {selectedPlan.interval}</span></p>}
+          <p className={styles.planNote} role="status" aria-atomic="true">
+            {canChoosePlan && !selectedPlan && "Choose a billing cycle to confirm the current price."}
+            {canChoosePlan && selectedPlan && (selectedPlan.interval === "year"
+              ? `One payment of ${money(selectedPlan)} each year in test mode.`
+              : `One payment of ${money(selectedPlan)} each month in test mode.`)}
+            {!canChoosePlan && (attempt?.status === "COMPLETE" ? "This shows the billing cycle used at checkout."
+              : "The billing cycle stays the same for this checkout.")}
+          </p>
           <div className={styles.planFooter}><span aria-hidden="true">✦</span><span>Your vouchers and savings stay as they are.</span></div>
         </section>
 

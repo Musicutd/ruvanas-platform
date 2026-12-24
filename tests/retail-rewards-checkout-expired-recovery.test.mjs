@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createExpiredCheckoutRecovery } from '../lib/retail-rewards/checkout-expired-recovery.mjs';
 import { expiredRecoveryProviderFixture } from './fixtures/checkout-expired-recovery-provider.mjs';
+import { dualCheckoutFixture } from './fixtures/checkout-reconciliation-provider.mjs';
 const NOW=new Date('2026-12-03T10:00:00Z');
 const input={organisationId:'org-one',shopperId:'shopper-one',attemptId:'attempt-one',sessionId:"cs_test_ExpiredFixture",expectedVersion:0,confirmClose:true};
 function fixture(options={}) {
@@ -31,6 +32,34 @@ test('closed reconciliation uses fresh opaque proof and atomically preserves int
  assert.equal(f.audit.attemptVersion,0);assert.equal(f.audit.actorUserId,'admin-one');assert.match(f.audit.evidenceDigest,/^[a-f0-9]{64}$/);
  assert.equal(f.p.calls.length,18);assert.ok(f.p.calls.every(x=>x.init.method==='GET'));assert.doesNotMatch(JSON.stringify(f.audit),/secret|sk_test|Authorization/);
  const calls=f.p.calls.length;assert.equal((await f.run()).replayed,true);assert.equal(f.p.calls.length,calls);assert.equal(f.writes.length,1);
+});
+test('expired session recovery selects the saved monthly or annual price and keeps the original intent on replay', async () => {
+  for (const interval of ["month", "year"]) {
+    const provider = dualCheckoutFixture(interval);
+    const f = fixture({ provider, row: interval === "year" ? provider.config.yearly : {} });
+    const before = structuredClone(f.row);
+    assert.equal((await f.run()).status, "EXPIRED");
+    assert.equal(f.row.priceId, before.priceId);
+    assert.equal(f.row.unitAmountMinor, before.unitAmountMinor);
+    assert.equal((await f.run()).replayed, true);
+    assert.equal(f.p.calls.length, 18);
+    assert.equal(f.writes.length, 1);
+  }
+});
+test('expired session recovery rejects price swaps, client interval overrides and configuration changes', async () => {
+  const provider = dualCheckoutFixture("year"), row = provider.config.yearly;
+  for (const invalidRow of [{...row, unitAmountMinor:1500}, {...row, priceId:"price_MonthlyFixture"}]) {
+    const f = fixture({provider, row:invalidRow});
+    assert.equal((await f.run()).code, "SCOPE_MISMATCH");
+    assert.equal(f.p.calls.length, 0);
+  }
+  const f = fixture({provider, row});
+  assert.equal((await f.run({interval:"month"})).code, "INVALID_REQUEST");
+  assert.equal(f.p.calls.length, 0);
+  const g = fixture({provider, row, afterUpdate: ({env}) => { env.RUVANAS_REWARDS_STRIPE_TEST_YEARLY_PRICE_ID = "price_Changed"; }});
+  assert.equal((await g.run()).ok, false);
+  assert.equal(g.row.status, "CREATING");
+  assert.equal(g.audit, null);
 });
 test('all disabled-policy violations and revoked authority stop before provider work',async()=>{
  for(const change of [f=>f.env.RUVANAS_RETAIL_REWARDS_ENABLED='true',f=>f.env.RUVANAS_RETAIL_REWARDS_FUTURE_ENABLED='true',f=>f.env.RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS='[]',f=>f.session.user.role='OWNER',f=>f.session.revokedAt=NOW]){

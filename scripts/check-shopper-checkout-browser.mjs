@@ -32,13 +32,14 @@ await context.route("**/*", async route => {
 });
 const page = await context.newPage(); page.setDefaultTimeout(10000); page.on("pageerror", error => errors.push(error.message));
 const button = name => page.getByRole("button", { name, exact: true });
+const month = page.getByRole("radio", { name: /Monthly/ }), year = page.getByRole("radio", { name: /Yearly/ });
 const inspect = () => page.evaluate(() => window.checkoutPreview.inspect());
 const bodyText = () => page.locator("main").innerText();
 const overflow = async () => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "No horizontal overflow");
 const screenshot = async name => { await page.evaluate(() => scrollTo(0, 0)); await page.screenshot({ path: path.join(output, `${name}.png`), fullPage: true }); };
 async function reset(mode = "ready", returnKind = null) {
   await page.evaluate(({ mode, returnKind }) => window.checkoutPreview.reset(mode, returnKind), { mode, returnKind });
-  await page.getByRole("heading", { name: "Your test membership", exact: true }).waitFor();
+  await page.getByRole("heading", { name: ["ready", "yearly-lost"].includes(mode) ? "Choose your billing cycle" : "Your test membership", exact: true }).waitFor();
   await page.waitForFunction(() => document.querySelector("main[data-theme]")?.getAttribute("data-theme") === "dark");
 }
 async function check(name, run) { await run(); passed.push(name); console.log(`PASS ${name}`); }
@@ -46,7 +47,13 @@ let failure;
 try {
   await page.goto(base.href); await button("Start test checkout").waitFor();
   await check("Initial screen is read-only and explicit about synthetic test payments", async () => {
-    const text = await bodyText(); assert.match(text, /LOCAL PREVIEW/); assert.match(text, /€9\.99/); assert.match(text, /No real payment is taken/);
+    const text = await bodyText(); assert.match(text, /LOCAL PREVIEW/); assert.match(text, /€15\.00/); assert.match(text, /€150\.00/); assert.match(text, /No real payment is taken/);
+    assert.equal(await month.isChecked(), true); assert.equal(await year.isChecked(), false);
+    assert.deepEqual((await inspect()).requests, []); assert.deepEqual((await inspect()).navigations, []);
+  });
+  await check("Legacy monthly-only checkout still displays its one saved test price", async () => {
+    await reset("legacy");
+    assert.match(await bodyText(), /€9\.99/); assert.equal(await page.getByRole("radio").count(), 0);
     assert.deepEqual((await inspect()).requests, []); assert.deepEqual((await inspect()).navigations, []);
   });
   for (const size of [{ width: 320, height: 740 }, { width: 390, height: 844 }, { width: 1440, height: 1100 }]) {
@@ -59,7 +66,8 @@ try {
         for (let i = 0; i < 12; i++) {
           await page.keyboard.press("Tab");
           const item = await page.evaluate(() => {
-            const el = document.activeElement, rect = el.getBoundingClientRect(), style = getComputedStyle(el);
+            const active = document.activeElement, el = active.closest("label") || active;
+            const rect = el.getBoundingClientRect(), style = getComputedStyle(el);
             return { name: el.getAttribute("aria-label") || el.textContent.trim().replace(/\s+/g, " "),
               visible: rect.width > 0 && rect.height > 0 && rect.top >= -1 && rect.bottom <= innerHeight + 1,
               outlined: style.outlineStyle !== "none" && parseFloat(style.outlineWidth) > 0 };
@@ -68,11 +76,65 @@ try {
           if (item.name === "My savings") { reached = true; break; }
         }
         assert.equal(reached, true); await screenshot(`01-checkout-${size.width}-${theme}`);
+        await month.focus(); await page.keyboard.press("ArrowDown");
+        assert.equal(await year.isChecked(), true); assert.match(await bodyText(), /€150\.00 each year/);
+        await overflow(); await screenshot(`01-yearly-${size.width}-${theme}`);
         assert.equal((await inspect()).requests.length, 0);
       });
     }
   }
   await page.setViewportSize({ width: 390, height: 844 });
+  for (const interval of ["month", "year"]) {
+    await check(`New ${interval} checkout sends one key and the chosen interval without any price fields`, async () => {
+      await reset();
+      await (interval === "month" ? month : year).check();
+      assert.deepEqual((await inspect()).requests, []);
+      await button("Start test checkout").click();
+      await page.waitForFunction(() => window.checkoutPreview.inspect().navigations.length === 1);
+      const after = await inspect();
+      assert.deepEqual(after.requests.map(row => row.method), ["GET", "POST"]);
+      assert.deepEqual(after.requests[1].body, { requestKey: after.generatedKeys[0], interval, catalogVersion: after.overview.catalogVersion });
+      assert.equal(after.overview.plan.interval, interval);
+      assert.equal(after.generatedKeys.length, 1); assert.equal(new URL(page.url()).origin, base.origin);
+    });
+  }
+  await check("A price change between the read and checkout requires a new choice at the revised amount", async () => {
+    await reset(); await year.check();
+    const before = await inspect();
+    await page.evaluate(() => window.checkoutPreview.failNext("reprice"));
+    await button("Start test checkout").click();
+    await page.getByRole("alert").waitFor();
+    assert.match(await bodyText(), /Your checkout changed/);
+    const rejected = await inspect();
+    assert.equal(rejected.navigations.length, 0);
+    assert.equal(rejected.overview.attempt, null);
+    assert.equal(rejected.requests[1].body.catalogVersion, before.overview.catalogVersion);
+    assert.notEqual(rejected.overview.catalogVersion, before.overview.catalogVersion);
+    await button("Refresh status").click(); await year.waitFor();
+    assert.equal(await month.isChecked(), false); assert.equal(await year.isChecked(), false);
+    assert.equal(await button("Start test checkout").count(), 0);
+    assert.match(await bodyText(), /€165\.00/);
+    await year.check(); assert.match(await bodyText(), /€165\.00 each year/);
+    await button("Start test checkout").click();
+    await page.waitForFunction(() => window.checkoutPreview.inspect().navigations.length === 1);
+    const after = await inspect();
+    assert.deepEqual(after.requests.map(row => row.method), ["GET", "POST", "GET", "GET", "POST"]);
+    assert.equal(after.generatedKeys.length, 2);
+    assert.deepEqual(after.requests.at(-1).body, { requestKey: after.generatedKeys[1], interval: "year", catalogVersion: rejected.overview.catalogVersion });
+  });
+  await check("Yearly checkout recovers its saved test amount and key after a lost reply", async () => {
+    await reset("yearly-lost"); await year.check(); await button("Start test checkout").click();
+    await page.getByRole("alert").waitFor();
+    await button("Refresh status").click(); await button("Continue test checkout").waitFor();
+    assert.equal(await page.getByRole("radio").count(), 0);
+    const text = await bodyText(); assert.match(text, /€150\.00/); assert.match(text, /per year/); assert.doesNotMatch(text, /€15\.00|per month/);
+    await screenshot("07-yearly-retry-mobile"); await button("Continue test checkout").click();
+    await page.waitForFunction(() => window.checkoutPreview.inspect().navigations.length === 1);
+    const after = await inspect();
+    assert.deepEqual(after.requests.filter(row => row.method === "POST").map(row => row.body),
+      Array(2).fill({ requestKey: after.generatedKeys[0], interval: "year", catalogVersion: after.overview.catalogVersion }));
+    assert.equal(after.generatedKeys.length, 1);
+  });
   await check("Return and cancel notices never create or confirm a payment", async () => {
     for (const kind of ["return", "cancel"]) {
       await reset("open", kind); await button("Continue test checkout").waitFor();
@@ -127,7 +189,7 @@ try {
   await check("Completed status comes from a read and never changes access or savings", async () => {
     await reset("open", "return"); await page.evaluate(() => window.checkoutPreview.complete()); await button("Refresh status").click();
     await page.getByRole("heading", { name: "Your test checkout completed", exact: true }).waitFor();
-    const text = await bodyText(); assert.match(text, /membership access and savings have not changed/); assert.match(text, /does not activate a paid subscription/);
+    const text = await bodyText(); assert.match(text, /Membership access is verified separately from Checkout/); assert.match(text, /does not create a live paid subscription/);
     assert.equal(await page.getByRole("button", { name: /^(Start|Continue).*checkout$/ }).count(), 0);
     assert.deepEqual((await inspect()).requests.map(row => row.method), ["GET"]); assert.equal((await inspect()).navigations.length, 0); await screenshot("03-completed-mobile");
   });

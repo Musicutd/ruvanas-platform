@@ -3,7 +3,7 @@ import test from "node:test";
 import { pilotWindowFixture } from "./fixtures/rewards-pilot-preview.mjs";
 import { randomBytes, randomUUID, createHmac } from "node:crypto";
 import { openStripeBillingDatabase } from "./fixtures/rewards-stripe-billing-database-target.mjs";
-import { stripeMembershipProviderFixture } from "./fixtures/stripe-membership-provider.mjs";
+import { annualMembershipFixture, stripeMembershipProviderFixture } from "./fixtures/stripe-membership-provider.mjs";
 import { createShopperStripeMembershipProvider } from "../lib/retail-rewards/shopper-stripe-membership-provider.mjs";
 import { createShopperStripeMembershipService } from "../lib/retail-rewards/shopper-stripe-membership-service.mjs";
 import { createShopperStripeBillingService } from "../lib/retail-rewards/shopper-stripe-billing-service.mjs";
@@ -23,14 +23,22 @@ async function bounded(promise) {
   finally { clearTimeout(timer); }
 }
 
-async function fixture(db, hooks = {}, { openCheckout = false } = {}) {
-  const suffix = tag(), p = stripeMembershipProviderFixture({ customerId: `cus_${suffix}`, subscriptionId: `sub_${suffix}`, ...hooks });
+async function fixture(db, hooks = {}, { openCheckout = false, annual = false } = {}) {
+  const suffix = tag(), p = stripeMembershipProviderFixture({ customerId: `cus_${suffix}`, subscriptionId: `sub_${suffix}`,
+    ...hooks, ...(annual ? { config: annualMembershipFixture } : {}) });
+  const catalog = annual ? {
+    accountId: p.config.accountId, productId: p.config.productId, currency: p.config.currency,
+    priceId: "price_Membership", unitAmountMinor: 1500,
+    yearly: { priceId: p.config.priceId, unitAmountMinor: p.config.unitAmountMinor }
+  } : p.config;
   Object.assign(p.env, { RUVANAS_RETAIL_REWARDS_CHECKOUT_ADMISSION_TEST_ENABLED: "true",
-    RUVANAS_REWARDS_STRIPE_TEST_ACCOUNT_ID: p.config.accountId,
-    RUVANAS_REWARDS_STRIPE_TEST_PRICE_ID: p.config.priceId,
-    RUVANAS_REWARDS_STRIPE_TEST_PRODUCT_ID: p.config.productId,
-    RUVANAS_REWARDS_STRIPE_TEST_CURRENCY: p.config.currency,
-    RUVANAS_REWARDS_STRIPE_TEST_UNIT_AMOUNT_MINOR: String(p.config.unitAmountMinor),
+    RUVANAS_REWARDS_STRIPE_TEST_ACCOUNT_ID: catalog.accountId,
+    RUVANAS_REWARDS_STRIPE_TEST_PRICE_ID: catalog.priceId,
+    RUVANAS_REWARDS_STRIPE_TEST_PRODUCT_ID: catalog.productId,
+    RUVANAS_REWARDS_STRIPE_TEST_CURRENCY: catalog.currency,
+    RUVANAS_REWARDS_STRIPE_TEST_UNIT_AMOUNT_MINOR: String(catalog.unitAmountMinor),
+    ...(annual ? { RUVANAS_REWARDS_STRIPE_TEST_YEARLY_PRICE_ID: catalog.yearly.priceId,
+      RUVANAS_REWARDS_STRIPE_TEST_YEARLY_UNIT_AMOUNT_MINOR: String(catalog.yearly.unitAmountMinor) } : {}),
     SESSION_SECRET: "Synthetic-membership-session-secret-not-hosted" });
   const now = p.clock(), before = new Date(now.getTime() - 3_600_000), after = new Date(now.getTime() + 3_600_000);
   const shopper = await db.rewardShopper.create({ data: { status: "DISABLED", createdAt: before } });
@@ -44,7 +52,8 @@ async function fixture(db, hooks = {}, { openCheckout = false } = {}) {
   assert.equal(accepted.ok, true, JSON.stringify(accepted)); assert.equal(accepted.checkoutOnly, true);
   const f = { db, p, shopper, binding, invitation, auth, email, shopperToken: accepted.rawSessionToken };
   f.provider = createShopperStripeMembershipProvider(p);
-  f.membershipService = createShopperStripeMembershipService({ db, env: p.env, config: p.config, provider: f.provider, clock: p.clock });
+  f.membershipService = createShopperStripeMembershipService({ db, env: p.env, config: catalog, clock: p.clock,
+    ...(annual ? { providerForPlan: plan => createShopperStripeMembershipProvider({ ...p, config: plan }) } : { provider: f.provider }) });
   f.checkoutAccess = client => createShopperCheckoutAccess({ db, env: p.env, shopperToken: f.shopperToken, clock: p.clock }).loadShopper(client);
   const checkoutProvider = { preflightCustomer: async () => {}, createSession: async input => ({
     sessionId: `cs_test_${suffix}`, customerId: p.customerId, subscriptionId: openCheckout ? null : p.subscriptionId,
@@ -53,9 +62,12 @@ async function fixture(db, hooks = {}, { openCheckout = false } = {}) {
     retrieveSession: async () => ({ sessionId: `cs_test_${suffix}`, customerId: p.customerId, subscriptionId: p.subscriptionId,
       expiresAt: (await db.rewardShopperStripeCheckoutAttempt.findUnique({ where: { id: f.attemptId } })).expiresAt,
       status: "complete", paymentStatus: "paid", url: null }) };
-  f.billing = createShopperStripeBillingService({ db, env: p.env, config: p.config, provider: checkoutProvider,
+  f.billing = createShopperStripeBillingService({ db, env: p.env, config: catalog,
+    ...(annual ? { providerForPlan: plan => { assert.deepEqual(plan, p.config); return checkoutProvider; } } : { provider: checkoutProvider }),
     membershipService: f.membershipService, loadShopper: f.checkoutAccess, clock: p.clock });
-  const checkout = await f.billing.createCheckout({ requestKey: randomUUID() });
+  const checkout = await f.billing.createCheckout({ requestKey: randomUUID(), ...(annual ? {
+    interval: "year", catalogVersion: (await f.billing.checkoutOverview()).catalogVersion
+  } : {}) });
   assert.equal(checkout.ok, true, JSON.stringify(checkout)); assert.equal(checkout.attempt.status, openCheckout ? "OPEN" : "COMPLETE");
   assert.equal(checkout.attempt.membershipChanged, false); f.attemptId = checkout.attempt.id;
   f.sessionId = `cs_test_${suffix}`;
@@ -127,6 +139,54 @@ test("PostgreSQL16 Stripe membership lifecycle uses verified provider evidence a
       assert.equal(signedIn.ok, true); assert.equal(signedIn.checkoutOnly, undefined);
       assert.deepEqual((await f.readEvents()).map(row => [row.effect, row.previousVersion, row.nextVersion]), [["ACTIVATED", -1, 0]]);
       assert.equal((await db.rewardShopperStripeWebhookEvent.findUnique({ where: { id: event.eventId } })).reasonCode, "MEMBERSHIP_TEST_APPLIED");
+    });
+    await t.test("annual checkout catches up an early invoice, renews over leap day and ends at the scheduled cutoff", async () => {
+      const f = await fixture(db, {}, { openCheckout: true, annual: true });
+      const overview = await f.billing.checkoutOverview();
+      assert.equal(overview.plan.interval, "year");
+      assert.equal(overview.plan.unitAmountMinor, annualMembershipFixture.unitAmountMinor);
+      const attempt = await db.rewardShopperStripeCheckoutAttempt.findUnique({ where: { id: f.attemptId } });
+      assert.equal(attempt.priceId, annualMembershipFixture.priceId);
+      const early = await queue(f);
+      assert.equal((await f.billing.processWebhook({ eventId: early.eventId })).code, "CONFLICT");
+      assert.equal(await f.readMember(), null);
+      await deliver(f, "checkout.session.completed");
+      const first = await f.readMember();
+      assert.equal(first.expiresAt - first.startsAt, 365 * 86_400_000);
+      assert.equal((await f.access()).ok, true);
+      f.p.renew();
+      const renewal = await deliver(f);
+      assert.equal((await f.billing.processWebhook({ eventId: renewal.eventId })).ok, true);
+      const current = await f.readMember();
+      assert.equal(current.id, first.id);
+      assert.equal(current.expiresAt - first.expiresAt, 366 * 86_400_000);
+      assert.equal((await f.login()).ok, true);
+      assert.equal((await f.access()).ok, true);
+      f.p.subscription.cancel_at_period_end = true;
+      f.p.subscription.cancel_at = f.p.subscription.items.data[0].current_period_end;
+      await deliver(f, "customer.subscription.updated");
+      assert.deepEqual((await f.readMember()).expiresAt, current.expiresAt);
+      assert.deepEqual((await f.readEvents()).map(row => row.effect), ["ACTIVATED", "RENEWED", "CANCEL_SCHEDULED"]);
+      assert.equal((await f.access()).ok, true);
+      f.p.setTime(current.expiresAt);
+      assert.equal((await f.login()).ok, false);
+      cancel(f); await deliver(f, "customer.subscription.deleted");
+      assert.equal((await f.readMember()).status, "DISABLED");
+      assert.equal((await f.readEvents()).at(-1).effect, "ENDED");
+    });
+    await t.test("a misrouted monthly payment cannot activate the annual checkout", async () => {
+      const f = await fixture(db, {}, { annual: true });
+      f.p.subscription.items.data[0].price.recurring.interval = "month";
+      const queued = await queue(f);
+      assert.equal((await f.billing.processWebhook({ eventId: queued.eventId })).ok, false);
+      assert.equal(await f.readMember(), null);
+      assert.equal((await db.rewardShopperStripeWebhookEvent.findUnique({ where: { id: queued.eventId } })).status, "PENDING");
+      f.p.subscription.items.data[0].price.recurring.interval = "year";
+      assert.equal((await f.billing.processWebhook({ eventId: queued.eventId })).ok, true);
+      assert.equal((await f.access()).ok, true);
+      cancel(f); await deliver(f, "customer.subscription.deleted");
+      assert.equal((await f.access()).ok, false);
+      assert.deepEqual((await f.readEvents()).map(row => row.effect), ["ACTIVATED", "ENDED"]);
     });
     await t.test("renewal uses a new verified paid invoice, preserves member identity and survives expired browser sessions", async () => {
       const f = await fixture(db), original = await activate(f), first = await f.readState();

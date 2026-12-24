@@ -101,7 +101,7 @@ export default function UnpaidShopperPreparation({ organisationId, initialSnapsh
       <button type="button" onClick={() => setInvitation(null)}>Hide code</button>
     </section>}
     {data && <>
-      {!data.configurationReady && <p role="status">Stripe sandbox preparation is not configured. Configure the test account and monthly price before preparing an applicant. Do not enter API keys here.</p>}
+      {!data.configurationReady && <p role="status">Stripe sandbox preparation is not configured. Check the test account and monthly price. For optional yearly billing, use EUR for both plans and set a separate yearly price ID and the full yearly amount in cents. Do not enter API keys here.</p>}
       <section className={styles.panel} aria-labelledby="saved-applicants-heading">
         <h2 id="saved-applicants-heading">Saved unpaid test applicants</h2>
         {!data.shoppers.length && <p>No unpaid test applicants have been prepared for this shop.</p>}
@@ -125,7 +125,7 @@ export default function UnpaidShopperPreparation({ organisationId, initialSnapsh
           <label>Shopper name<input name="displayName" minLength={2} maxLength={80} required autoComplete="off" /></label>
           <label>Separate test email<input name="email" type="email" maxLength={254} required autoComplete="off" /></label>
           <label>Unused Stripe sandbox customer ID<input name="customerId" pattern="cus_[A-Za-z0-9]+" maxLength={164} placeholder="cus_…" required autoComplete="off" /></label>
-          <p className={styles.help}>Use a new test customer in the configured sandbox. The account, price and unused customer are verified before saving.</p>
+          <p className={styles.help}>Use a new test customer in the configured sandbox. We verify the account, each configured price and the unused customer before saving.</p>
           <label className={styles.confirm}><input type="checkbox" name="confirmCreate" required />
             <span>Prepare this separate disabled applicant and its sandbox binding, without membership, credentials or payment.</span></label>
           <button type="submit">{busy ? "Preparing…" : "Prepare unpaid shopper"}</button>
