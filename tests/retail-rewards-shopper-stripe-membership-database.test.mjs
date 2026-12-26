@@ -3,10 +3,14 @@ import test from "node:test";
 import { pilotWindowFixture } from "./fixtures/rewards-pilot-preview.mjs";
 import { randomBytes, randomUUID, createHmac } from "node:crypto";
 import { openStripeBillingDatabase } from "./fixtures/rewards-stripe-billing-database-target.mjs";
+import { createStripeSavingsReceipt } from "./fixtures/rewards-stripe-savings-receipt.mjs";
 import { annualMembershipFixture, stripeMembershipProviderFixture } from "./fixtures/stripe-membership-provider.mjs";
 import { createShopperStripeMembershipProvider } from "../lib/retail-rewards/shopper-stripe-membership-provider.mjs";
 import { createShopperStripeMembershipService } from "../lib/retail-rewards/shopper-stripe-membership-service.mjs";
 import { createShopperStripeBillingService } from "../lib/retail-rewards/shopper-stripe-billing-service.mjs";
+import { createShopperSavingsService } from "../lib/retail-rewards/shopper-savings-service.mjs";
+import { createShopperStripeSavingsReader } from "../lib/retail-rewards/shopper-stripe-savings-reader.mjs";
+import { createShopperStripeTestReadClient } from "../lib/retail-rewards/shopper-stripe-test-adapter.mjs";
 import { createShopperCheckoutAccess } from "../lib/retail-rewards/shopper-checkout-admission.mjs";
 import { createShopperAuthService, hashShopperInvitationToken } from "../lib/retail-rewards/shopper-auth-service.mjs";
 import { hashShopperSessionToken, requireRewardShopperAccess } from "../lib/retail-rewards/shopper-access.mjs";
@@ -140,6 +144,48 @@ test("PostgreSQL16 Stripe membership lifecycle uses verified provider evidence a
       assert.deepEqual((await f.readEvents()).map(row => [row.effect, row.previousVersion, row.nextVersion]), [["ACTIVATED", -1, 0]]);
       assert.equal((await db.rewardShopperStripeWebhookEvent.findUnique({ where: { id: event.eventId } })).reasonCode, "MEMBERSHIP_TEST_APPLIED");
     });
+    for (const [interval, amountMinor] of [["month", 1500], ["year", 15000]]) {
+      await t.test(`dashboard reads one verified ${interval}ly fee after activation and stops at cancellation`, async () => {
+        const f = await fixture(db, {}, { annual: interval === "year" }), { p } = f;
+        const env = { ...p.env, RUVANAS_RETAIL_REWARDS_STRIPE_TEST_ENABLED: "true",
+          RUVANAS_RETAIL_REWARDS_STRIPE_HISTORY_TEST_ENABLED: "true" };
+        p.values.customer.created = p.subscription.created - 86400; // Predates the local customer binding.
+        // Serve the same synthetic customer and invoice used to establish the membership.
+        const readClient = createShopperStripeTestReadClient({ secretKey: p.apiKey, fetchImpl: async (url, init) => {
+          const { origin, pathname, searchParams } = new URL(url);
+          assert.equal(origin, "https://api.stripe.com"); assert.equal(init.method, "GET");
+          const item = { "/v1/subscriptions": p.subscription, "/v1/invoices": p.invoice, "/v1/charges": p.charge }[pathname];
+          if (!item) return p.fetchImpl(url, init);
+          assert.equal(searchParams.get("customer"), p.customerId);
+          return Response.json({ object: "list", data: [item], has_more: false });
+        } });
+        const readStripeHistory = createShopperStripeSavingsReader({ db, env, clock: p.clock, readClient });
+        const dashboard = createShopperSavingsService({ db, env, clock: p.clock, loadShopper: f.access, readStripeHistory });
+        assert.equal((await dashboard.inspect()).ok, false);
+        await activate(f);
+        await deliver(f); // A second notification for this invoice must not double the fee.
+        const user = await db.user.create({ data: { email: `owner-${tag()}@example.invalid`, passwordHash: "synthetic-no-login", role: "OWNER" } });
+        const at = p.clock();
+        await createStripeSavingsReceipt(db, { shopper: f.shopper, user, createdAt: at,
+          expiresAt: new Date(at.getTime() + 3_600_000), occurredAt: at });
+        const snapshot = await dashboard.inspect();
+        assert.equal(snapshot.paymentEvidence, "STRIPE_TEST_SUBSCRIPTION");
+        assert.deepEqual(snapshot.history, { interval, currency: "EUR", entries: [
+          { kind: "PAYMENT", amountMinor, occurredAt: new Date(p.invoice.status_transitions.paid_at * 1000).toISOString() }
+        ] });
+        assert.deepEqual(snapshot.currencies, [{ currency: "EUR", couponSavingsMinor: 2500, valuedRedemptions: 1,
+          unvaluedRedemptions: 0, subscriptionPaidMinor: amountMinor, netBenefitMinor: 2500 - amountMinor }]);
+        assert.doesNotMatch(JSON.stringify(snapshot), /cus_|sub_|in_Membership|ch_Membership|price_Membership/);
+        p.charge.customer = "cus_WrongShopper";
+        const unavailable = await dashboard.inspect();
+        assert.equal(unavailable.paymentEvidence, "UNAVAILABLE");
+        assert.equal(unavailable.currencies[0].couponSavingsMinor, 2500);
+        assert.equal(unavailable.currencies[0].netBenefitMinor, null);
+        p.charge.customer = p.customerId;
+        cancel(f); await deliver(f, "customer.subscription.deleted");
+        assert.equal((await dashboard.inspect()).ok, false);
+      });
+    }
     await t.test("annual checkout catches up an early invoice, renews over leap day and ends at the scheduled cutoff", async () => {
       const f = await fixture(db, {}, { openCheckout: true, annual: true });
       const overview = await f.billing.checkoutOverview();

@@ -55,12 +55,19 @@ export default function ShopperVoucherDashboard({ cards = [], savedIds = [], wal
   function changeView(next) { setSearch(""); setView(next); onViewChange?.(next); }
   const renderCard = card => <VividVoucherCard detailsOnly={detailsOnly} qrTestOnly={qrTestOnly} reviewOnly={reviewOnly} key={card.id} card={card} previewOnly={previewOnly} saved={saved.has(card.id)} onSave={onToggleSave && (!canSaveCard || canSaveCard(card)) ? () => saveCard(card) : undefined} onRedeem={onRedeem ? () => onRedeem(card) : undefined} />;
   const knownSavings = Number.isSafeInteger(totalSavedMinor) && totalSavedMinor >= 0;
+  const savedLabel = savingsLabel || (knownSavings ? money(totalSavedMinor, currency) : "Not available");
   return <main className={styles.page} data-theme={theme}>
     {previewOnly && <div className={styles.preview}><span>LOCAL PREVIEW</span> · Fictional vouchers · No live purchases</div>}
     <div inert={modalOpen ? "" : undefined}>
       <header className={styles.header}>
         <button type="button" className={styles.brand} onClick={resetBrowse} aria-label="Ruvanas Rewards home"><span className={styles.brandMark}><VividIcon name="sparkle" /></span><span><strong>Ruvanas<span> Rewards</span></strong><small>GOOD THINGS. BETTER VALUE.</small></span></button>
-        <div className={styles.headerActions}><button type="button" className={styles.savingsPill} aria-label="View total savings" onClick={onSavings}><span className={styles.savingsDot} /><span><small>Total saved</small><strong data-testid="total-saved">{savingsLabel || (knownSavings ? money(totalSavedMinor, currency) : "Not available")}</strong></span></button><button type="button" className={styles.themeButton} aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`} onClick={() => setTheme(theme === "dark" ? "light" : "dark")}><VividIcon name={theme === "dark" ? "sun" : "moon"} /></button></div>
+        <div className={styles.headerActions}>
+          <button type="button" className={styles.savingsPill} title="View net savings and payment history"
+            aria-label={`Total saved ${savedLabel}. View net savings and payment history`} onClick={onSavings}>
+            <span><small>Total saved</small><strong data-testid="total-saved">{savedLabel}</strong><VividIcon name="chevron" width="13" height="13" /></span>
+          </button>
+          <button type="button" className={styles.themeButton} aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`} onClick={() => setTheme(theme === "dark" ? "light" : "dark")}><VividIcon name={theme === "dark" ? "sun" : "moon"} /></button>
+        </div>
       </header>
       <div className={styles.container}>
         {reviewOnly && <p className={styles.walletNote}><strong>Review only · Redemption disabled</strong> · The cashier can check a voucher. Uses and savings stay the same.</p>}

@@ -1,6 +1,6 @@
 # Local Stripe history rehearsal
 
-This module is not connected to a route, webhook, runtime or encoder. It does not create Checkout sessions, write to Stripe, enable Rewards, or change registration. `RUVANAS_RETAIL_REWARDS_STRIPE_HISTORY_TEST_ENABLED` is independently off unless explicitly set to `true`, and all parent shopper/payment/Stripe-test flags must also be enabled in the isolated test process.
+The isolated rehearsal remains separate from the website. The [shopper savings page](rewards-shopper-stripe-savings.md) now reuses the bounded read checks for a distinct, read-only test statement. It cannot issue reconciliation evidence. `RUVANAS_RETAIL_REWARDS_STRIPE_HISTORY_TEST_ENABLED` defaults off and requires the parent shopper, payment and Stripe test policies.
 
 ## Two different results
 

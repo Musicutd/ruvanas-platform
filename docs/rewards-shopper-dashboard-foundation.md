@@ -18,7 +18,7 @@ The service reads only the authenticated shopper's redemption receipts. It valid
 
 The snapshot reports all-time recorded savings as of its cut-off. Reversals effective by that cut-off are removed. Currencies are separate. A redemption without a recorded money value is counted separately; its value is never invented. Reads are bounded to 10,000 receipt rows. Exceeding that bound fails the snapshot rather than showing a partial all-time total. Authentication, feature flags and clock progression are rechecked after data collection. The snapshot describes recorded state, not a guarantee against later corrections.
 
-**Subscription payments are not integrated in this milestone.** Runtime responses explicitly set payment evidence to `UNAVAILABLE`, and subscription paid/net benefit to `null`. They do not assume that internal shopper membership is paid, borrow Client Admin billing records or treat a missing payment history as zero.
+This original milestone covered coupon totals. The [shopper payment history integration](rewards-shopper-stripe-savings.md) adds a separate statement for verified Stripe test subscriptions. Missing payment evidence still gives `UNAVAILABLE` and leaves paid and net benefit totals at `null`.
 
 The pure internal projection contract supports future verified, complete shopper-membership payment history. It validates settled payment/refund references, currency, chronology, duplicate events, refunded amounts, safe integer arithmetic and all-time coverage through the snapshot time. A marker is not proof of payment: a future trusted payment adapter must establish that provenance. No HTTP write endpoint, provider integration, shopper charge, price or database payment ledger is added here.
 
