@@ -10,6 +10,7 @@ import { createShopperStripeImportService } from "../lib/retail-rewards/shopper-
 import { paymentHistoryDigest } from "../lib/retail-rewards/shopper-payment-ledger-contracts.mjs";
 import { fixture as stripeFixture, BINDING } from "./fixtures/rewards-stripe-test-fixture.mjs";
 import { openStripeDatabase } from "./fixtures/rewards-stripe-database-target.mjs";
+import { createStripeSavingsReceipt } from "./fixtures/rewards-stripe-savings-receipt.mjs";
 
 const requested = process.env.RUVANAS_REWARDS_SHOPPER_PAYMENTS_LOCAL_TEST !== undefined || process.env.RUVANAS_REWARDS_CI_TEST !== undefined;
 const NOW = new Date("2026-11-29T12:00:00.000Z"), HISTORY = "2026-01-01T00:00:00.000Z";
@@ -44,24 +45,8 @@ async function reconcile(f, events) {
     sourceEventCount: events.length, sourceDigest: paymentHistoryDigest(events) } });
   assert.equal(result.ok, true, JSON.stringify(result));
 }
-async function receipt(db, f, at = "2026-11-29T11:20:00.000Z", discount = 2500) {
-  const org = await db.organisation.create({ data: { name: "Synthetic Stripe test shop", slug: `stripe-${randomUUID()}` } });
-  const location = await db.location.create({ data: { organisationId: org.id, name: "Synthetic location", slug: "fixture", status: "ACTIVE" } });
-  const program = await db.rewardProgram.create({ data: { organisationId: org.id, status: "DISABLED" } });
-  const terms = { schemaVersion: 1, title: "Synthetic payment savings coupon", description: "Owned local integration only",
-    category: "HOME", type: "PERCENT_OFF", percentBps: 2500, amountMinor: null, buyQuantity: null, getQuantity: null,
-    currency: "EUR", minimumSpendMinor: 0, exclusions: "None", legalTerms: "Synthetic; no voucher value", combinable: false,
-    startsAt: BEFORE.toISOString(), endsAt: END.toISOString(), timezone: "Europe/Malta", locationIds: [location.id],
-    usage: "REUSABLE", totalLimit: 20, perShopperLimit: 2, perShopperDailyLimit: 2, pausedClaimsPolicy: "HONOUR_ISSUED" };
-  const offer = await db.rewardOffer.create({ data: { organisationId: org.id, programId: program.id, draft: terms, createdByUserId: f.user.id, updatedByUserId: f.user.id } });
-  await db.rewardOfferRevision.create({ data: { organisationId: org.id, offerId: offer.id, revision: 1, terms, actorUserId: f.user.id } });
-  await db.rewardOfferUsagePolicy.create({ data: { offerId: offer.id, organisationId: org.id, timezone: "Europe/Malta" } });
-  const claim = await db.rewardClaim.create({ data: { organisationId: org.id, offerId: offer.id, revision: 1, shopperId: f.shopper.id,
-    shopperAuthVersion: 1, locationId: location.id, publicShopName: "Synthetic", publicShopSlug: "synthetic", createdAt: BEFORE, expiresAt: END } });
-  return db.rewardRedemption.create({ data: { organisationId: org.id, offerId: offer.id, shopperId: f.shopper.id,
-    locationId: location.id, claimId: claim.id, actorUserId: f.user.id, actorOrganisationMemberId: "synthetic-actor",
-    idempotencyKeyHash: randomBytes(32).toString("hex"), requestHash: randomBytes(32).toString("hex"),
-    eligibleSpendMinor: 10000, currency: "EUR", discountMinor: discount, occurredAt: new Date(at) } });
+function receipt(db, { user, shopper }, at = "2026-11-29T11:20:00.000Z", discountMinor = 2500) {
+  return createStripeSavingsReceipt(db, { user, shopper, createdAt: BEFORE, expiresAt: END, occurredAt: new Date(at), discountMinor });
 }
 const bridge = (db, f, coverage) => createShopperPaymentSavingsService({ db, env: f.env,
   loadShopper: f.access.loadShopper, loadVerifiedCoverage: coverage, clock: () => NOW });

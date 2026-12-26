@@ -17,9 +17,9 @@ function compile(file) { return babel.transformSync(readFileSync(new URL(`../app
   filename: file, babelrc: false, configFile: false, envName: "test", presets: [require.resolve("next/babel")]
 }).code; }
 const chromeCode = compile("ShopperChrome.js"), componentCode = compile("ShopperSavingsClient.js");
-function evaluate(code, mocks, env = {}) {
+function evaluate(code, mocks, env = {}, browser = {}) {
   const module = { exports: {} };
-  vm.runInNewContext(code, { module, exports: module.exports, Intl, AbortController, setTimeout, clearTimeout, process: { env },
+  vm.runInNewContext(code, { ...browser, module, exports: module.exports, Intl, AbortController, setTimeout, clearTimeout, process: { env },
     require(name) { if (Object.hasOwn(mocks, name)) return mocks[name];
       if (name.startsWith("react/jsx-")) return require(name);
       if (name.startsWith("@babel/runtime/")) return require(`next/dist/compiled/${name}`);
@@ -36,10 +36,19 @@ function fixture(mode = "positive") {
   const preview = createShopperMobilePreview({ clock: () => new Date(NOW), delayMs: 0 });
   preview.state.savingsMode = mode; return preview.initialSavings();
 }
+function stripeFixture(interval = "month") {
+  const amountMinor = interval === "month" ? 1500 : 15000;
+  const initial = fixture();
+  const payment = { kind: "PAYMENT", amountMinor, occurredAt: "2026-10-20T13:15:00.000Z" };
+  return { ...initial, paymentEvidence: "STRIPE_TEST_SUBSCRIPTION",
+    history: { currency: "EUR", interval, entries: [payment] },
+    currencies: [{ ...initial.currencies[0], subscriptionPaidMinor: amountMinor, netBenefitMinor: 2500 - amountMinor }]
+  };
+}
 function children(tree) { return tree && typeof tree.type === "function" ? tree.type(tree.props) : tree?.props?.children; }
 function nodes(tree) { return Array.isArray(tree) ? tree.flatMap(nodes) : tree && typeof tree === "object" && tree.props ? [tree, ...nodes(children(tree))] : []; }
 function text(tree) { return Array.isArray(tree) ? tree.map(text).join("") : tree && typeof tree === "object" ? text(children(tree)) : typeof tree === "string" || typeof tree === "number" ? String(tree) : ""; }
-function mount({ initialData = fixture(), handler, ...extra } = {}) {
+function mount({ initialData = fixture(), handler, browser, ...extra } = {}) {
   const cells = [], effects = [], requests = []; let cursor = 0, tree, unmounted = false, afterUnmount = 0;
   const hooks = { ...React,
     useState(initial) { const i = cursor++; if (!(i in cells)) cells[i] = typeof initial === "function" ? initial() : initial;
@@ -47,7 +56,7 @@ function mount({ initialData = fixture(), handler, ...extra } = {}) {
     useRef(value) { const i = cursor++; if (!(i in cells)) cells[i] = { current: value }; return cells[i]; },
     useEffect(fn, deps) { const i = cursor++, old = cells[i]; if (!old || deps.some((v, n) => !Object.is(v, old.deps[n]))) effects.push(() => { old?.cleanup?.(); cells[i] = { deps, cleanup: fn() }; }); }
   };
-  const Component = evaluate(componentCode, { ...mocks, react: hooks }).default;
+  const Component = evaluate(componentCode, { ...mocks, react: hooks }, {}, browser).default;
   const props = { initialData, ...extra, transport: async (path, options) => { requests.push({ path, ...options }); return handler ? handler(requests.at(-1), requests) : Response.json(fixture()); } };
   const render = () => { cursor = 0; tree = Component(props); while (effects.length) effects.shift()(); return tree; };
   const button = () => nodes(tree).find(n => n.type === "button" && /^(Refresh savings|Checking…)$/.test(text(n)));
@@ -62,6 +71,135 @@ test("savings renders the requested example and separate shopper navigation with
   assert.equal(h.requests.length, 0);
   assert.deepEqual(nodes(h.tree).filter(n => n.props["aria-current"] === "page").map(text), ["My savings"]);
   assert.equal(nodes(h.tree).filter(n => n.type === "form" || n.type === "input").length, 0);
+});
+
+test("monthly Stripe history shows each settled fee and refund in Malta time, with the verified net benefit", () => {
+  const initialData = stripeFixture();
+  initialData.history.entries.unshift(
+    { kind: "REFUND", amountMinor: 500, occurredAt: "2026-11-21T11:10:00.000Z" },
+    { kind: "PAYMENT", amountMinor: 1500, occurredAt: "2026-11-20T13:15:00.000Z" }
+  );
+  Object.assign(initialData.currencies[0], { subscriptionPaidMinor: 2500, netBenefitMinor: 0 });
+  const h = mount({ initialData }), content = text(h.tree);
+  assert.match(content, /Stripe test mode.*No real money moved/);
+  assert.match(content, /Monthly membership · EUR/);
+  assert.match(content, /Subscription paid€25\.00Payments after refunds/);
+  assert.match(content, /Your net benefit€0\.00.*have covered your subscription/);
+  const entries = nodes(h.tree).filter(n => n.type === "li" && n.props["data-kind"]);
+  assert.deepEqual(entries.map(row => nodes(row).find(n => n.type === "time").props.dateTime),
+    initialData.history.entries.map(item => item.occurredAt));
+  assert.match(text(entries[0]), /Refund21 Nov 2026.*12:10−€5\.00/);
+  assert.match(text(entries[1]), /Payment20 Nov 2026.*14:15€15\.00/);
+  assert.match(text(entries[2]), /Payment20 Oct 2026.*15:15€15\.00/);
+  assert.equal(h.requests.length, 0);
+});
+
+test("yearly membership appears in the savings currency only, with no implied benefit for another currency", () => {
+  const initialData = stripeFixture("year");
+  initialData.currencies.push({ ...initialData.currencies[0], currency: "USD", subscriptionPaidMinor: null, netBenefitMinor: null });
+  const h = mount({ initialData });
+  assert.match(text(h.tree), /Yearly membership · EUR/);
+  const currencyText = currency => text(nodes(h.tree).find(n => n.props["aria-label"] === `${currency} savings`));
+  assert.match(currencyText("EUR"), /Your net benefit−€125\.00.*Coupon savings€25\.00.*Subscription paid€150\.00/);
+  assert.match(currencyText("USD"), /Your net benefitNot available yet.*Only savings in EUR.*Billed in EUR/);
+  assert.doesNotMatch(currencyText("USD"), /€150|Subscription paid\$/);
+  assert.equal(nodes(h.tree).filter(n => n.props.id === "payment-history").length, 1);
+});
+
+test("refresh includes the full membership history, then clears it on a denial or missing evidence", async () => {
+  const initialData = stripeFixture();
+  const extended = stripeFixture();
+  extended.history.entries = Array.from({ length: 7 }, (_, index) => ({
+    ...initialData.history.entries[0], occurredAt: new Date(Date.UTC(2026, 9 - index, 20, 13, 15)).toISOString()
+  }));
+  Object.assign(extended.currencies[0], { subscriptionPaidMinor: 10500, netBenefitMinor: -8000 });
+  const responses = [Response.json(extended), new Response(null, { status: 401 }), Response.json(fixture("unavailable"))];
+  const h = mount({ initialData, handler: () => responses.shift() });
+  assert.match(text(h.tree), /Your net benefit\+€10\.00/);
+  await h.refresh();
+  assert.match(text(h.tree), /Subscription paid€105\.00/);
+  assert.match(text(h.tree), /Earlier transactions \(2\)/);
+  assert.equal(nodes(h.tree).filter(n => n.props["data-kind"] === "PAYMENT").length, 7);
+  const pending = h.button().props.onClick(); h.render();
+  assert.doesNotMatch(text(h.tree), /Stripe test mode|Payment history|€15|€105/);
+  await pending; h.render();
+  assert.match(text(h.tree), /Sign in with your shopper account/);
+  assert.doesNotMatch(text(h.tree), /Payment history|€15|€105/);
+  await h.refresh();
+  assert.match(text(h.tree), /Subscription paidNot available/);
+  assert.doesNotMatch(text(h.tree), /Payment history|Stripe test mode|€15|€105/);
+});
+
+function browserLifecycle(hidden = false) {
+  const document = Object.assign(new EventTarget(), { hidden }), window = new EventTarget();
+  return {
+    browser: { document, window },
+    visibility(next) { document.hidden = next; document.dispatchEvent(new Event("visibilitychange")); },
+    leave() { window.dispatchEvent(new Event("pagehide")); },
+    show(persisted) { window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted })); }
+  };
+}
+
+test("a hidden statement stays private on return until the shopper explicitly refreshes", async () => {
+  const tab = browserLifecycle();
+  const h = mount({ browser: tab.browser, initialData: stripeFixture(), handler: () => Response.json(stripeFixture("year")) });
+  tab.show(false); h.render();
+  assert.match(text(h.tree), /Monthly membership/);
+  tab.visibility(true); h.render();
+  assert.doesNotMatch(text(h.tree), /€|Payment history|Monthly membership/);
+  await h.refresh();
+  h.props.initialData = stripeFixture(); h.render(); h.render();
+  tab.visibility(false); h.render();
+  assert.match(text(h.tree), /payment history are hidden.*Refresh savings/);
+  assert.doesNotMatch(text(h.tree), /€|Monthly membership/);
+  assert.equal(h.requests.length, 0);
+  await h.refresh();
+  assert.equal(h.requests.length, 1);
+  assert.match(text(h.tree), /Yearly membership/);
+  h.unmount(); tab.visibility(true); tab.leave(); tab.show(true);
+  assert.equal(h.afterUnmount, 0);
+});
+
+test("pagehide and Back discard a pending private read even if its late response ignores abort", async () => {
+  const tab = browserLifecycle();
+  let release;
+  const h = mount({ browser: tab.browser, initialData: stripeFixture(), handler: (_, calls) =>
+    calls.length === 1 ? new Promise(resolve => { release = resolve; }) : new Response(null, { status: 401 }) });
+  const pending = h.button().props.onClick(); h.render();
+  tab.leave(); h.render();
+  assert.equal(h.requests[0].signal.aborted, true);
+  assert.equal(h.button().props.disabled, false);
+  tab.show(true); h.render();
+  release(Response.json(stripeFixture("year"))); await pending; h.render();
+  assert.equal(h.requests.length, 1);
+  assert.match(text(h.tree), /payment history are hidden/);
+  assert.doesNotMatch(text(h.tree), /€|Yearly membership/);
+  await h.refresh();
+  assert.match(text(h.tree), /Sign in with your shopper account/);
+  assert.doesNotMatch(text(h.tree), /€|Stripe test mode/);
+});
+
+test("a hidden initial load or restored document alone never reuses a saved statement", () => {
+  for (const hidden of [true, false]) {
+    const tab = browserLifecycle(hidden);
+    const h = mount({ browser: tab.browser, initialData: stripeFixture() });
+    if (hidden) tab.visibility(false);
+    else tab.show(true);
+    h.render();
+    assert.match(text(h.tree), /payment history are hidden/);
+    assert.doesNotMatch(text(h.tree), /€|Stripe test mode/);
+    assert.equal(h.requests.length, 0);
+  }
+});
+
+test("the savings screen refuses private or inconsistent payment history", () => {
+  for (const change of [{ paymentId: "PRIVATE_ID" }, { amountMinor: 9999 }]) {
+    const initialData = stripeFixture();
+    Object.assign(initialData.history.entries[0], change);
+    const content = text(mount({ initialData }).tree);
+    assert.match(content, /couldn’t verify your savings/);
+    assert.doesNotMatch(content, /PRIVATE_ID|Payment history|€15|€25/);
+  }
 });
 
 test("savings has no issued-voucher link when checkout is off or unspecified", () => {
