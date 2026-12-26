@@ -290,7 +290,7 @@ test("a confirmed shop change survives a failed list refresh and requires a fres
   assert.deepEqual(requests, ["POST", "GET", "GET", "GET"]);
 });
 
-test("active free shops pin cashier, disabled shopper and renewal links to their own workspace", () => {
+test("active independent shops pin cashier, Stripe sandbox and manual shopper links to their own workspace", () => {
   const shops = [merchant("org-one"), merchant("other-shop")];
   const rows = merchantList(...shops).match(/<li\b[^>]*>[\s\S]*?<\/li>/g);
   assert.equal(rows.length, 2);
@@ -300,7 +300,9 @@ test("active free shops pin cashier, disabled shopper and renewal links to their
     assert.match(row, /Manage staff access/);
     assert.match(row, /\/rewards\/pilot-sign-in/);
     assert.match(row, /terms and an expiry date/);
-    for (const path of ["retail-rewards/preparation/cashier", "shoppers/new", "retail-rewards/merchants/shopper-renewal"])
+    assert.match(row, /Prepare an unpaid shopper for the Stripe sandbox/);
+    assert.match(row, /Manual test shopper/);
+    for (const path of ["retail-rewards/preparation/cashier", "retail-rewards/preparation/unpaid-shopper", "shoppers/new", "retail-rewards/merchants/shopper-renewal"])
       assert.ok(row.includes(`href="/admin/${path}?organisationId=${shop.organisationId}"`));
     assert.ok(!row.includes(shops[1 - index].organisationId));
     assert.doesNotMatch(row, /href="\/admin\/retail-rewards\/pilot/);
@@ -321,7 +323,9 @@ test("pending, suspended, closed and non-allowlisted shops have no private setup
   }
   const shopperOnly = merchantList(merchant("existing-shop", { onboarding: { ...unavailable, prepareShopper: true } }));
   assert.match(shopperOnly, /shoppers\/new\?organisationId=existing-shop/);
-  assert.doesNotMatch(shopperOnly, /preparation\/cashier/);
+  assert.doesNotMatch(shopperOnly, /preparation\/(cashier|unpaid-shopper)/);
+  const cashierOnly = merchantList(merchant("shop", { onboarding: { ...unavailable, prepareCashier: true } }));
+  assert.doesNotMatch(cashierOnly, /unpaid-shopper|Stripe sandbox/);
 });
 
 test("publication review needs discovery consent and pilot access, independently of closed-site setup", () => {
@@ -332,7 +336,7 @@ test("publication review needs discovery consent and pilot access, independently
   const after = merchantList(merchant("shop", { onboarding, networkOptIn: true }));
   assert.match(after, /href="\/admin\/retail-rewards\/pilot\?organisationId=shop"/);
   assert.match(after, /shop profile and each published offer/);
-  assert.doesNotMatch(after, /preparation\/cashier|shoppers\/new|shopper-renewal/);
+  assert.doesNotMatch(after, /preparation\/(cashier|unpaid-shopper)|shoppers\/new|shopper-renewal/);
 });
 
 test("pilot review carries through only the requested approved workspace, even with identical names", async () => {

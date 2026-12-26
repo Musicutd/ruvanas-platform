@@ -19,7 +19,10 @@ function ShopSetupSteps({ shop }) {
       {steps?.reviewPilot && shop.networkOptIn
         ? <a href={`/admin/retail-rewards/pilot?organisationId=${id}`}>Review this shop profile and each published offer</a>
         : "A Super Admin must review the shop profile and each published offer before shoppers can find them."}</p>
-    {steps?.prepareShopper && <details><summary>Optional test shopper</summary>
+    {steps?.prepareShopper === true && steps.prepareCashier === true && <p><strong>Shopper subscriptions</strong>
+      <a href={`/admin/retail-rewards/preparation/unpaid-shopper?organisationId=${id}`}>Prepare an unpaid shopper for the Stripe sandbox</a>.{" "}
+      Use a new shopper email and a separate sandbox customer for each plan you test. The shop stays free.</p>}
+    {steps?.prepareShopper && <details><summary>Manual test shopper</summary>
       <p>Use a separate shopper identity for the private test. Preparing an account leaves it disabled.</p>
       <div className={styles.row}><a href={`/admin/shoppers/new?organisationId=${id}`}>Prepare disabled shopper</a>
         <a href={`/admin/retail-rewards/merchants/shopper-renewal?organisationId=${id}`}>Review existing shopper renewal</a></div>
