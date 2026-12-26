@@ -61,6 +61,37 @@ test("unpaid form presents disabled preparation, never password/API key inputs o
   assert.match(text(h.tree), /yearly billing.*EUR.*price ID.*amount/);
   assert.doesNotMatch(html, /yearly billing/);
 });
+test("an accepted shopper using one initial keeps the independent shop's applicant list readable", () => {
+  const accepted = { ...row, displayName: "J", status: "ACTIVE", invitationStatus: "ACCEPTED",
+    invitationExpiresAt: "2026-12-03T10:30:00.000Z" };
+  const snapshot = { ...inspection(), freeMerchant: true, shoppers: [accepted] };
+  assert.deepEqual(ui.safeUnpaidShopperInspection(snapshot, "org-test"), snapshot);
+  assert.match(text(mount({ snapshot }).tree), /unpaid@example\.invalid/);
+  for (const displayName of ["", " ", "J\0", "J".repeat(81)]) {
+    assert.equal(ui.safeUnpaidShopperInspection({ ...snapshot, shoppers: [{ ...accepted, displayName }] }, "org-test"), null);
+  }
+  assert.equal(ui.safeUnpaidShopperPrepared({ ...prepared, shopper: { ...prepared.shopper, displayName: "J" } },
+    { ...values, organisationId: "org-test", displayName: "J" }), null);
+});
+test("independent shops can prepare their first Stripe shopper and return to free shops without a radio trial", async () => {
+  const snapshot = { ...inspection(), freeMerchant: true };
+  const h = mount({ snapshot });
+  const links = tree => nodes(tree).filter(n => n.type === "a").map(n => n.props.href);
+  assert.deepEqual(links(h.tree), ["/admin/retail-rewards/merchants", "/admin/retail-rewards/preparation/unpaid-shopper?organisationId=org-test"]);
+  assert.match(text(h.tree), /shop stays free.*No Retail Radio trial is required/);
+  assert.match(text(h.tree), /No unpaid test applicants/);
+  await h.submit();
+  assert.equal(h.calls.length, 1);
+  assert.deepEqual(JSON.parse(h.calls[0].body), { operation: "prepare", organisationId: "org-test", email: values.email,
+    displayName: values.displayName, customerId: values.customerId, confirmCreate: true });
+  assert.match(text(h.tree), /disabled · invitation none/);
+  assert.match(text(h.tree), /No membership/);
+  assert.equal(links(h.tree)[0], "/admin/retail-rewards/merchants");
+  assert.equal(links(mount().tree)[0], "/admin/retail-rewards/preparation?organisationId=org-test");
+  assert.equal(ui.safeUnpaidShopperInspection(snapshot, "another-shop"), null);
+  for (const freeMerchant of ["true", false, 1, null])
+    assert.equal(ui.safeUnpaidShopperInspection({ ...snapshot, freeMerchant }, "org-test"), null);
+});
 test("unpaid form sends pinned target and preserves disabled saved status without granting access", async () => {
   const h = mount(); await h.submit({ ...values, email: " UNPAID@example.invalid ", displayName: ` ${values.displayName} ` });
   assert.equal(h.calls.length, 1); const req = h.calls[0]; assert.equal(req.credentials, "same-origin"); assert.equal(req.redirect, "error");
@@ -165,7 +196,9 @@ test("unpaid unmount aborts without late state changes and changed target cannot
 test("unpaid page validates a single target and guards private page props", async () => {
   let calls = 0; const mod = evaluate(pageCode, { "@/lib/retail-rewards/unpaid-shopper-preparation-server": { loadUnpaidShopperPreparationPage: async () => { calls++; return inspection(); } }, "./UnpaidShopperPreparation": { __esModule: true, default: () => null } });
   for (const query of [{}, { organisationId: ["org-test", "foreign"] }, { organisationId: "../foreign" }, { organisationId: "org-test", token: "private" }]) {
-    assert.match(text(await mod.default({ searchParams: query })), /Choose the prepared test shop/); }
+    const invalid = await mod.default({ searchParams: query });
+    assert.match(text(invalid), /Choose the prepared test shop/);
+    assert.ok(nodes(invalid).some(n => n.props.href === "/admin/retail-rewards/merchants")); }
   assert.equal(calls, 0); const tree = await mod.default({ searchParams: Promise.resolve({ organisationId: "org-test" }) });
   assert.equal(calls, 1); assert.equal(tree.props.organisationId, "org-test"); assert.equal(mod.metadata.referrer, "no-referrer"); assert.equal(mod.metadata.robots.index, false);
 });

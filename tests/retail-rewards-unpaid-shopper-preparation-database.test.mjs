@@ -176,17 +176,19 @@ function stripeEnv(env) {
     RUVANAS_REWARDS_STRIPE_TEST_CURRENCY: CONFIG.currency,
     RUVANAS_REWARDS_STRIPE_TEST_UNIT_AMOUNT_MINOR: String(CONFIG.unitAmountMinor) };
 }
-function stripeFetch(calls = []) {
+function stripeFetch(calls = [], yearly) {
   return async (input, options) => {
     const url = new URL(input); assert.equal(url.origin, "https://api.stripe.com");
     assert.equal(options.method, "GET"); assert.equal(options.redirect, "manual"); calls.push(url.pathname);
     let body;
     if (url.pathname === "/v1/account") body = { object: "account", id: CONFIG.accountId };
-    else if (url.pathname === `/v1/prices/${CONFIG.priceId}`) body = { object: "price", id: CONFIG.priceId,
-      product: CONFIG.productId, livemode: false, active: true, currency: "eur", unit_amount: 1500,
-      currency_options: null,
-      type: "recurring", billing_scheme: "per_unit", tax_behavior: "unspecified",
-      recurring: { interval: "month", interval_count: 1, usage_type: "licensed" } };
+    else if (url.pathname === `/v1/prices/${CONFIG.priceId}` || (yearly && url.pathname === `/v1/prices/${yearly.priceId}`)) {
+      const price = url.pathname === `/v1/prices/${CONFIG.priceId}` ? CONFIG : yearly;
+      body = { object: "price", id: price.priceId, product: CONFIG.productId, livemode: false, active: true,
+        currency: "eur", unit_amount: price.unitAmountMinor, currency_options: null,
+        type: "recurring", billing_scheme: "per_unit", tax_behavior: "unspecified",
+        recurring: { interval: price === CONFIG ? "month" : "year", interval_count: 1, usage_type: "licensed" } };
+    }
     else if (url.pathname === `/v1/products/${CONFIG.productId}`) body = { object: "product", id: CONFIG.productId, active: true, livemode: false };
     else if (/^\/v1\/customers\/cus_[A-Za-z0-9]+\/cash_balance$/.test(url.pathname)) body = {
       object: "cash_balance", customer: url.pathname.split("/")[3], livemode: false, available: null };
@@ -203,7 +205,7 @@ async function api(db, f, overrides = {}) {
   const { createUnpaidShopperStripePreparationProvider } = await import("../lib/retail-rewards/unpaid-shopper-stripe-preparation-provider.mjs");
   const env = overrides.env || f.env, config = Object.hasOwn(overrides, "config") ? overrides.config : CONFIG;
   const clock = overrides.clock || (() => NOW);
-  const provider = createUnpaidShopperStripePreparationProvider({ env, config, clock, fetchImpl: stripeFetch(f.providerCalls) });
+  const provider = createUnpaidShopperStripePreparationProvider({ env, config, clock, fetchImpl: stripeFetch(f.providerCalls, config?.yearly) });
   return createUnpaidShopperPreparationService({ db, loadSession: f.loadSession, env, config, provider, clock, ...overrides });
 }
 async function noChange(db, action, code) {
@@ -230,6 +232,16 @@ async function assertUnpaid(db, shopperId) {
   assert.equal(shopper.status, "DISABLED"); assert.equal(shopper.authVersion, 1);
   for (const key of ["membership", "credential", "billingBinding"]) assert.equal(shopper[key], null);
   for (const key of ["sessions", "claims", "savedVouchers"]) assert.deepEqual(shopper[key], []);
+}
+
+// Only this injected synthetic environment can accept an invitation. The
+// database runner, setup service and external webhook remain closed.
+function checkoutWindow(env, organisationId) {
+  return { ...pilotWindowFixture(), ...env, RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true",
+    RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_PAYMENT_LEDGER_ENABLED: "true",
+    RUVANAS_RETAIL_REWARDS_STRIPE_BILLING_TEST_ENABLED: "true", RUVANAS_RETAIL_REWARDS_CHECKOUT_ADMISSION_TEST_ENABLED: "true",
+    RUVANAS_RETAIL_REWARDS_PILOT_ADMIN_ENABLED: "true", RUVANAS_RETAIL_REWARDS_PILOT_PREVIEW_ENABLED: "true",
+    RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS: JSON.stringify([organisationId]) };
 }
 
 test("PostgreSQL16 unpaid shopper preparation is isolated, atomic and inert with Rewards closed", {
@@ -350,12 +362,7 @@ test("PostgreSQL16 unpaid shopper preparation is isolated, atomic and inert with
       await noChange(db, () => createShopperAuthService({ db, env: f.env, clock: () => NOW }).acceptInvite({ token: invite.invitationToken, password: PASSWORD }), "FEATURE_DISABLED");
     });
     await t.test("only an explicitly enabled synthetic rehearsal admits the new shopper to Checkout, never coupons", async () => {
-      // Injected fixture object only: the process and hosted settings stay off.
-      const enabled = { ...pilotWindowFixture(), ...f.env, RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true",
-        RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_PAYMENT_LEDGER_ENABLED: "true",
-        RUVANAS_RETAIL_REWARDS_STRIPE_BILLING_TEST_ENABLED: "true", RUVANAS_RETAIL_REWARDS_CHECKOUT_ADMISSION_TEST_ENABLED: "true",
-        RUVANAS_RETAIL_REWARDS_PILOT_ADMIN_ENABLED: "true", RUVANAS_RETAIL_REWARDS_PILOT_PREVIEW_ENABLED: "true",
-        RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS: JSON.stringify([first.organisationId]) };
+      const enabled = checkoutWindow(f.env, first.organisationId);
       const { createShopperAuthService } = await import("../lib/retail-rewards/shopper-auth-service.mjs");
       const { createShopperCheckoutAccess } = await import("../lib/retail-rewards/shopper-checkout-admission.mjs");
       const { requireRewardShopperAccess } = await import("../lib/retail-rewards/shopper-access.mjs");
@@ -368,6 +375,108 @@ test("PostgreSQL16 unpaid shopper preparation is isolated, atomic and inert with
       assert.equal((await createShopperCheckoutAccess({ db, env: { ...enabled,
         RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS: JSON.stringify([second.organisationId]) }, shopperToken: accepted.rawSessionToken, clock: () => NOW }).loadShopper()).ok, false);
       await noChange(db, () => service.issueInvitation({ organisationId: first.organisationId, shopperId: prepared.shopper.id, confirmIssue: true }), "INVITATION_UNAVAILABLE");
+      assert.equal(process.env.RUVANAS_RETAIL_REWARDS_ENABLED, "false");
+    });
+    await t.test("an independent free shop can prepare its first two unpaid applicants without a Retail trial", async () => {
+      const { createFreeMerchantSetupService } = await import("../lib/retail-rewards/free-merchant-setup-service.mjs");
+      const setup = createFreeMerchantSetupService({ db, env: f.env, loadSession: f.loadSession, clock: () => NOW, hashPassword: async () => HASH });
+      const created = await setup.run({ operation: "create", name: `Independent free shop ${f.prefix}`, ownerName: "Independent owner",
+        ownerEmail: `${f.prefix}-independent-owner@example.invalid`, password: PASSWORD, confirmCreate: true,
+        locationName: "Independent shop", timezone: "Europe/Malta", city: "Hamrun", countryCode: "MT" });
+      assert.equal(created.ok, true, created.code);
+      const { organisationId } = created.merchant, where = { organisationId };
+      const transition = async (expectedVersion, status) => {
+        const result = await setup.run({ operation: "transition", organisationId, expectedVersion, status, confirm: true });
+        assert.equal(result.ok, true, result.code);
+        assert.equal(result.merchant.status, status);
+      };
+      const config = { ...CONFIG, yearly: { priceId: "price_UnpaidAnnual", unitAmountMinor: 15000 } };
+      const env = { ...f.env, RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS: JSON.stringify([organisationId]),
+        RUVANAS_REWARDS_STRIPE_TEST_YEARLY_PRICE_ID: config.yearly.priceId,
+        RUVANAS_REWARDS_STRIPE_TEST_YEARLY_UNIT_AMOUNT_MINOR: "15000",
+        RUVANAS_PUBLIC_REGISTRATION_ENABLED: "false", RUVANAS_RETAIL_REWARDS_STRIPE_WEBHOOK_ENABLED: "false" };
+      const free = await api(db, f, { env, config });
+      const monthly = input("free-monthly", where), yearly = input("free-yearly", where);
+      const initialCalls = f.providerCalls.length;
+      await noChange(db, () => free.prepare(monthly), "PREPARATION_UNAVAILABLE");
+      await transition(1, "ACTIVE");
+      await noChange(db, () => service.prepare(monthly), "PREPARATION_UNAVAILABLE"); // outside the private list
+      assert.equal(f.providerCalls.length, initialCalls);
+      assert.equal(await db.subscription.count({ where }), 0);
+      assert.equal(await db.rewardEntitlementGrant.count({ where }), 0);
+      assert.equal(await db.rewardShopperSetup.count({ where }), 0);
+      const empty = await free.inspect(where);
+      assert.equal(empty.ok, true, empty.code); assert.equal(empty.configurationReady, true);
+      assert.equal(empty.freeMerchant, true); assert.equal(empty.rewardsEnabled, false);
+      assert.deepEqual(empty.shoppers, []);
+      const before = await snapshot(db), issued = [], bindingIds = [], invitationIds = [], auditIds = [];
+      for (const applicant of [monthly, yearly]) {
+        const saved = await free.prepare(applicant);
+        assert.equal(saved.ok, true, saved.code);
+        assert.equal(saved.binding.customerId, applicant.customerId);
+        const shopperId = saved.shopper.id;
+        await assertUnpaid(db, shopperId);
+        const issuedInvite = await free.issueInvitation({ organisationId, shopperId, confirmIssue: true });
+        assert.equal(issuedInvite.ok, true, issuedInvite.code); assert.equal(issuedInvite.checkoutOnly, true);
+        const enrollment = await db.rewardPilotShopperEnrollment.findUnique({ where: { shopperId } });
+        assert.equal(enrollment.organisationId, organisationId);
+        const invitation = await db.rewardShopperInvitation.findUnique({ where: { shopperId } });
+        const audits = await db.auditLog.findMany({ where: { organisationId, entityType: "RewardShopper", entityId: shopperId } });
+        assert.deepEqual(audits.map(row => row.action).sort(),
+          ["DORMANT_SHOPPER_PREPARED", "STRIPE_UNPAID_INVITATION_ISSUED", "STRIPE_UNPAID_SHOPPER_PREPARED"]);
+        assert.ok(audits.every(row => row.actorUserId === f.admin.id));
+        bindingIds.push(saved.binding.id); invitationIds.push(invitation.id); auditIds.push(...audits.map(row => row.id));
+        await assertUnpaid(db, shopperId);
+        issued.push(issuedInvite);
+      }
+      const pending = await free.inspect(where);
+      assert.equal(pending.ok, true, pending.code); assert.equal(pending.shoppers.length, 2);
+      assert.deepEqual(pending.shoppers.map(row => row.customerId).sort(), [monthly.customerId, yearly.customerId]);
+      assert.ok(pending.shoppers.every(row => row.status === "DISABLED" && row.invitationStatus === "PENDING" && !row.membershipPresent));
+      for (const price of [config, config.yearly]) assert.ok(f.providerCalls.slice(initialCalls).includes(`/v1/prices/${price.priceId}`));
+      const shopperIds = issued.map(row => row.shopperId);
+      assert.deepEqual(await snapshot(db, { RewardShopper: shopperIds, RewardShopperSetup: shopperIds,
+        RewardShopperStripeCustomerBinding: bindingIds, RewardShopperInvitation: invitationIds,
+        RewardPilotShopperEnrollment: shopperIds, AuditLog: auditIds }), before,
+      "Free shop preparation changed unrelated records or prior audit history.");
+
+      const { createShopperAuthService } = await import("../lib/retail-rewards/shopper-auth-service.mjs");
+      const { createShopperCheckoutAccess } = await import("../lib/retail-rewards/shopper-checkout-admission.mjs");
+      const { requireRewardShopperAccess } = await import("../lib/retail-rewards/shopper-access.mjs");
+      const enabled = checkoutWindow(env, organisationId);
+      const accepted = await createShopperAuthService({ db, env: enabled, clock: () => NOW })
+        .acceptInvite({ token: issued[0].invitationToken, password: PASSWORD, displayName: "J" });
+      assert.equal(accepted.ok, true, accepted.code); assert.equal(accepted.checkoutOnly, true);
+      const refreshed = await free.inspect(where);
+      assert.equal(refreshed.ok, true, refreshed.code);
+      assert.equal(refreshed.shoppers.length, 2);
+      assert.equal(refreshed.shoppers.find(row => row.shopperId === issued[0].shopperId).displayName, "J");
+      assert.equal(refreshed.shoppers.find(row => row.shopperId === issued[1].shopperId).invitationStatus, "PENDING");
+      const access = { db, env: enabled, clock: () => NOW };
+      const billing = await createShopperCheckoutAccess({ ...access, shopperToken: accepted.rawSessionToken }).loadShopper();
+      assert.equal(billing.ok, true, billing.code); assert.equal(billing.scope, "STRIPE_TEST_CHECKOUT");
+      assert.equal((await requireRewardShopperAccess({ ...access, token: accepted.rawSessionToken })).code, "FORBIDDEN");
+      await assertUnpaid(db, issued[1].shopperId);
+      assert.equal(await db.subscription.count({ where }), 0);
+      assert.equal(await db.rewardEntitlementGrant.count({ where }), 0);
+      assert.equal(await db.rewardShopperMembership.count({ where: { shopperId: { in: shopperIds } } }), 0);
+
+      // Revoke approval during the provider read. A stale invitation must never replace a valid pending one.
+      const { createUnpaidShopperStripePreparationProvider } = await import("../lib/retail-rewards/unpaid-shopper-stripe-preparation-provider.mjs");
+      const provider = createUnpaidShopperStripePreparationProvider({ env, config, clock: () => NOW, fetchImpl: stripeFetch([], config.yearly) });
+      let suspended;
+      const interrupted = await api(db, f, { env, config, provider: { inspectCustomer: async values => {
+        const evidence = await provider.inspectCustomer(values);
+        await transition(2, "SUSPENDED");
+        suspended = await snapshot(db);
+        return evidence;
+      } } });
+      const reissue = { organisationId, shopperId: issued[1].shopperId, confirmIssue: true };
+      const stale = await interrupted.issueInvitation(reissue);
+      assert.ok(suspended); assert.equal(stale.ok, false);
+      assert.deepEqual(await snapshot(db), suspended);
+      await noChange(db, () => free.issueInvitation(reissue), "PREPARATION_UNAVAILABLE");
+      await noChange(db, () => free.prepare(input("free-suspended", where)), "PREPARATION_UNAVAILABLE");
       assert.equal(process.env.RUVANAS_RETAIL_REWARDS_ENABLED, "false");
     });
     await t.test("manual pilot renewal preserves a pending unpaid applicant and rejects changed or accepted collateral", async () => {
@@ -392,11 +501,7 @@ test("PostgreSQL16 unpaid shopper preparation is isolated, atomic and inert with
       assert.equal(newShopper.ok, true, newShopper.code);
       let invitation = await prep.issueInvitation({ organisationId, shopperId: newShopper.shopper.id, confirmIssue: true });
       assert.equal(invitation.ok, true, invitation.code);
-      const enabled = { ...pilotWindowFixture(), ...g.env, RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true",
-        RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_PAYMENT_LEDGER_ENABLED: "true",
-        RUVANAS_RETAIL_REWARDS_STRIPE_BILLING_TEST_ENABLED: "true", RUVANAS_RETAIL_REWARDS_CHECKOUT_ADMISSION_TEST_ENABLED: "true",
-        RUVANAS_RETAIL_REWARDS_PILOT_ADMIN_ENABLED: "true", RUVANAS_RETAIL_REWARDS_PILOT_PREVIEW_ENABLED: "true",
-        RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS: JSON.stringify([organisationId]) };
+      const enabled = checkoutWindow(g.env, organisationId);
       const { createRewardPilotAdminService } = await import("../lib/retail-rewards/pilot-admin-service.mjs");
       const pilot = createRewardPilotAdminService({ db, env: enabled, clock: () => renewalAt, loadContext: async client => {
         const session = await client.session.findUnique({ where: { id: g.session.id }, include: sessionInclude });

@@ -1,10 +1,12 @@
 # Private unpaid-shopper preparation
 
-This is a local addition on top of `b0a9ad4`. It prepares a separate unpaid applicant for a future, explicitly authorised Stripe sandbox rehearsal. It does not activate Rewards, enable registration, start billing or alter either audio encoder. No database migration is needed.
+Super Admins can prepare a disabled shopper for a private Stripe sandbox rehearsal at an approved independent free shop. The shop needs no Retail Radio trial, plan, entitlement grant or previous shopper. Preparation keeps Rewards, billing, the webhook and registration closed. No database migration is needed.
 
 ## Administrator workflow
 
-Open the verified Test Shop's **Pilot preparation** page, then **Prepare a separate unpaid shopper for a Stripe sandbox test**. The route is `/admin/retail-rewards/preparation/unpaid-shopper?organisationId=…`.
+For an independent shop, open **Free Rewards shops → Set up this shop → Shopper subscriptions → Prepare an unpaid shopper for the Stripe sandbox**. The **Manual test shopper** section is separate. Only shoppers test the monthly or yearly subscription. The shop stays free.
+
+For an existing internal trial with no free participation record, the original **Pilot preparation** link still works. Both flows use `/admin/retail-rewards/preparation/unpaid-shopper?organisationId=…`.
 
 1. Review the saved applicants. This read works even when Stripe configuration is absent and makes no provider request.
 2. Provide a separate name/email and a new, unused Stripe sandbox customer ID. Existing shopper, business, credential, invitation and setup identities cannot be adopted or converted here.
@@ -18,7 +20,13 @@ Invitation responses include a server `checkedAt` timestamp and the saved expiry
 
 ## Authority and isolation
 
-The API supports only guarded GET inspection and same-origin POST preparation/invitation. Each operation requires current database-backed Super Admin authority and the exact audited internal Retail TRIAL workspace. Private preview must be valid and enabled; self-service registration must be disabled; every Rewards `*_ENABLED` switch must be absent or exactly `false`.
+The API supports guarded GET inspection and same-origin POST preparation and invitation. Each operation requires a current Super Admin session, private preview and closed registration. The public registration setting and all Rewards enable switches must be absent or exactly `false`.
+
+- An independent shop must be on the private test list and have active, unexpired free participation, an active Rewards programme and its original owner and location. The same checks govern private cashier setup. The service verifies the shop creation and activation records and checks each existing shopper’s original setup and enrollment. An empty list is valid for the first applicant.
+- A free participation record takes precedence. Pending, suspended, expired, unlisted or unverifiable shops cannot fall back to a Retail trial. A shop converted from an old Retail trial without an independent creation record is outside this flow.
+- Only a shop with no free participation record can use the existing audited internal Retail trial path. That path still requires its original trial grant and a previously prepared shopper.
+
+Before saving an applicant or invitation the service locks the shop and checks that the participation ID and version, owner, location and programme still match the records checked before the Stripe lookup. Losing approval cancels the write. Membership still requires verified payment. The existing command-line tools for expired or unfinished Checkout sessions remain limited to the original trial flow.
 
 Both IP and account throttles apply before private request processing. Bodies are strict, capped at 8 KiB and have a three-second read deadline. Responses are private/no-store and no-referrer. Service transactions lock the target and authority, recheck permissions and provenance, and reject collisions or changed state. Provider evidence is opaque and checked again before commit.
 
@@ -34,6 +42,8 @@ The server uses the existing test-only environment settings:
 - `RUVANAS_REWARDS_STRIPE_TEST_PRICE_ID`
 - `RUVANAS_REWARDS_STRIPE_TEST_CURRENCY`
 - `RUVANAS_REWARDS_STRIPE_TEST_UNIT_AMOUNT_MINOR`
+
+For a yearly EUR option, supply `RUVANAS_REWARDS_STRIPE_TEST_YEARLY_PRICE_ID` and `RUVANAS_REWARDS_STRIPE_TEST_YEARLY_UNIT_AMOUNT_MINOR` together. Use a distinct unused customer and email for each test applicant. The shopper chooses the billing period later at Checkout.
 
 Invitation hashing also requires the existing `SESSION_SECRET`. The form never accepts or displays API keys or passwords. No credentials were accessed or configured during this local implementation.
 

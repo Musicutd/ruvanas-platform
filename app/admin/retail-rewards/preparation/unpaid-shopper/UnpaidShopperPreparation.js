@@ -7,6 +7,7 @@ const endpoint = "/api/admin/retail-rewards/preparation/unpaid-shopper";
 const transport = (path, options) => fetch(path, options);
 export default function UnpaidShopperPreparation({ organisationId, initialSnapshot, request = transport }) {
   const [snapshot, setSnapshot] = useState(() => safeUnpaidShopperInspection(initialSnapshot, organisationId));
+  const [returnToFreeShops] = useState(snapshot?.freeMerchant === true);
   const [busy, setBusy] = useState(false), [message, setMessage] = useState("");
   const [invitation, setInvitation] = useState(null), [reviewRequired, setReviewRequired] = useState(false);
   const inFlight = useRef(false), alive = useRef(true), active = useRef(null), currentOrganisation = useRef(organisationId);
@@ -84,9 +85,11 @@ export default function UnpaidShopperPreparation({ organisationId, initialSnapsh
   }
 
   return <section className={styles.page}>
-    <a href={`/admin/retail-rewards/preparation?organisationId=${encodeURIComponent(organisationId)}`}>← Test shop preparation</a>
+    {returnToFreeShops ? <a href="/admin/retail-rewards/merchants">← Free Rewards shops</a>
+      : <a href={`/admin/retail-rewards/preparation?organisationId=${encodeURIComponent(organisationId)}`}>← Test shop preparation</a>}
     <h1>Prepare an unpaid test shopper</h1>
     {data && <p>Test shop: <strong>{data.organisation.name}</strong></p>}
+    {data?.freeMerchant && <p>The shop stays free. Only the shopper tests a subscription. No Retail Radio trial is required.</p>}
     <p>Prepare a separate applicant for a private Stripe sandbox test. The applicant starts disabled and has no membership. Existing shoppers keep their accounts and history.</p>
     <p>Rewards is off. Registration remains closed. This screen does not open a rehearsal or take a payment.</p>
     {message && <p className={styles.error} role="status">{message}</p>}
