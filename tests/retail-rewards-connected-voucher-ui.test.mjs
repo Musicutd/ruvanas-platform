@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { connectedVoucherCard, connectedVoucherKey, connectedSavingsPill, connectedWalletCards, connectedRequest } from "../lib/retail-rewards/connected-voucher-ui.mjs";
+import { connectedVoucherCard, connectedVoucherKey, connectedSavingsPill, connectedWalletCards, connectedRequest, walletPageCards } from "../lib/retail-rewards/connected-voucher-ui.mjs";
 import { createShopperMobilePreview } from "./fixtures/shopper-mobile-preview.mjs";
 
 const preview = createShopperMobilePreview({ delayMs: 0, clock: () => new Date("2026-11-22T12:00:00.000Z") });
@@ -31,8 +31,58 @@ test("missing or inconsistent use evidence does not invent remaining uses", () =
 
 test("wallet projection only renders currently available public offers", () => {
   assert.deepEqual(connectedWalletCards([{ id: "private-id", status: "UNAVAILABLE", shop: data.shop, offer: data.offers[0] }]), []);
-  const cards = connectedWalletCards([{ id: "saved-one", status: "AVAILABLE", shop: data.shop, offer: data.offers[0] }]);
+  const cards = connectedWalletCards([{ id: "saved-one", status: "AVAILABLE", shop: data.shop, offer: data.offers[0] }], new Date("2026-11-22T12:00:00Z"));
   assert.equal(cards.length, 1); assert.equal(cards[0].savedId, "saved-one");
+});
+
+test("Today uses the exact offer interval, the shop's weekday and known remaining uses", () => {
+  const offer = data.offers[0];
+  const startsAt = "2026-11-22T22:00:00.000Z", endsAt = "2026-11-23T09:00:00.000Z";
+  function saved(instant, terms = {}, usage = offer.usage) {
+    const item = { id: "saved", status: "AVAILABLE", shop: data.shop,
+      offer: { ...offer, terms: { ...offer.terms, startsAt, endsAt, ...terms }, usage,
+        credentialExpiresAt: "2099-01-01T00:00:00.000Z" } };
+    return connectedWalletCards([item], new Date(instant))[0];
+  }
+  assert.equal(saved(Date.parse(startsAt) - 1).today, false);
+  assert.equal(saved(startsAt).today, true);
+  assert.equal(saved(Date.parse(endsAt) - 1).today, true);
+  assert.equal(saved(startsAt).expiresAt, endsAt);
+  assert.equal(saved(startsAt).credentialExpiresAt, undefined);
+  assert.equal(saved(endsAt), undefined);
+  assert.equal(saved(Date.parse(endsAt) + 1), undefined);
+  const mondayOnly = { eligibleWeekdays: [1] };
+  const sunday = saved("2026-11-22T22:59:59Z", mondayOnly);
+  assert.equal(sunday.today, false); assert.equal(sunday.offDay, true);
+  assert.equal(sunday.disabled, false); assert.equal(sunday.usesLeft, 7);
+  assert.equal(saved("2026-11-22T23:00:00Z", mondayOnly).today, true);
+  const exhausted = saved(startsAt, {}, { ...offer.usage, used: 10, remaining: 0 });
+  assert.equal(exhausted.today, false); assert.equal(exhausted.disabled, true);
+  for (const usage of [null, { ...offer.usage, remaining: 9 }]) {
+    const unknown = saved(startsAt, {}, usage);
+    assert.equal(unknown.today, false); assert.equal(unknown.usesLeft, undefined);
+  }
+});
+
+test("wallet filters and ordering apply to the page and preserve saved order for ties and Stack", () => {
+  const cards = Object.freeze([
+    { id: "a", shopName: "Urban Edit", today: false, expiresAt: "2026-12-05T13:00:00Z", subtitle: "Lunch" },
+    { id: "b", shopName: "Zeta", today: true, expiresAt: "2026-12-05T11:00:00Z", benefit: "15% off" },
+    { id: "c", shopName: "Alpha", today: false, expiresAt: "2026-12-05T12:00:00Z", category: "Dining" },
+    { id: "d", shopName: "Urban Edit", today: true, expiresAt: "2026-12-05T11:00:00Z", subtitle: "Lunch" }
+  ].map(Object.freeze));
+  const ids = options => walletPageCards(cards, options).map(card => card.id);
+  assert.deepEqual(ids(), ["b", "d", "a", "c"]);
+  assert.deepEqual(ids({ sort: "expiry" }), ["b", "d", "c", "a"]);
+  assert.deepEqual(ids({ sort: "shop" }), ["c", "a", "d", "b"]);
+  assert.deepEqual(ids({ sort: "saved" }), ["a", "b", "c", "d"]);
+  assert.deepEqual(ids({ todayOnly: true, sort: "shop" }), ["d", "b"]);
+  assert.deepEqual(ids({ todayOnly: true, search: "  URBAN " }), ["d"]);
+  assert.deepEqual(ids({ search: "lunch" }), ["d", "a"]);
+  assert.deepEqual(ids({ search: "15%" }), ["b"]);
+  assert.deepEqual(ids({ search: "dining" }), ["c"]);
+  assert.deepEqual(ids({ search: "dining", todayOnly: true }), []);
+  assert.deepEqual(walletPageCards([], { todayOnly: true }), []);
 });
 
 test("savings uses server currency totals, never combines currencies or treats unknown savings as zero", () => {
