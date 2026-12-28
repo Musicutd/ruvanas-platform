@@ -110,6 +110,17 @@ test("active public shop consent is separate from a saved location", () => {
     const f = fixture(); change(f); const result = evaluatePilotReadiness(f); assert.equal(row(result, "shops").eligibleCount, 0); assert.equal(row(result, "coupons").eligibleCount, 0);
   }
 });
+test("a weekday-only voucher is configured but cannot qualify the shop for Saturday checkout", () => {
+  const f = fixture(); cashier(f);
+  const terms = f.offers[0].publishedSnapshot.terms;
+  terms.eligibleWeekdays = [1, 2, 3, 4, 5];
+  const closed = evaluatePilotReadiness(f);
+  assert.equal(row(closed, "coupons").eligibleCount, 0);
+  assert.equal(row(closed, "cashiers").eligibleCount, 0);
+  terms.eligibleWeekdays = [6, 7];
+  assert.equal(row(evaluatePilotReadiness(f), "coupons").eligibleCount, 1);
+});
+
 test("only exact current approved coupon revision qualifies; future/expired terms are not current", () => {
   const stale = fixture(); stale.offers[0].publishedRevision = 2; stale.offers[0].publishedSnapshot.revision = 2;
   assert.equal(row(evaluatePilotReadiness(stale), "coupons").code, "COUPONS_NOT_APPROVED");

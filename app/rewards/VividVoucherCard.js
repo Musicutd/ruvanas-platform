@@ -30,7 +30,8 @@ export function voucherAccessibleName(card) {
     ? card.accessibleName : card.shopName || "Ruvanas";
 }
 
-export default function VividVoucherCard({ card, saved = false, onSave, onRedeem, onCopy, detailsOnly = false, qrTestOnly = false, reviewOnly = false, previewOnly = false, compact = false }) {
+export default function VividVoucherCard({ card, saved = false, onSave, onRedeem, onCopy, detailsOnly: checkoutDisabled = false, qrTestOnly = false, reviewOnly = false, previewOnly = false, compact = false }) {
+  const detailsOnly = checkoutDisabled || card.offDay === true;
   const [flipped, setFlipped] = useState(false), [notice, setNotice] = useState("");
   const [time, setTime] = useState(() => Date.now());
   const front = useRef(null), back = useRef(null), alive = useRef(true), toastTimer = useRef(null);
@@ -68,13 +69,18 @@ export default function VividVoucherCard({ card, saved = false, onSave, onRedeem
   }
   const remaining = typeof card.usesLabel === "string" ? card.usesLabel : Number.isInteger(card.usesLeft) && card.usesLeft >= 0 ? `${card.usesLeft} ${card.usesLeft === 1 ? "use" : "uses"} left` : "Check uses at checkout";
   const unavailable = !detailsOnly && (card.disabled || card.usesLeft === 0);
-  return <article className={`${styles.card} ${compact ? styles.compact : ""}`} data-voucher-id={card.id} data-voucher-ratio data-testid="voucher-ratio" data-palette={palette} data-flipped={flipped ? "true" : "false"} aria-label={`${accessibleName} ${card.benefit} voucher`}>
+  const schedule = card.weekdays ? `${card.offDay ? "Not valid today. " : ""}Valid on ${card.weekdays}.` : "";
+  return <article className={`${styles.card} ${compact ? styles.compact : ""}`} data-voucher-id={card.id} data-voucher-ratio data-testid="voucher-ratio" data-palette={palette} data-flipped={flipped ? "true" : "false"} aria-label={`${accessibleName} ${card.benefit} voucher`} aria-description={schedule || undefined}>
     <div className={styles.rotor}>
       <button type="button" ref={front} className={`${styles.face} ${styles.front}`} data-voucher-face="front" onClick={() => flip(true)} tabIndex={flipped ? -1 : 0} aria-hidden={flipped} aria-label={`Flip ${accessibleName} voucher`} aria-expanded={flipped}>
         <span className={styles.sheen} aria-hidden="true" />
         <span className={styles.topline}><span className={styles.merchantIcon}><Icon name={palette} /></span><span className={styles.merchant}><strong>{name}</strong><span>{card.subtitle || "A little more for you."}</span></span><span className={styles.category}>{card.category}</span></span>
         <span className={styles.middle}><span className={styles.smartCard}><Chip /><Icon name="contactless" width="18" height="21" /></span><span className={styles.offer}><strong className={String(card.benefit).length > 13 ? styles.longBenefit : ""}>{card.benefit}</strong><span>{remaining}</span></span></span>
-        <span className={styles.bottomline}><span className={styles.number}>{displayVoucherNumber(card.number)}</span><span className={styles.bottomRight}>{saved && <span className={styles.walletBadge}><Icon name="bookmark" width="11" height="11" />Wallet</span>}<span className={styles.expiry}><small>Valid thru</small><strong>{card.expires || "See terms"}</strong></span></span></span>
+        <span className={styles.bottomline}>
+          {card.weekdays ? <span className={styles.weekdays}>{card.offDay ? "Not today · " : "Valid on "}{card.weekdays}</span>
+            : <span className={styles.number}>{displayVoucherNumber(card.number)}</span>}
+          <span className={styles.bottomRight}>{saved && <span className={styles.walletBadge}><Icon name="bookmark" width="11" height="11" />Wallet</span>}<span className={styles.expiry}><small>Valid thru</small><strong>{card.expires || "See terms"}</strong></span></span>
+        </span>
       </button>
       <section className={`${styles.face} ${styles.back}`} data-voucher-face="back" aria-hidden={!flipped}>
         <div className={styles.stripe}><span>RUVANAS · {previewOnly ? "DEMO PASS" : "REWARDS PASS"}</span><button ref={back} type="button" onClick={() => flip(false)} tabIndex={flipped ? 0 : -1} aria-label={`Back to ${accessibleName} voucher`}><Icon name="flip" width="13" height="13" />Flip back</button></div>
@@ -82,7 +88,7 @@ export default function VividVoucherCard({ card, saved = false, onSave, onRedeem
           {qr ? <svg className={styles.qr} viewBox={`0 0 ${qr.size} ${qr.size}`} role="img" aria-label={previewOnly ? "Sample voucher QR code" : "Private checkout QR code"} shapeRendering="crispEdges"><rect width={qr.size} height={qr.size} fill="white" /><path d={qr.path} fill="#101727" /></svg> : <span className={styles.qrPlaceholder}><Icon name="bookmark" width="28" height="28" /><span>{detailsOnly ? "Voucher details" : reviewOnly ? "Review only" : qrTestOnly ? "QR test" : "Prepare at checkout"}</span></span>}
           <div className={styles.backCopy}>
             <span className={styles.codeLabel} aria-live={flipped ? "polite" : "off"}>{previewOnly ? "Demo code" : code ? "Checkout code" : remaining}</span>
-            {code ? <div className={styles.codeRow}><code>{code}</code><button type="button" onClick={copy} tabIndex={flipped ? 0 : -1} aria-label={`Copy ${accessibleName} code`}><Icon name="copy" width="12" height="12" />Copy</button></div> : <strong className={styles.prepareCode}>{detailsOnly ? "Checkout unavailable" : reviewOnly ? "Redemption disabled" : qrTestOnly ? "Test a QR without using this voucher." : "Your code is prepared when you redeem."}</strong>}
+            {code ? <div className={styles.codeRow}><code>{code}</code><button type="button" onClick={copy} tabIndex={flipped ? 0 : -1} aria-label={`Copy ${accessibleName} code`}><Icon name="copy" width="12" height="12" />Copy</button></div> : <strong className={styles.prepareCode}>{schedule || (detailsOnly ? "Checkout unavailable" : reviewOnly ? "Redemption disabled" : qrTestOnly ? "Test a QR without using this voucher." : "Your code is prepared when you redeem.")}</strong>}
             <p>{card.terms || (detailsOnly ? "View the offer terms and expiry date." : reviewOnly ? "Check this voucher with the cashier." : "View the full terms before you redeem.")}</p>
           </div>
         </div>

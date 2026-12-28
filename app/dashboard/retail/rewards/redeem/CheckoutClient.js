@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { checkoutAmountMinor, checkoutAttempt, checkoutMessage, checkoutRequest, checkoutTransport } from "@/lib/retail-rewards/checkout-ui.mjs";
-import { shopperCouponSummary, shopperMoney } from "@/lib/retail-rewards/shopper-ui.mjs";
+import { shopperCouponSummary, shopperMoney, shopperRedemptionDays } from "@/lib/retail-rewards/shopper-ui.mjs";
 import { offerDateLabel } from "@/lib/retail-rewards/offer-ui.mjs";
 import styles from "./checkout.module.css";
 import { reversalReasonLabel } from "@/lib/retail-rewards/reversal-ui.mjs";
@@ -123,6 +123,11 @@ export default function CheckoutClient({ initialData, transport = checkoutTransp
   }
   async function redeem(event) {
     event.preventDefault(); if (reviewOnly || !review || saleReview.current !== review || pending.current || accessLost.current || !alive.current) return;
+    // A review can stay open across local midnight. A submitted sale still
+    // needs its original retry key so staff can recover a committed receipt.
+    if (!attempt.current && shopperRedemptionDays(review.terms).offDay) {
+      setError("This voucher cannot be redeemed today. Check its valid days before starting again."); return;
+    }
     const eligibleSpendMinor = checkoutAmountMinor(amount);
     if (eligibleSpendMinor === null || eligibleSpendMinor < review.terms.minimumSpendMinor || !confirmed) { setError("Enter the qualifying amount, meet the minimum spend and confirm that you checked the offer conditions."); return; }
     const payload = { token, locationId, eligibleSpendMinor, currency: review.terms.currency, termsConfirmed: true };
@@ -134,6 +139,7 @@ export default function CheckoutClient({ initialData, transport = checkoutTransp
     });
   }
   const summary = review ? shopperCouponSummary(review.terms) : null;
+  const days = summary?.weekdays && <p>Valid only on <strong>{summary.weekdays}</strong>.</p>;
   if (unavailable) return <main className={styles.page}><div className={styles.container}>
     <h1>Review-only checkout unavailable</h1>
     <p>We couldn’t verify review-only access. Reopen checkout from Rewards before scanning.</p>
@@ -143,6 +149,7 @@ export default function CheckoutClient({ initialData, transport = checkoutTransp
     <h2 aria-live="polite">{busy ? "Checking access…" : error ? "Review not confirmed" : review.rechecked ? "Review accepted again" : "First review accepted"}</h2>
     <p><strong>{review.shopName}</strong> · {review.offerTitle} · {summary.benefit}</p>
     <div className={styles.note}>
+      {days}
       <strong>Code expires {offerDateLabel(review.tokenExpiresAt, review.terms.timezone)} ({review.terms.timezone}).</strong>
       {review.rechecked && !busy && !error && <p>Checkout access was still active. If the owner already revoked access, stop here and report this result.</p>}
       <p>Keep this page open. Wait for the shop owner to confirm they’ve revoked your access. Then review the same code again before it expires. No second scan is needed.</p>
@@ -194,7 +201,8 @@ export default function CheckoutClient({ initialData, transport = checkoutTransp
           <p>Choose your shop, scan once and tap Review coupon. Tell the owner when the first review opens.</p>
           <p>After the owner revokes access, review the same code again. Neither review uses a voucher or changes savings.</p>
         </aside> : review ? <section className={styles.card} tabIndex={-1} ref={resultRef} aria-label="Review coupon before redemption"><p className={styles.eyebrow}>2. REVIEW THE PURCHASE</p><h2>{review.offerTitle}</h2><p className={styles.benefit}>{summary.benefit}</p><p><strong>{review.shopName}</strong> · issued version {review.revision}</p><div className={styles.note}><strong>{summary.spend}</strong><p>{summary.usage}. {summary.daily}.</p><p>Code expires {offerDateLabel(review.tokenExpiresAt, review.terms.timezone)} ({review.terms.timezone}).</p></div><details className={styles.terms} open><summary>Purchase conditions to check</summary><p className={styles.preWrap}>{review.terms.legalTerms}</p>{review.terms.exclusions && <p><strong>Exclusions: </strong>{review.terms.exclusions}</p>}<p>{summary.combinable}. {summary.pause}</p><p>Coupon expires {offerDateLabel(review.claimExpiresAt, review.terms.timezone)} ({review.terms.timezone}).</p></details>
-          <form onSubmit={redeem} noValidate>
+          {days}
+          {summary.offDay && !retry ? <p role="status" className={styles.note}>Not valid today. Check another coupon.</p> : <form onSubmit={redeem} noValidate>
             <label className={styles.field}>Qualifying purchase amount ({review.terms.currency})
               <input type="text" inputMode="decimal" value={amount} onChange={event => {
                 if (attempt.current) return;
@@ -211,7 +219,7 @@ export default function CheckoutClient({ initialData, transport = checkoutTransp
               <p className={styles.help}>The sale may already be recorded. Retry here to recover the receipt. Before clearing, check the shop report with the owner. Clearing this screen does not reverse a sale.</p>
               <button type="button" className={styles.secondary} onClick={nextCustomer}>Clear after checking report</button>
             </> : <p className={styles.help}>This confirmation uses the coupon once. It does not process payment.</p>}
-          </form>
+          </form>}
         </section> : <aside className={styles.guidance}><h2>The shop confirms each use.</h2><p>The shopper presents a code. Only authorised shop staff can confirm redemption for the selected shop.</p><p>Use limits and expiry are checked again when you confirm. A successful review is not a reservation.</p></aside>}
       </div>}
       {error && <p className={styles.error} role="alert" ref={!review && !receipt ? resultRef : undefined} tabIndex={-1}>{error}</p>}

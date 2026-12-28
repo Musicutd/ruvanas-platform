@@ -293,6 +293,30 @@ test("RR-02 PostgreSQL offer constraints, immutable terms and transactional serv
       assert.equal(foreignResult.ok, true); assert.equal(foreignResult.offers.length, 0);
     });
 
+    await t.test("a stale editor cannot clear restricted days and an explicit change preserves the published terms", async () => {
+      const { own } = await fixture(db);
+      const owner = createRewardOfferService({ db, env: { RUVANAS_RETAIL_REWARDS_ENABLED: "true" }, clock: () => NOW,
+        loadContext: freshContext(db, own) });
+      const original = { ...terms([own.location.id]), eligibleWeekdays: [1, 3, 5] };
+      const created = await owner.create({ terms: original });
+      assert.equal(created.ok, true, JSON.stringify(created));
+      const id = created.offer.id;
+      const published = await owner.transition(id, "PUBLISH", { expectedVersion: created.offer.version });
+      assert.equal(published.ok, true, JSON.stringify(published));
+      const readDraft = () => db.rewardOffer.findUnique({ where: { id } });
+      const audits = () => db.rewardAuditEvent.count({ where: { organisationId: own.organisation.id, targetId: id } });
+      const before = await readDraft(), auditCount = await audits();
+      const update = { expectedVersion: before.version, terms: terms([own.location.id], "Rename from old editor") };
+      assert.equal((await owner.update(id, update)).code, "CONFLICT");
+      assert.deepEqual(await readDraft(), before);
+      assert.equal(await audits(), auditCount);
+      const cleared = await owner.update(id, { ...update, terms: { ...update.terms, eligibleWeekdays: [1, 2, 3, 4, 5, 6, 7] } });
+      assert.equal(cleared.ok, true, JSON.stringify(cleared));
+      assert.deepEqual((await readDraft()).draft, update.terms);
+      assert.equal(await audits(), auditCount + 1);
+      assert.deepEqual((await db.rewardOfferRevision.findFirst({ where: { offerId: id, revision: 1 } })).terms, original);
+    });
+
     await t.test("concurrent publication cannot oversubscribe the unique-location quota", async () => {
       const isolated = await fixture(db, { activeOffers: 2, locations: 1 });
       const extra = await db.location.create({ data: { organisationId: isolated.own.organisation.id,

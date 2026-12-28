@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { createRewardCheckoutService, hashRewardCheckoutToken } from "../lib/retail-rewards/checkout-service.mjs";
 import { safeCheckoutResult } from "../lib/retail-rewards/checkout-dtos.mjs";
+import { createRewardReversalService } from "../lib/retail-rewards/reversal-service.mjs";
 
 import { fixture, clone, ENV, ACCESS, NOW, SECRET, CODE } from "./fixtures/rewards-checkout.mjs";
 import { freeMerchantParticipation } from "./fixtures/rewards-free-merchant.mjs";
@@ -194,6 +195,135 @@ test("issued pause policy is honoured without requiring the old discovery listin
   const f = fixture(); f.data.offers[0].state = "PAUSED"; assert.equal((await f.service.redeem(f.input)).ok, true);
   const blocked = fixture(); blocked.data.offers[0].state = "PAUSED"; blocked.data.snapshots[0].terms.pausedClaimsPolicy = "BLOCK_WHILE_PAUSED";
   assert.equal((await blocked.service.redeem(blocked.input)).code, "CLAIM_UNAVAILABLE"); assert.equal(blocked.data.receipts.length, 0);
+});
+
+const sundayInMalta = new Date("2026-11-14T23:00:00.000Z");
+function saturdayOnlyFixture(msBeforeMidnight = 1) {
+  const f = fixture();
+  f.now = new Date(+sundayInMalta - msBeforeMidnight);
+  f.data.snapshots[0].terms.eligibleWeekdays = [6];
+  f.data.claims[0].expiresAt = new Date(+sundayInMalta + 3600_000);
+  // An outstanding, uncapped token must still be checked against the issued terms.
+  f.data.tokens[0].createdAt = new Date(+f.now - 1000);
+  f.data.tokens[0].expiresAt = new Date(+f.now + 240_000);
+  return f;
+}
+
+test("wallet availability is finalised after the usage read and the last session check", async () => {
+  for (const boundary of ["usage", "session"]) {
+    const f = saturdayOnlyFixture();
+    if (boundary === "usage") {
+      const count = f.db.rewardRedemption.count;
+      f.db.rewardRedemption.count = async query => { f.now = sundayInMalta; return count(query); };
+    } else {
+      f.afterAuth = count => { if (count === 3) f.now = sundayInMalta; };
+    }
+    const result = await f.service.wallet();
+    assert.ok(safeCheckoutResult("wallet", result));
+    assert.equal(+f.now, +sundayInMalta);
+    assert.equal(result.claims[0].status, "UNAVAILABLE", boundary);
+    assert.equal(result.claims[0].usage.remaining, 10);
+    assert.equal((await f.service.credential("claim-one")).code, "CLAIM_UNAVAILABLE");
+  }
+});
+
+test("a claim retry crossing midnight returns the same voucher without stale checkout access", async () => {
+  const f = saturdayOnlyFixture(), key = randomUUID();
+  f.data.requests.push({ shopperId: "shopper-one", claimId: "claim-one",
+    idempotencyKeyHash: createHmac("sha256", SECRET).update(`ruvanas-rewards-claim-request:v1:${key}`).digest("hex"),
+    requestHash: createHash("sha256").update(JSON.stringify(["home-shop", "home-offer", 1])).digest("hex") });
+  f.afterAuth = count => { if (count === 3) f.now = sundayInMalta; };
+  const result = await f.service.claim({ shopSlug: "home-shop", offerSlug: "home-offer", expectedRevision: 1, idempotencyKey: key });
+  assert.ok(safeCheckoutResult("claim", result));
+  assert.equal(+f.now, +sundayInMalta);
+  assert.equal(result.claim.id, "claim-one");
+  assert.equal(result.claim.status, "UNAVAILABLE");
+  assert.equal(f.data.claims.length, 1);
+});
+
+test("QR lifetime ends at local midnight only when the next day is excluded", async () => {
+  for (const days of [[6], [6, 7]]) {
+    const f = saturdayOnlyFixture();
+    f.data.snapshots[0].terms.eligibleWeekdays = days;
+    const code = await f.service.credential("claim-one");
+    assert.ok(safeCheckoutResult("credential", code));
+    const deadline = days.includes(7) ? +f.now + 300_000 : +sundayInMalta;
+    assert.equal(Date.parse(code.tokenExpiresAt), deadline);
+    assert.equal(+f.data.tokens[0].expiresAt, deadline);
+    f.now = sundayInMalta;
+    const scan = await f.service.validate({ token: code.token, locationId: f.input.locationId });
+    if (days.includes(7)) assert.equal(scan.ok, true);
+    else assert.equal(scan.code, "CLAIM_EXPIRED");
+  }
+});
+
+test("private test QR replacement and its retry cannot extend the weekday deadline", async t => {
+  const f = saturdayOnlyFixture(60_000);
+  t.mock.method(Date, "now", () => +f.now);
+  Object.assign(f.env, pilotPreviewEnvironment(), { RUVANAS_RETAIL_REWARDS_QR_TEST_ONLY_ENABLED: "true" });
+  const first = await f.service.credential("claim-one");
+  assert.equal(first.tokenExpiresAt, sundayInMalta.toISOString());
+  f.now = new Date(+sundayInMalta - 1000);
+  const replace = () => f.service.credential("claim-one", first.qrVersion);
+  const rotated = await replace();
+  assert.ok(safeCheckoutResult("credential", rotated, true));
+  assert.notEqual(rotated.token, first.token);
+  assert.equal(rotated.tokenExpiresAt, first.tokenExpiresAt);
+  assert.deepEqual(await replace(), rotated);
+  f.now = sundayInMalta;
+  assert.equal((await replace()).code, "CLAIM_UNAVAILABLE");
+  assert.equal((await f.service.validate({ token: rotated.token, locationId: f.input.locationId })).code, "CLAIM_EXPIRED");
+  assert.equal(f.data.receipts.length, 0);
+});
+
+test("the issued weekday applies to a paused voucher even when the new revision allows Sunday", async () => {
+  const f = saturdayOnlyFixture();
+  f.data.offers[0].state = "PAUSED";
+  const issued = f.data.snapshots[0];
+  f.data.snapshots.push({ ...issued, revision: 2, terms: { ...issued.terms, eligibleWeekdays: [7] } });
+  const scan = { token: CODE, locationId: f.input.locationId };
+  const review = await f.service.validate(scan);
+  assert.deepEqual(safeCheckoutResult("validate", review).review.terms.eligibleWeekdays, [6]);
+  const before = clone(f.data);
+  f.now = sundayInMalta;
+  assert.ok(f.data.tokens[0].expiresAt > f.now);
+  const wallet = safeCheckoutResult("wallet", await f.service.wallet());
+  assert.equal(wallet.claims[0].status, "UNAVAILABLE");
+  assert.deepEqual(wallet.claims[0].terms.eligibleWeekdays, [6]);
+  assert.equal((await f.service.credential("claim-one")).code, "CLAIM_UNAVAILABLE");
+  assert.equal((await f.service.validate(scan)).code, "CLAIM_UNAVAILABLE");
+  assert.equal((await f.service.redeem(f.input)).code, "CLAIM_UNAVAILABLE");
+  assert.deepEqual(f.data, before);
+});
+
+test("midnight during rotation or redemption rolls back the new token or receipt", async () => {
+  for (const model of ["tokens", "receipts"]) {
+    const f = saturdayOnlyFixture();
+    const before = clone(f.data);
+    f.afterWrite = key => { if (key === model) f.now = sundayInMalta; };
+    const result = model === "tokens" ? await f.service.credential("claim-one") : await f.service.redeem(f.input);
+    assert.equal(f.now, sundayInMalta);
+    assert.equal(result.code, "CLAIM_UNAVAILABLE");
+    assert.deepEqual(f.data, before);
+  }
+});
+
+test("an off-day receipt retry and owner correction keep the original claim consumed", async () => {
+  const f = saturdayOnlyFixture(), code = await f.service.credential("claim-one");
+  const input = { ...f.input, token: code.token }, sale = await f.service.redeem(input);
+  assert.equal(sale.ok, true);
+  f.now = sundayInMalta;
+  assert.deepEqual(await f.service.redeem(input), sale);
+  assert.equal((await f.service.wallet()).claims[0].status, "REDEEMED");
+  f.env.RUVANAS_RETAIL_REWARDS_REVERSALS_ENABLED = "true";
+  const corrections = createRewardReversalService({ db: f.db, env: f.env, clock: () => f.now, loadContext: async () => clone(f.context) });
+  const corrected = await corrections.reverse({ redemptionId: sale.receipt.id, locationId: input.locationId,
+    reason: "WRONG_COUPON", idempotencyKey: randomUUID(), correctionConfirmed: true });
+  assert.equal(corrected.ok, true);
+  assert.deepEqual((await f.service.redeem(input)).receipt, corrected.receipt);
+  assert.equal((await f.service.wallet()).claims[0].status, "REVERSED");
+  assert.equal((await f.service.redeem({ ...input, idempotencyKey: randomUUID() })).code, "ALREADY_REDEEMED");
+  assert.equal(f.data.receipts.length, 1);
 });
 
 test("storage and final-expiry failures roll back receipt creation without leaking diagnostics", async () => {

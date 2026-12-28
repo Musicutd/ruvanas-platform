@@ -3,4 +3,6 @@
 .card .stripe button,.card .codeRow button{font-size:clamp(10px,2.35cqw,13px);line-height:1.2;white-space:nowrap}
 .card .backCopy p{font-size:clamp(10px,2.5cqw,13px);line-height:1.35}
 .card .codeLabel{font-size:clamp(9px,2.2cqw,12px)}
+.weekdays{font-size:3cqw;font-weight:700;line-height:1.2;overflow-wrap:anywhere;min-width:0}
+.prepareCode{overflow-wrap:anywhere}
 @container(max-width:340px){.card .backCopy p{-webkit-line-clamp:2;margin-top:5px}.card .codeRow{gap:4px}.card .stripe{padding-block:7px}.card .stripe>span{font-size:7px;letter-spacing:.8px}}

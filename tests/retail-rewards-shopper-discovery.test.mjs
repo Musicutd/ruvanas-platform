@@ -150,6 +150,28 @@ test("shopper discovery uses only explicit public fields and redacted immutable 
   assert.ok(!JSON.stringify(f.calls).includes('"draft"'));
 });
 
+test("discovery stops at the last usable midnight even when the end date is later", async () => {
+  const f = fixture(), row = f.data.listings[0];
+  row.publishedSnapshot.terms.eligibleWeekdays = [6];
+  row.offer.publishedEndsAt = new Date("2026-11-20T23:00:00.000Z");
+  row.publishedSnapshot.terms.endsAt = row.offer.publishedEndsAt.toISOString();
+  f.setClock(new Date("2026-11-14T22:59:59.999Z"));
+  assert.equal((await f.service.offer("home-shop", "home-coupon")).ok, true);
+  f.setClock(new Date("2026-11-14T23:00:00.000Z"));
+  assert.equal((await f.service.offer("home-shop", "home-coupon")).code, "OFFER_UNAVAILABLE");
+});
+
+test("a shopper can browse an off-day voucher and see its restrictions without private shop data", async () => {
+  const f = fixture();
+  const snapshot = f.data.listings[0].publishedSnapshot;
+  snapshot.terms.eligibleWeekdays = [1, 3];
+  const result = await f.service.offer("home-shop", "home-coupon");
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.offer.terms.eligibleWeekdays, [1, 3]);
+  assert.equal(result.offer.terms.timezone, snapshot.terms.timezone);
+  assert.ok(!Object.hasOwn(result.offer.terms, "locationIds"));
+});
+
 test("category and coupon search cannot use unpublished draft terms", async () => {
   const f = fixture();
   assert.deepEqual((await f.service.shops({ category: "FASHION" })).shops, []);

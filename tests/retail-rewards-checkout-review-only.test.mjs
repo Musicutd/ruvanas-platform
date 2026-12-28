@@ -202,6 +202,28 @@ test("the last staff check catches revocation during a review, even after the co
   assert.equal(f.data.receipts.length, 0);
 });
 
+test("review-only rejects an outstanding code when the final lookup crosses into an excluded day", async t => {
+  const { f, send } = setup(t), midnight = new Date("2026-11-14T23:00:00Z");
+  f.now = new Date(+midnight - 1000);
+  Object.assign(f.env, pilotWindowFixture(+f.now));
+  f.data.claims[0].expiresAt = new Date(+midnight + 3600_000);
+  f.data.snapshots[0].terms.eligibleWeekdays = [6];
+  const { token, tokenExpiresAt } = await send("credential", {});
+  assert.equal(tokenExpiresAt, midnight.toISOString());
+  // Simulate an uncapped credential so the final weekday check stands on its own.
+  f.data.tokens[0].expiresAt = new Date(+midnight + 60_000);
+  const lookup = f.db.rewardClaimToken.findFirst;
+  let lookups = 0;
+  f.db.rewardClaimToken.findFirst = async query => {
+    const row = await lookup(query);
+    if (++lookups === 3) f.now = midnight;
+    return row;
+  };
+  await assert.rejects(send("validate", scan(token)), { code: "CLAIM_UNAVAILABLE" });
+  assert.equal(f.now, midnight);
+  assert.equal(f.data.receipts.length, 0);
+});
+
 test("expired codes and expired sessions cannot be mistaken for successful reviews", async t => {
   const { f, handlers, post, send } = setup(t);
   const { token, tokenExpiresAt } = await send("credential", {});
