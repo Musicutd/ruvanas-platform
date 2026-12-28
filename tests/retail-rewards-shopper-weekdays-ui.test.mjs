@@ -28,7 +28,7 @@ test("the voucher's local midnight changes eligibility independently of uses and
   assert.deepEqual({ ...before, offDay: false }, after);
   assert.equal(before.disabled, false);
   assert.equal(before.usesLeft, 7);
-  const [saved] = connectedWalletCards([{ id: "saved", status: "AVAILABLE", shop, offer }]);
+  const [saved] = connectedWalletCards([{ id: "saved", status: "AVAILABLE", shop, offer }], sunday);
   assert.equal(saved.weekdays, label);
   assert.equal(saved.savedId, "saved");
   const allDays = { ...offer, terms: { ...terms, eligibleWeekdays: [1, 2, 3, 4, 5, 6, 7] } };
@@ -62,8 +62,7 @@ function load(path, react = React, clock = () => sunday, globals = {}) {
   const mocks = { react, "@/lib/retail-rewards/vivid-voucher-ui.mjs": cards, "@/lib/retail-rewards/checkout-ui.mjs": checkout,
     "./ShopperVoucherDashboard": () => null, "./ConnectedShopBrowsePane": { ConnectedPagination: () => null },
     "./ShopperClaimsClient": { ClaimOfferAction: () => "Claim now" }, "@/lib/retail-rewards/offer-contracts.mjs": offers,
-    "@/lib/retail-rewards/connected-voucher-ui.mjs": { ...connected,
-      connectedWalletCards: items => items.map(item => connectedVoucherCard(item.shop, item.offer, clock())) },
+    "@/lib/retail-rewards/connected-voucher-ui.mjs": connected,
     "@/lib/retail-rewards/checkout-qr.mjs": qr, "@/lib/retail-rewards/receipt-contracts.mjs": receipts,
     "@/lib/retail-rewards/offer-ui.mjs": offerUi, "@/lib/retail-rewards/checkout-scanner.mjs": {},
     "@/lib/retail-rewards/reversal-ui.mjs": {}, "./ShopperChrome": { ShopperHeader: () => null, ShopperNav: () => null },
@@ -100,11 +99,17 @@ test("the open shopper dialog and wallet cross Malta midnight locally without re
   };
   const document = Object.assign(new EventTarget(), { hidden: false });
   const Dashboard = load("rewards/ConnectedShopperDashboard", hooks, () => now, {
-    document, window: Object.assign(new EventTarget(), { location: {} }), Date: { now: () => now.getTime() },
+    document, window: Object.assign(new EventTarget(), { location: {} }),
+    Date: class extends Date {
+      constructor(...args) { super(...(args.length ? args : [now.getTime()])); }
+      static now() { return now.getTime(); }
+    },
     setTimeout(fn, ms) { timers.set(fn, ms); return fn; }, clearTimeout(fn) { timers.delete(fn); }
   }).default;
-  const props = { enableClaims: true, initialSavings: {}, initialWallet: { ok: true, items: [{ shop, offer }] },
-    transport: async path => { requests.push(path); return { ok: true, shop, offer }; } };
+  const timed = { ...offer, terms: { ...terms, endsAt: "2026-11-22T23:01:17.000Z" } };
+  const props = { enableClaims: true, initialSavings: {}, initialWallet: { ok: true, savedCount: 1,
+    items: [{ id: "saved", status: "AVAILABLE", shop, offer: timed }] },
+    transport: async path => { requests.push(path); return { ok: true, shop, offer: timed }; } };
   function draw() {
     cursor = 0;
     const tree = Dashboard(props);
@@ -113,6 +118,7 @@ test("the open shopper dialog and wallet cross Malta midnight locally without re
   }
   const before = draw();
   assert.equal(before.walletCards[0].offDay, true);
+  assert.equal(before.walletCards[0].today, false);
   await before.onRedeem(before.walletCards[0]);
   assert.match(renderToStaticMarkup(draw().children), /Not valid today/);
   assert.deepEqual([...timers.values()], [1000]);
@@ -122,8 +128,22 @@ test("the open shopper dialog and wallet cross Malta midnight locally without re
   assert.equal(changes, count + 1);
   const after = draw();
   assert.equal(after.walletCards[0].offDay, false);
+  assert.equal(after.walletCards[0].today, true);
   assert.match(renderToStaticMarkup(after.children), /Claim now/);
   assert.deepEqual([...timers.values()], [60_000]);
+  now = new Date("2026-11-22T23:01:00Z");
+  [...timers.keys()][0]();
+  assert.equal(draw().walletCards.length, 1);
+  assert.deepEqual([...timers.values()], [17_000]);
+  now = new Date(timed.terms.endsAt);
+  [...timers.keys()][0]();
+  const expired = draw();
+  assert.equal(expired.walletCards.length, 0);
+  assert.equal(expired.walletState.unavailable, 1);
+  assert.equal(expired.savedCount, 1);
+  assert.match(renderToStaticMarkup(expired.walletFooter), /Remove unavailable voucher 1/);
+  assert.match(renderToStaticMarkup(expired.children), /This offer has expired/);
+  assert.doesNotMatch(renderToStaticMarkup(expired.children), /Claim now/);
   document.hidden = true;
   document.dispatchEvent(new Event("visibilitychange"));
   assert.equal(timers.size, 0);

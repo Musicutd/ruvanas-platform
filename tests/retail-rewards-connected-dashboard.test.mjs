@@ -61,6 +61,10 @@ function mount({ handler, initialWallet, failWallet = false, bookmarks = new Map
   const document = Object.assign(new EventTarget(), { hidden: false });
   const window = Object.assign(new EventTarget(), { location: { assign() {}, replace() {} } });
   vm.runInNewContext(code, { module, exports: module.exports, Intl, AbortController, setTimeout, clearTimeout, document, window,
+    Date: class extends Date {
+      constructor(...args) { super(...(args.length ? args : [NOW])); }
+      static now() { return Date.parse(NOW); }
+    },
     require(name) { if (Object.hasOwn(mocks, name)) return mocks[name]; if (name.startsWith("react/jsx-")) return require(name); if (name.startsWith("@babel/runtime/")) return require(`next/dist/compiled/${name}`); throw new Error(`Unexpected dependency ${name}`); } });
   const Component = module.exports.default, props = { initialData: preview.initialData, initialWallet: initialWallet || { ok: true, items: [], page: 1, hasMore: false, savedCount: 0 }, initialSavings: preview.initialSavings(), transport, enableClaims, enableBilling, qrTestOnly, reviewOnly, enableSignOut: true, onSignOut() {} };
   const render = () => { cursor = 0; tree = Component(props); while (effects.length) effects.shift()(); return tree; };
@@ -69,6 +73,17 @@ function mount({ handler, initialWallet, failWallet = false, bookmarks = new Map
   const openShop = async () => { pane().actions.chooseLocation({ locality: "Sliema", countryCode: "MT" }); render(); await pane().actions.chooseCategory("FASHION"); render(); await pane().actions.shop("urban-edit"); render(); await flush(); };
   const unmount = () => { unmounted = true; for (const cell of cells) cell?.cleanup?.(); };
   render(); render(); return { render, flush, pane, openShop, requests, bookmarks, unmount, preview, document, window, setFailWallet(value) { failedWallet = value; }, get tree() { return tree; }, get afterUnmount() { return afterUnmount; } };
+}
+
+function elementsIn(root) {
+  const elements = [];
+  function visit(node) {
+    if (Array.isArray(node)) return node.forEach(visit);
+    if (!React.isValidElement(node)) return;
+    elements.push(node); visit(node.props.children);
+  }
+  visit(root);
+  return elements;
 }
 
 async function simulateRedemption(h, card) {
@@ -226,12 +241,16 @@ test("returning to the wallet mid-pagination keeps the newly requested page", as
     if (path === "/api/rewards/saved-wallet?page=2" && !release) return new Promise(resolve => { release = resolve; });
   } });
   t.after(() => h.unmount());
-  const pages = () => h.tree.props.walletFooter.props.children[2].props;
+  const pages = () => elementsIn(h.tree.props.walletFooter).find(node => node.props.label === "Saved wallet").props;
   const next = pages().onPage(2);
+  h.render();
+  assert.equal(h.tree.props.walletState.busy, true);
   h.tree.props.onViewChange("wallet");
   await h.flush();
   release(); await next; await h.flush();
   assert.equal(pages().page, 2);
+  assert.equal(h.tree.props.walletState.paged, true);
+  assert.equal(h.tree.props.walletState.busy, false);
   assert.ok(!h.requests.some(r => r.path === "/api/rewards/saved-wallet?page=1"));
 });
 
@@ -291,6 +310,8 @@ test("failed use refresh clears stale cards, allows retry, and on session expiry
   h.tree.props.children.props.onClose(); await h.flush();
   assert.equal(h.tree.props.cards.length, 0); assert.equal(h.tree.props.walletCards.length, 0);
   assert.equal(h.tree.props.totalSavedMinor, null); assert.equal(h.tree.props.onRedeem, undefined);
+  assert.equal(h.tree.props.walletState.accessUnavailable, true);
+  assert.ok(elementsIn(h.tree.props.accountActions).some(node => node.props.href === "/rewards/sign-in"));
   const before = h.requests.length;
   h.window.dispatchEvent(new Event("focus")); await new Promise(resolve => setTimeout(resolve, 75));
   assert.equal(h.requests.length, before);
@@ -349,20 +370,77 @@ test("saved cards remove through Next, refresh to two and re-save to three witho
   assert.ok(![...h.requests, ...reload.requests].some(row => /\/(claims|redeem|redemption)/.test(row.path)));
 });
 
+test("removal locks all wallet changes and paging until completion and recovers after failure", async t => {
+  const items = ["old-a", "old-b"].map(id => ({ id, status: "UNAVAILABLE", savedAt: NOW }));
+  let release, hold = true;
+  const h = mount({ bookmarks: new Map(items.map(item => [item.id, item])),
+    initialWallet: { ok: true, items, page: 1, hasMore: true, savedCount: 27 },
+    handler: request => request.method === "DELETE" && hold ? new Promise(resolve => { release = resolve; }) : undefined });
+  t.after(() => h.unmount());
+  const controls = () => elementsIn(h.tree.props.walletFooter);
+  const buttons = () => controls().filter(node => node.type === "button");
+  const removals = buttons().filter(node => node.props.children === "Remove");
+  assert.equal(removals.length, 2);
+  const pending = removals[0].props.onClick(); h.render();
+  assert.equal(h.tree.props.walletState.busy, true);
+  assert.ok(buttons().every(node => node.props.disabled));
+  assert.equal(controls().find(node => node.props.label === "Saved wallet").props.busy, true);
+  await removals[1].props.onClick();
+  assert.equal(h.requests.filter(request => request.method === "DELETE").length, 1);
+  release({ ok: false, code: "UNAVAILABLE" }); await pending; h.render();
+  assert.equal(h.tree.props.walletState.busy, false);
+  assert.equal(h.tree.props.walletState.unavailable, 2);
+  assert.ok(buttons().every(node => !node.props.disabled));
+  assert.ok(elementsIn(h.tree.props.accountActions).some(node => node.props.role === "alert"));
+  hold = false;
+  await buttons().find(node => node.props.children === "Remove").props.onClick(); h.render();
+  assert.equal(h.tree.props.walletState.unavailable, 1);
+  assert.ok(h.bookmarks.has("old-b"));
+  assert.equal(h.tree.props.walletState.busy, false);
+});
+
+test("removing the only visible card stays busy while the updated count is on its way", async t => {
+  let release, hold = false;
+  const h = mount({ handler: request => hold && request.path.startsWith("/api/rewards/saved-wallet?")
+    ? new Promise(resolve => { release = resolve; }) : undefined });
+  t.after(() => h.unmount()); await h.openShop();
+  const card = h.tree.props.cards[0];
+  await h.tree.props.onToggleSave(card.id); h.render();
+  assert.equal(h.tree.props.walletCards.length, 1);
+  hold = true;
+  const pending = h.tree.props.onToggleSave(card.id); await h.flush();
+  assert.equal(h.tree.props.walletCards.length, 0);
+  assert.equal(h.tree.props.walletState.busy, true);
+  assert.equal(h.tree.props.canSaveCard(card), false);
+  release(); await pending; h.render();
+  assert.equal(h.tree.props.savedCount, 0);
+  assert.equal(h.tree.props.walletState.busy, false);
+  assert.equal(h.tree.props.canSaveCard(card), true);
+});
+
 test("unavailable saved vouchers remove through Next and stay absent after refresh", async t => {
   const unavailable = { id: "saved-unavailable", status: "UNAVAILABLE", savedAt: NOW };
   const bookmarks = new Map([["unavailable", unavailable]]);
   const h = mount({ bookmarks, initialWallet: { ok: true, items: [unavailable], page: 1, hasMore: false, savedCount: 1 } });
   t.after(() => h.unmount());
   const savings = h.tree.props.totalSavedMinor;
-  const sections = () => h.tree.props.walletFooter.props.children[1];
-  assert.equal(sections().length, 1);
-  await sections()[0].props.children.find(child => child?.type === "button").props.onClick(); h.render();
-  assert.equal(h.bookmarks.size, 0); assert.equal(h.tree.props.savedCount, 0); assert.equal(sections().length, 0);
+  const details = () => elementsIn(h.tree.props.walletFooter).find(node => node.type === "details");
+  assert.equal(h.tree.props.savedCount, 1);
+  assert.equal(h.tree.props.walletState.unavailable, 1);
+  assert.equal(h.tree.props.walletCards.length, 0);
+  assert.ok(details() && !details().props.open);
+  const actions = elementsIn(details()).filter(node => node.type === "button" &&
+    /^Remove unavailable voucher 1\b/.test(node.props["aria-label"]));
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].props.disabled, false);
+  await actions[0].props.onClick(); h.render();
+  assert.equal(h.bookmarks.size, 0); assert.equal(h.tree.props.savedCount, 0); assert.equal(details(), undefined);
+  assert.equal(h.tree.props.walletState.unavailable, 0);
   const remove = h.requests.find(row => row.method === "DELETE");
+  assert.equal(remove.path, "/api/rewards/saved-wallet/saved-unavailable");
   assert.deepEqual(JSON.parse(remove.body), {}); assert.equal(remove.headers["Content-Type"], "application/json");
   h.tree.props.onViewChange("wallet"); await h.flush();
-  assert.equal(h.tree.props.savedCount, 0); assert.equal(sections().length, 0);
+  assert.equal(h.tree.props.savedCount, 0); assert.equal(details(), undefined);
   assert.equal(h.tree.props.totalSavedMinor, savings);
   assert.ok(!h.requests.some(row => /\/(claims|redeem|redemption)/.test(row.path)));
 });
@@ -472,14 +550,7 @@ test("connected review-only checkout keeps the test mode from cards through the 
   await h.tree.props.onRedeem(h.tree.props.cards[0]); h.render();
   const dialog = h.tree.props.children;
   assert.equal(dialog.props.reviewOnly, true);
-  const elements = [];
-  function visit(node) {
-    if (Array.isArray(node)) return node.forEach(visit);
-    if (!React.isValidElement(node)) return;
-    elements.push(node); visit(node.props.children);
-  }
-  visit(dialog.type(dialog.props));
-  const claim = elements.find(node => node.type.name === "ClaimOfferAction");
+  const claim = elementsIn(dialog.type(dialog.props)).find(node => node.type.name === "ClaimOfferAction");
   assert.equal(claim.props.reviewOnly, true);
   assert.equal(claim.props.qrTestOnly, false);
   assert.equal(h.requests.some(row => row.path.includes("/claims")), false);
@@ -581,6 +652,21 @@ test("existing account navigation has a focusable account destination with sign-
   assert.equal(account.props["aria-label"], "Your Rewards account");
   assert.ok(account.props.children.some(child => child?.type === "button" && child.props.children === "Sign out of Rewards"));
   h.unmount();
+});
+
+test("the account still opens issued vouchers and receipts when claims are enabled", t => {
+  for (const enableClaims of [false, true]) {
+    const h = mount({ enableClaims }); t.after(() => h.unmount());
+    const links = elementsIn(h.tree.props.accountActions).filter(node => node.type === "a" && node.props.href === "/rewards/wallet");
+    assert.equal(links.length, enableClaims ? 1 : 0);
+    if (enableClaims) {
+      assert.match(links[0].props.children, /Issued vouchers & receipts/);
+      const visits = [];
+      h.window.location.assign = path => visits.push(path);
+      links[0].props.onClick({ preventDefault() {} });
+      assert.deepEqual(visits, ["/rewards/wallet"]);
+    }
+  }
 });
 
 test("subscription testing appears only with its explicit gate and disappears on access loss", async () => {

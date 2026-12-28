@@ -18,29 +18,32 @@ const initialBrowse = () => ({ step: "locations", location: null, category: null
 const unavailable = "We couldn’t load this right now. Please try again.";
 const accessDeniedCodes = new Set(["UNAUTHENTICATED", "FORBIDDEN", "NOT_ENTITLED", "FEATURE_DISABLED"]);
 
-// Re-evaluate the displayed days on minute boundaries, including midnight in
-// non-whole-hour zones. No network refresh, claim or code request is needed.
-function useVoucherClock(enabled) {
+// Keep weekday changes and exact offer expiries in sync without polling.
+function useVoucherClock(enabled, nextExpiry) {
   const [, tick] = useState(0);
   useEffect(() => {
     if (!enabled) return;
     let timer;
     function schedule() {
-      if (!document.hidden) timer = setTimeout(update, 60_000 - (Date.now() % 60_000));
+      if (document.hidden) return;
+      const now = Date.now();
+      const untilMinute = 60_000 - (now % 60_000);
+      timer = setTimeout(update, Math.min(untilMinute, Math.max(0, nextExpiry - now)));
     }
     function update() {
       clearTimeout(timer);
       if (document.hidden) return;
       tick(value => value + 1);
-      schedule();
+      // Crossing the expiry changes nextExpiry on the following render.
+      if (Date.now() < nextExpiry) schedule();
     }
     schedule();
     document.addEventListener("visibilitychange", update);
     return () => { clearTimeout(timer); document.removeEventListener("visibilitychange", update); };
-  }, [enabled]);
+  }, [enabled, nextExpiry]);
 }
 
-function CheckoutDialog({ checkout, enableClaims, qrTestOnly, reviewOnly, transport, onClose }) {
+function CheckoutDialog({ checkout, expired, enableClaims, qrTestOnly, reviewOnly, transport, onClose }) {
   const panel = useRef(null), close = useRef(null);
   useEffect(() => {
     const previous = document.activeElement;
@@ -59,13 +62,13 @@ function CheckoutDialog({ checkout, enableClaims, qrTestOnly, reviewOnly, transp
   }, []);
   const { shop, offer } = checkout, summary = offer ? shopperCouponSummary(offer.terms) : null;
   const usage = offer ? shopperVoucherUsage(offer) : null;
-  const checkoutEnabled = enableClaims && !(summary?.offDay ?? checkout.card.offDay);
+  const checkoutEnabled = enableClaims && !expired && !(summary?.offDay ?? checkout.card.offDay);
   return <div className={styles.overlay}><section className={styles.dialog} role="dialog" aria-modal="true" aria-labelledby="connected-checkout-title" ref={panel} tabIndex={-1}><div className={styles.dialogTop}><div><small>{shop?.name || checkout.card.shopName}</small><h2 id="connected-checkout-title">{offer?.terms.title || (checkoutEnabled ? "Prepare your voucher" : "Voucher terms")}</h2></div><button type="button" ref={close} onClick={onClose} aria-label={checkoutEnabled ? "Close voucher checkout" : "Close voucher terms"}>Close</button></div>
     {checkout.loading && <p role="status">Checking the current offer and your uses…</p>}{checkout.error && <p className={styles.notice} role="alert">{checkout.error}</p>}
     {offer && <><p><strong>{summary.benefit}</strong> · {summary.spend}</p><p>{usage.label} · {summary.daily}</p><p>Valid {summary.starts} to {summary.ends} ({offer.terms.timezone}).</p>
       {summary.weekdays && <p className={styles.notice}>{summary.offDay && <strong>Not valid today. </strong>}Valid only on {summary.weekdays}.</p>}
       <details open={summary.offDay || (!qrTestOnly && !reviewOnly)}><summary>Terms and conditions</summary><p className={styles.terms}>{offer.terms.legalTerms}</p>{offer.terms.exclusions && <p className={styles.terms}><strong>Exclusions: </strong>{offer.terms.exclusions}</p>}<p>{summary.combinable}. {summary.pause}</p></details>
-      {usage.exhausted ? <p className={styles.notice}>You’ve used all your redemptions for this offer.</p> : checkoutEnabled ? <ClaimOfferAction qrTestOnly={qrTestOnly} reviewOnly={reviewOnly} key={`${shop.slug}:${offer.slug}:${offer.revision}:${qrTestOnly}:${reviewOnly}`} shopSlug={shop.slug} offer={offer} transport={transport} /> : !enableClaims && <p className={styles.notice}>Checkout is not available right now. You can still browse offers and save vouchers.</p>}
+      {expired ? <p className={styles.notice} role="status">This offer has expired.</p> : usage.exhausted ? <p className={styles.notice}>You’ve used all your redemptions for this offer.</p> : checkoutEnabled ? <ClaimOfferAction qrTestOnly={qrTestOnly} reviewOnly={reviewOnly} key={`${shop.slug}:${offer.slug}:${offer.revision}:${qrTestOnly}:${reviewOnly}`} shopSlug={shop.slug} offer={offer} transport={transport} /> : !enableClaims && <p className={styles.notice}>Checkout is not available right now. You can still browse offers and save vouchers.</p>}
     </>}
   </section></div>;
 }
@@ -78,6 +81,7 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
   const [browseBusy, setBrowseBusy] = useState(false), [browseError, setBrowseError] = useState("");
   const [wallet, setWallet] = useState(initialWallet?.ok ? initialWallet : emptyWallet), [walletReady, setWalletReady] = useState(Boolean(initialWallet?.ok));
   const [walletBusy, setWalletBusy] = useState(false), [walletError, setWalletError] = useState("");
+  const [walletChanging, setWalletChanging] = useState(false);
   const [savedStatus, setSavedStatus] = useState({}), [statusReady, setStatusReady] = useState(false);
   const [savings, setSavings] = useState(initialSavings), [checkout, setCheckout] = useState(null);
   const [signingOut, setSigningOut] = useState(false), [signedOut, setSignedOut] = useState(false), [accountError, setAccountError] = useState("");
@@ -88,7 +92,7 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
   const refreshAfterSave = useRef(false), walletPage = useRef(wallet.page || 1);
   browseRef.current = browse; walletRef.current = wallet; shopRef.current = shopData; statusRef.current = savedStatus;
   function cancel(lane) { const previous = lanes.current.get(lane); previous?.controller.abort(); if (previous) clearTimeout(previous.timer); lanes.current.delete(lane); }
-  function cancelAll() { clearTimeout(returnTimer.current); refreshAfterSave.current = false; for (const lane of [...lanes.current.keys()]) cancel(lane); generation.current++; }
+  function cancelAll() { clearTimeout(returnTimer.current); saving.current = false; refreshAfterSave.current = false; for (const lane of [...lanes.current.keys()]) cancel(lane); generation.current++; }
   function begin(lane) {
     cancel(lane); const controller = new AbortController(), epoch = generation.current;
     const entry = { controller, timer: setTimeout(() => controller.abort(), 15000) }; lanes.current.set(lane, entry);
@@ -101,7 +105,7 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
     // All private projections share one shopper authority. A revoked membership
     // must invalidate every lane, including a checkout child and late responses.
     accessLost.current = true; cancelAll(); setAccessUnavailable(true);
-    setWallet(emptyWallet); setWalletReady(false); setWalletBusy(false); setWalletError("");
+    setWallet(emptyWallet); setWalletReady(false); setWalletBusy(false); setWalletChanging(false); setWalletError("");
     setSavedStatus({}); setStatusReady(false); setSavings(null); setCheckout(null);
     setBrowse(initialBrowse()); setLocationsData(emptyLocations); setShopsData(emptyShops); setShopData(null); setBrowseBusy(false); setBrowseError("");
     setAccountError("Shopper access is no longer available. Please sign in again.");
@@ -171,9 +175,15 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
     refreshWallet(undefined, false, !query);
     refreshSavings();
   }
+  function beginSave() {
+    saving.current = true; setWalletChanging(true);
+    cancel("wallet"); cancel("status"); setWalletBusy(false); setStatusReady(false);
+    return begin("save");
+  }
   function finishSave(job) {
+    if (!job.current()) { job.finish(); return; }
     job.finish();
-    saving.current = false;
+    saving.current = false; setWalletChanging(false);
     if (refreshAfterSave.current) {
       refreshAfterSave.current = false;
       refreshDashboard();
@@ -246,17 +256,21 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
     }, () => readShop(query), resetShop);
   }
   const cards = connectedVoucherCards(shopData?.shop, shopData?.offers);
-  const walletCards = connectedWalletCards(wallet.items);
+  const now = new Date();
+  const walletCards = connectedWalletCards(wallet.items, now);
   const dialogDays = checkout?.offer?.terms?.eligibleWeekdays;
+  const dialogEnd = Date.parse(checkout?.offer?.terms?.endsAt);
+  const nextExpiry = Math.min(dialogEnd > now.getTime() ? dialogEnd : Infinity,
+    ...walletCards.map(card => Date.parse(card.expiresAt)));
   useVoucherClock(!signingOut && !signedOut && !accessUnavailable &&
-    (cards.some(card => card.weekdays) || walletCards.some(card => card.weekdays) || dialogDays?.length < 7));
+    (cards.some(card => card.weekdays) || Number.isFinite(nextExpiry) || dialogDays?.length < 7), nextExpiry);
   const savedIds = [...new Set([...Object.entries(savedStatus).filter(([, id]) => Boolean(id)).map(([key]) => key), ...walletCards.map(card => card.id)])];
   async function toggleSave(id) {
     if (accessLost.current || saving.current || signingOutRef.current || signedOut) return false;
     const card = [...cards, ...walletCards].find(row => row.id === id); if (!card) return false;
     const savedId = statusRef.current[id] || card.savedId;
     if (!savedId && !statusReady) return false;
-    saving.current = true; cancel("wallet"); cancel("status"); setWalletBusy(false); setStatusReady(false); const job = begin("save");
+    const job = beginSave();
     try {
       const body = await connectedRequest(transport, savedId ? `/api/rewards/saved-wallet/${encodeURIComponent(savedId)}` : "/api/rewards/saved-wallet", { method: savedId ? "DELETE" : "POST", body: savedId ? {} : { shopSlug: card.shopSlug, offerSlug: card.offerSlug }, signal: job.signal });
       if (!job.current()) return false;
@@ -271,7 +285,7 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
   }
   async function removeUnavailable(id) {
     if (accessLost.current || saving.current || signingOutRef.current) return;
-    saving.current = true; cancel("wallet"); cancel("status"); setWalletBusy(false); setStatusReady(false); const job = begin("save");
+    const job = beginSave();
     try { await connectedRequest(transport, `/api/rewards/saved-wallet/${encodeURIComponent(id)}`, { method: "DELETE", body: {}, signal: job.signal }); if (job.current()) { await refreshWallet(walletRef.current.page > 1 && walletRef.current.items.length === 1 ? walletRef.current.page - 1 : walletRef.current.page, true); if (shopRef.current) await refreshStatus(shopRef.current.shop, shopRef.current.offers, true); } }
     catch (problem) { if (job.current() && !clearDeniedAccess(problem)) setWalletError("That removal could not be confirmed. Refresh and try again."); }
     finally { finishSave(job); }
@@ -290,7 +304,7 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
   function closeCheckout() { cancel("checkout"); setCheckout(null); refreshDashboard(); }
   async function signOut() {
     if (signingOutRef.current) return;
-    signingOutRef.current = true; setSigningOut(true); setAccountError(""); cancelAll(); setCheckout(null); setBrowseBusy(false); setWalletBusy(false);
+    signingOutRef.current = true; setSigningOut(true); setAccountError(""); cancelAll(); setCheckout(null); setBrowseBusy(false); setWalletBusy(false); setWalletChanging(false);
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 15000);
     try {
       await connectedRequest(transport, "/api/rewards/auth/logout", { method: "POST", body: {}, signal: controller.signal });
@@ -303,10 +317,38 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
   }
   const actions = { locations: showLocations, categories: showCategories, chooseLocation, chooseCategory, shops: showShops, shop: openShop, field: (name, value) => setBrowse(current => ({ ...current, [name]: value })), retry: () => retry.current() };
   const accountActions = <section id="account" ref={accountPanel} tabIndex={-1} aria-label="Your Rewards account" className={styles.accountActions}><a href="/rewards/savings" onClick={event => { event.preventDefault(); navigate("/rewards/savings"); }}>My savings</a>{enableClaims && <a href="/rewards/wallet" onClick={event => { event.preventDefault(); navigate("/rewards/wallet"); }}>Issued vouchers & receipts</a>}{enableBilling === true && !accessUnavailable && !signingOut && !signedOut && <a href="/rewards/subscription" onClick={event => { event.preventDefault(); navigate("/rewards/subscription"); }}>Subscription test</a>}{enableSignOut && <button type="button" disabled={signingOut} onClick={signOut}>{signingOut ? "Signing out…" : "Sign out of Rewards"}</button>}{accountError && <p role="alert">{accountError}</p>}{accessUnavailable && <a href="/rewards/sign-in">Sign in to Rewards</a>}{walletError && <p role="alert">{walletError}</p>}</section>;
-  const walletNotice = <>{walletBusy ? <p role="status">Refreshing your saved wallet…</p> : <p>{walletReady ? `${wallet.savedCount} saved in your shopper account. ` : "Your wallet is not available yet. "}Saving doesn’t use a voucher. Issued checkout codes and receipts are separate.</p>}{walletError && <p role="alert">{walletError}</p>}</>;
-  const walletFooter = <><div className={styles.walletControls}><button type="button" disabled={walletBusy} onClick={refreshDashboard}>Refresh wallet</button>{enableClaims && <a href="/rewards/wallet" onClick={event => { event.preventDefault(); navigate("/rewards/wallet"); }}>Issued vouchers & receipts</a>}</div>{wallet.items.filter(item => item.status === "UNAVAILABLE").map(item => <section key={item.id} className={styles.unavailable}><strong>Saved voucher unavailable</strong><p>This offer or shop is no longer available to browse. You can remove this saved entry.</p><button type="button" onClick={() => removeUnavailable(item.id)}>Remove unavailable voucher</button></section>)}<ConnectedPagination {...wallet} busy={walletBusy} label="Saved wallet" onPage={refreshWallet} />{wallet.hasMore || wallet.page > 1 ? <p>Cards and Stack show this page of your saved wallet.</p> : null}</>;
+  const visibleSavedIds = new Set(walletCards.map(card => card.savedId));
+  const unavailableItems = wallet.items.filter(item => !visibleSavedIds.has(item.id));
+  const walletLocked = walletChanging || walletBusy || accessUnavailable || signingOut;
+  const pagedWallet = wallet.hasMore || wallet.page > 1;
+  const walletNotice = <>
+    {walletChanging ? <p role="status">Updating your wallet…</p> : walletBusy && <p role="status">Refreshing your saved wallet…</p>}
+    {walletReady && pagedWallet && <p className={styles.pageNote}>Page {wallet.page} · Search, sorting and Stack apply to this page.</p>}
+  </>;
+  const walletFooter = <>
+    <div className={styles.walletControls}>
+      <button type="button" disabled={walletLocked} onClick={refreshDashboard}>Refresh wallet</button>
+    </div>
+    {unavailableItems.length > 0 && <details className={styles.unavailable}>
+      <summary>{unavailableItems.length} unavailable {unavailableItems.length === 1 ? "voucher" : "vouchers"}{pagedWallet ? " on this page" : ""}</summary>
+      <p>These saved offers are no longer listed. Removing a favourite keeps your receipts and savings.</p>
+      {unavailableItems.map((item, index) => {
+        const date = Number.isFinite(Date.parse(item.savedAt)) && new Intl.DateTimeFormat("en-GB", {
+          timeZone: "Europe/Malta", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit"
+        }).format(new Date(item.savedAt));
+        return <div key={item.id} className={styles.savedRow}>
+          <span>{date ? `Saved ${date} (Malta)` : `Saved entry ${index + 1}`}</span>
+          <button type="button" aria-label={`Remove unavailable voucher ${index + 1}${date ? ", saved " + date : ""}`}
+            disabled={walletLocked} onClick={() => removeUnavailable(item.id)}>Remove</button>
+        </div>;
+      })}
+    </details>}
+    <ConnectedPagination {...wallet} busy={walletLocked} label="Saved wallet" onPage={refreshWallet} />
+  </>;
   if (signedOut) return <main><h1>Signed out of Rewards</h1><a href="/rewards/sign-in">Shopper sign-in</a></main>;
-  return <ShopperVoucherDashboard detailsOnly={!enableClaims} qrTestOnly={qrTestOnly} reviewOnly={reviewOnly} cards={cards} walletCards={walletCards} savedIds={savedIds} savedCount={walletReady ? wallet.savedCount : undefined} {...connectedSavingsPill(savings)} canSaveCard={card => !accessUnavailable && !signingOut && (Boolean(card.savedId) ? walletReady : statusReady)} onToggleSave={signingOut || accessUnavailable ? undefined : toggleSave} onRedeem={signingOut || accessUnavailable ? undefined : openRedeem} onSavings={() => navigate("/rewards/savings")} onViewChange={refreshDashboard} accountActions={accountActions} walletNotice={walletNotice} walletFooter={walletFooter} locationLabel={browse.location?.locality || "Choose location"} onHome={showLocations} modalOpen={Boolean(checkout)} renderExplore={renderCard => <><ConnectedShopBrowsePane state={browse} locationsData={locationsData} shopsData={shopsData} shopData={shopData} cards={cards} busy={browseBusy || signingOut} error={browseError} actions={actions} renderCard={renderCard} />{browse.step === "shop" && cards.length > 0 && !statusReady && !walletError && <p role="status">Checking your saved wallet…</p>}</>}>
-    {checkout && <CheckoutDialog qrTestOnly={qrTestOnly} reviewOnly={reviewOnly} checkout={checkout} enableClaims={enableClaims && !signingOut && !accessUnavailable} transport={guardedCheckoutTransport} onClose={closeCheckout} />}
+  return <ShopperVoucherDashboard detailsOnly={!enableClaims} qrTestOnly={qrTestOnly} reviewOnly={reviewOnly} cards={cards} walletCards={walletCards}
+    walletState={{ ready: walletReady && !accessUnavailable, busy: walletBusy || walletChanging, accessUnavailable, unavailable: unavailableItems.length, paged: pagedWallet }}
+    savedIds={savedIds} savedCount={walletReady ? wallet.savedCount : undefined} {...connectedSavingsPill(savings)} canSaveCard={card => !walletLocked && (Boolean(card.savedId) ? walletReady : statusReady)} onToggleSave={signingOut || accessUnavailable ? undefined : toggleSave} onRedeem={signingOut || accessUnavailable ? undefined : openRedeem} onSavings={() => navigate("/rewards/savings")} onViewChange={refreshDashboard} accountActions={accountActions} walletNotice={walletNotice} walletFooter={walletFooter} locationLabel={browse.location?.locality} onHome={showLocations} modalOpen={Boolean(checkout)} renderExplore={renderCard => <><ConnectedShopBrowsePane state={browse} locationsData={locationsData} shopsData={shopsData} shopData={shopData} cards={cards} busy={browseBusy || signingOut} error={browseError} actions={actions} renderCard={renderCard} />{browse.step === "shop" && cards.length > 0 && !statusReady && !walletError && <p role="status">Checking your saved wallet…</p>}</>}>
+    {checkout && <CheckoutDialog expired={dialogEnd <= now.getTime()} qrTestOnly={qrTestOnly} reviewOnly={reviewOnly} checkout={checkout} enableClaims={enableClaims && !signingOut && !accessUnavailable} transport={guardedCheckoutTransport} onClose={closeCheckout} />}
   </ShopperVoucherDashboard>;
 }

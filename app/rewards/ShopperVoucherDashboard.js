@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import VividVoucherCard, { voucherAccessibleName } from "./VividVoucherCard";
 import ShopBrowsePane, { initialShopBrowse } from "./ShopBrowsePane";
+import { walletPageCards } from "@/lib/retail-rewards/connected-voucher-ui.mjs";
 import styles from "./shopper-vivid-dashboard.module.css";
 
 export function VividIcon({ name, ...props }) {
@@ -25,18 +26,47 @@ export function VividIcon({ name, ...props }) {
 
 const money = (amount, currency) => new Intl.NumberFormat("en-MT", { style: "currency", currency }).format(amount / 100);
 
-export default function ShopperVoucherDashboard({ cards = [], savedIds = [], walletCards, savedCount, totalSavedMinor = null, savingsLabel, currency = "EUR", onToggleSave, canSaveCard, onRedeem, onSavings, renderExplore, onViewChange, walletNotice, walletFooter, accountActions, locationLabel, onHome, detailsOnly = false, qrTestOnly = false, reviewOnly = false, previewOnly = false, modalOpen = false, children }) {
+function WalletEmpty({ state, count, onExplore, stack }) {
+  const hasSaved = count > 0;
+  let title = stack ? "Your deck is waiting." : "No saved vouchers yet";
+  let message = "Flip a voucher and choose Save to Wallet to keep it here.";
+  if (state?.accessUnavailable) {
+    title = "Shopper access ended";
+    message = "Sign in to Rewards again to see your saved vouchers.";
+  } else if (state?.busy) {
+    title = "Loading your wallet…";
+    message = "Checking your saved vouchers.";
+  } else if (state && !state.ready) {
+    title = "Wallet unavailable";
+    message = "Refresh your wallet to try again.";
+  } else if (hasSaved) {
+    const allUnavailable = !state?.paged && state?.unavailable === count;
+    title = allUnavailable ? (count === 1 ? "Your saved voucher is unavailable" : `All ${count} saved vouchers are unavailable`)
+      : state?.paged ? "No cards to show on this page" : "Your saved cards couldn’t be displayed";
+    message = allUnavailable ? "You can remove unavailable favourites below. Your receipts and savings stay the same."
+      : state?.paged ? "Try another wallet page or refresh your saved vouchers." : "Refresh your wallet to check these offers again.";
+  }
+  return <section className={styles.empty}>
+    <VividIcon name={stack ? "stack" : "wallet"} width="36" height="36" />
+    <h2>{title}</h2><p>{message}</p>
+    {(!state || (state.ready && !state.busy && !state.accessUnavailable)) && <button type="button" onClick={onExplore}>Explore vouchers</button>}
+  </section>;
+}
+
+export default function ShopperVoucherDashboard({ cards = [], savedIds = [], walletCards, savedCount, totalSavedMinor = null, savingsLabel, currency = "EUR", onToggleSave, canSaveCard, onRedeem, onSavings, renderExplore, onViewChange, walletNotice, walletFooter, walletState, accountActions, locationLabel, onHome, detailsOnly = false, qrTestOnly = false, reviewOnly = false, previewOnly = false, modalOpen = false, children }) {
   const [theme, setTheme] = useState("dark"), [view, setView] = useState("explore");
   const [search, setSearch] = useState(""), [browseState, setBrowseState] = useState(initialShopBrowse);
   const [selectedId, setSelectedId] = useState(null), [toast, setToast] = useState("");
+  const [todayOnly, setTodayOnly] = useState(false), [sort, setSort] = useState("today");
   const heading = useRef(null), stackCard = useRef(null), pendingSaves = useRef(new Set());
   useEffect(() => { if (!toast) return; const timer = setTimeout(() => setToast(""), 3200); return () => clearTimeout(timer); }, [toast]);
   useEffect(() => { heading.current?.focus({ preventScroll: true }); }, [view]);
-  const saved = new Set(savedIds), query = search.trim().toLowerCase();
+  const saved = new Set(savedIds);
   const deck = walletCards === undefined ? cards.filter(card => saved.has(card.id)) : walletCards;
-  const count = Number.isSafeInteger(savedCount) && savedCount >= 0 ? savedCount : savedIds.length;
-  const matching = deck.filter(card => !query || [card.shopName, card.subtitle, card.benefit, card.category].join(" ").toLowerCase().includes(query));
-  function resetBrowse() { setBrowseState(initialShopBrowse()); setView("explore"); setSearch(""); onHome?.(); onViewChange?.("explore"); }
+  const count = Number.isSafeInteger(savedCount) && savedCount >= 0 ? savedCount : walletState ? 0 : savedIds.length;
+  const todayCount = view === "wallet" ? deck.filter(card => card.today === true).length : 0;
+  const matching = view === "wallet" ? walletPageCards(deck, { search, todayOnly, sort: walletState ? sort : "saved" }) : [];
+  function resetBrowse() { setBrowseState(initialShopBrowse()); setView("explore"); setSearch(""); setTodayOnly(false); onHome?.(); onViewChange?.("explore"); }
   const activeIndex = Math.max(0, deck.findIndex(card => card.id === selectedId));
   const active = deck[activeIndex];
   const fanStart = Math.max(0, Math.min(activeIndex - 2, deck.length - 5));
@@ -52,7 +82,7 @@ export default function ShopperVoucherDashboard({ cards = [], savedIds = [], wal
     } catch { setToast("Your wallet could not be updated. Please try again."); }
     finally { pendingSaves.current.delete(card.id); }
   }
-  function changeView(next) { setSearch(""); setView(next); onViewChange?.(next); }
+  function changeView(next) { setSearch(""); setTodayOnly(false); setView(next); onViewChange?.(next); }
   const renderCard = card => <VividVoucherCard detailsOnly={detailsOnly} qrTestOnly={qrTestOnly} reviewOnly={reviewOnly} key={card.id} card={card} previewOnly={previewOnly} saved={saved.has(card.id)} onSave={onToggleSave && (!canSaveCard || canSaveCard(card)) ? () => saveCard(card) : undefined} onRedeem={onRedeem ? () => onRedeem(card) : undefined} />;
   const knownSavings = Number.isSafeInteger(totalSavedMinor) && totalSavedMinor >= 0;
   const savedLabel = savingsLabel || (knownSavings ? money(totalSavedMinor, currency) : "Not available");
@@ -74,23 +104,54 @@ export default function ShopperVoucherDashboard({ cards = [], savedIds = [], wal
         {qrTestOnly && <p className={styles.walletNote}><strong>QR testing mode</strong> · Scan and replace codes. Voucher uses and savings stay the same.</p>}
         {accountActions && <div className={styles.accountActions}>{accountActions}</div>}
         {view === "explore" && (renderExplore ? renderExplore(renderCard) : <ShopBrowsePane previewOnly={previewOnly} cards={cards} state={browseState} onState={setBrowseState} renderCard={renderCard} />)}
-        {view !== "explore" && <><div className={styles.contextRow}><button type="button" className={styles.location} onClick={resetBrowse}><VividIcon name="pin" />{locationLabel || browseState.location || "Choose location"}</button></div><section className={styles.hero}>
-          <div><p className={styles.eyebrow}>{view === "explore" ? "A LITTLE MORE FOR YOU" : view === "wallet" ? "YOUR COLLECTION" : "YOUR WALLET, REIMAGINED"}</p><h1 tabIndex={-1} ref={heading}>{view === "explore" ? "Explore your next little win." : view === "wallet" ? "Good finds. All yours." : "A pocket full of possibilities."}</h1><p>{view === "explore" ? "Find a favourite. Flip the card. Make your day." : view === "wallet" ? "Your saved vouchers, ready for your next visit." : "Pick a card from your personal collection."}</p></div>
-          <span className={styles.flipHint}><VividIcon name="flip" width="15" height="15" />Tap a card to flip</span>
-        </section></>}
+        {view !== "explore" && <section className={styles.hero}>
+          <div>
+            <p className={styles.eyebrow}>YOUR COLLECTION</p>
+            <h1 tabIndex={-1} ref={heading}>{view === "wallet" ? "My Wallet" : "Stack"}</h1>
+            {walletState?.ready && count > 0 && <p>{count} saved in total{walletState.unavailable > 0 && <> · {walletState.unavailable} unavailable{walletState.paged ? " on this page" : ""}</>}</p>}
+            {previewOnly && <p>{count} saved for this visit.</p>}
+          </div>
+          {locationLabel || browseState.location
+            ? <button type="button" className={styles.location} onClick={resetBrowse}><VividIcon name="pin" />{locationLabel || browseState.location}</button>
+            : deck.length > 0 && <span className={styles.flipHint}><VividIcon name="flip" width="15" height="15" />Tap a card to flip</span>}
+        </section>}
         {view !== "explore" && walletNotice}
-        {view === "wallet" && <>
-          <div className={styles.search}><VividIcon name="search" /><label className={styles.sr} htmlFor="vivid-search">{previewOnly ? "Search vouchers" : "Search this wallet page"}</label><input id="vivid-search" type="search" value={search} onChange={event => setSearch(event.target.value)} placeholder="Search shops, offers or categories…" maxLength={100} autoComplete="off" /><span>{matching.length} {matching.length === 1 ? "find" : "finds"}</span></div>
-          {view === "wallet" && <p className={styles.walletNote}><VividIcon name="wallet" width="16" height="16" />{count} {previewOnly ? "saved for this visit." : "saved in your wallet."} Saving a card doesn’t use a voucher.</p>}
-          <section className={styles.grid} aria-label={view === "wallet" ? "Saved vouchers" : "Available vouchers"}>{matching.map(renderCard)}</section>
-          {matching.length === 0 && <section className={styles.empty}><VividIcon name={view === "wallet" ? "wallet" : "search"} width="36" height="36" /><h2>{view === "wallet" ? "Your next favourite belongs here." : "No matches just yet."}</h2><p>{view === "wallet" ? "Flip a card and select Save to Wallet to keep it here." : "Try another category, shop or search."}</p><button type="button" onClick={() => { setSearch(""); changeView("explore"); }}>Explore vouchers</button></section>}
-        </>}
+        {view === "wallet" && (deck.length === 0 ?
+          <WalletEmpty state={walletState} count={count} onExplore={() => changeView("explore")} /> : <>
+          <div className={styles.search}>
+            <VividIcon name="search" />
+            <label className={styles.sr} htmlFor="vivid-search">{previewOnly ? "Search vouchers" : "Search this wallet page"}</label>
+            <input id="vivid-search" type="search" value={search} onChange={event => setSearch(event.target.value)}
+              placeholder="Search shops or offers" maxLength={100} autoComplete="off" />
+            <span role="status">{matching.length} {matching.length === 1 ? "result" : "results"}</span>
+          </div>
+          {walletState && <div className={styles.walletTools}>
+            <div className={styles.walletFilters} role="group" aria-label="Filter saved vouchers">
+              <button type="button" aria-pressed={!todayOnly} onClick={() => setTodayOnly(false)}>All <span>{deck.length}</span></button>
+              <button type="button" aria-pressed={todayOnly} onClick={() => setTodayOnly(true)}>Today <span>{todayCount}</span></button>
+            </div>
+            <select aria-label="Sort saved vouchers" value={sort} onChange={event => setSort(event.target.value)}>
+              <option value="today">Today first</option>
+              <option value="expiry">Expiring soon</option>
+              <option value="saved">Recently saved</option>
+              <option value="shop">Shop A–Z</option>
+            </select>
+          </div>}
+          {todayOnly && <p className={styles.filterNote}>Today shows offers scheduled now with uses left. Shop limits still apply.</p>}
+          {matching.length ? <section className={styles.grid} aria-label="Saved vouchers">{matching.map(renderCard)}</section> :
+            <section className={styles.empty}>
+              <VividIcon name="search" width="32" height="32" />
+              <h2>{search.trim() ? "No matching vouchers" : "No vouchers for today"}</h2>
+              <p>{walletState?.paged ? "Try another page or show all cards on this page." : "Your saved cards are still in your wallet."}</p>
+              <button type="button" onClick={() => { setSearch(""); setTodayOnly(false); }}>Show all cards</button>
+            </section>}
+        </>)}
         {view === "stack" && <section className={styles.stackSection} aria-label="Stack wallet deck">
           {active ? <><div className={styles.deck}>
             <div className={styles.fan} aria-label="Choose a saved card">{fanDeck.map((card, index) => <button type="button" key={card.id} className={styles.fanCard} data-category={card.category} aria-label={`Select ${voucherAccessibleName(card)} card`} aria-pressed={active.id === card.id} style={{ "--fan-index": index - (fanDeck.length - 1) / 2 }} onClick={() => setSelectedId(card.id)}><span>{card.shopName}</span><small>{card.benefit}</small></button>)}</div>
             <div className={styles.activeCard} ref={stackCard}>{renderCard(active)}</div>
           </div><div className={styles.deckControls}><button type="button" aria-label="Previous card" onClick={() => moveCard(-1)}><VividIcon name="chevron" style={{ transform: "rotate(180deg)" }} /></button><p><strong data-testid="stack-selection">{active.shopName}</strong><span>{activeIndex + 1} of {deck.length} saved cards</span></p><button type="button" aria-label="Next card" onClick={() => moveCard(1)}><VividIcon name="chevron" /></button></div><div className={styles.deckDots}>{deck.map(card => <button type="button" key={card.id} aria-label={`Show ${voucherAccessibleName(card)}`} aria-pressed={active.id === card.id} onClick={() => setSelectedId(card.id)} />)}</div><button type="button" className={styles.openSelected} onClick={() => stackCard.current?.querySelector('button[aria-label^="Flip "]')?.click()}>Open selected card<VividIcon name="flip" width="16" height="16" /></button></>
-            : <section className={styles.empty}><VividIcon name="stack" width="36" height="36" /><h2>Your deck is waiting.</h2><p>Save a few vouchers to build your own stack.</p><button type="button" onClick={() => changeView("explore")}>Find your first voucher</button></section>}
+            : <WalletEmpty stack state={walletState} count={count} onExplore={() => changeView("explore")} />}
         </section>}
         {view !== "explore" && walletFooter}
         <footer className={styles.footer}><span className={styles.footerBrand}>Ruvanas Rewards</span><span>Little savings. More possibilities.</span>{previewOnly && <small>Demo savings update only after a simulated shop confirmation.</small>}</footer>
