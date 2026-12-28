@@ -212,7 +212,7 @@ try {
       await page.getByRole("button", { name: "My vouchers", exact: true }).first().click();
       await page.getByRole("heading", { name: "My vouchers", exact: true }).waitFor();
       await keyboardControlsVisible("wallet", viewport.width);
-      await page.getByRole("button", { name: /^Open coupon / }).first().click();
+      await page.getByRole("button", { name: /^Open voucher for / }).first().click();
       await page.getByRole("button", { name: "Show checkout code", exact: true }).waitFor();
       await keyboardControlsVisible("wallet issued voucher", viewport.width);
       await page.getByRole("button", { name: "Show checkout code", exact: true }).click();

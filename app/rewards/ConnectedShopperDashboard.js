@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import ShopperVoucherDashboard from "./ShopperVoucherDashboard";
 import ConnectedShopBrowsePane, { ConnectedPagination } from "./ConnectedShopBrowsePane";
 import { ClaimOfferAction } from "./ShopperClaimsClient";
+import { useVoucherClock } from "./useVoucherClock";
 import { inspectShopperReply } from "@/lib/retail-rewards/checkout-ui.mjs";
 import { connectedRequest, connectedVoucherCard, connectedVoucherCards, connectedVoucherKey, connectedWalletCards, connectedSavingsPill } from "@/lib/retail-rewards/connected-voucher-ui.mjs";
 import { shopperReadPath, shopperCouponSummary, shopperVoucherUsage } from "@/lib/retail-rewards/shopper-ui.mjs";
@@ -17,31 +18,6 @@ const emptyWallet = { items: [], page: 1, hasMore: false, savedCount: 0 };
 const initialBrowse = () => ({ step: "locations", location: null, category: null, locationSearch: "", shopSearch: "", voucherSearch: "", shopSlug: "" });
 const unavailable = "We couldn’t load this right now. Please try again.";
 const accessDeniedCodes = new Set(["UNAUTHENTICATED", "FORBIDDEN", "NOT_ENTITLED", "FEATURE_DISABLED"]);
-
-// Keep weekday changes and exact offer expiries in sync without polling.
-function useVoucherClock(enabled, nextExpiry) {
-  const [, tick] = useState(0);
-  useEffect(() => {
-    if (!enabled) return;
-    let timer;
-    function schedule() {
-      if (document.hidden) return;
-      const now = Date.now();
-      const untilMinute = 60_000 - (now % 60_000);
-      timer = setTimeout(update, Math.min(untilMinute, Math.max(0, nextExpiry - now)));
-    }
-    function update() {
-      clearTimeout(timer);
-      if (document.hidden) return;
-      tick(value => value + 1);
-      // Crossing the expiry changes nextExpiry on the following render.
-      if (Date.now() < nextExpiry) schedule();
-    }
-    schedule();
-    document.addEventListener("visibilitychange", update);
-    return () => { clearTimeout(timer); document.removeEventListener("visibilitychange", update); };
-  }, [enabled, nextExpiry]);
-}
 
 function CheckoutDialog({ checkout, expired, enableClaims, qrTestOnly, reviewOnly, transport, onClose }) {
   const panel = useRef(null), close = useRef(null);

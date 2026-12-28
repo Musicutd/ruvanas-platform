@@ -69,8 +69,13 @@ function load(path, react = React, clock = () => sunday, globals = {}) {
     "@/lib/retail-rewards/shopper-ui.mjs": { ...shopper, shopperCouponSummary: t => shopper.shopperCouponSummary(t, clock()),
       shopperRedemptionDays: t => shopper.shopperRedemptionDays(t, clock()) } };
   const module = { exports: {} };
-  vm.runInNewContext(code, { module, exports: module.exports, AbortController, setTimeout, clearTimeout, crypto, ...globals,
+  vm.runInNewContext(code, { module, exports: module.exports, AbortController, setTimeout, clearTimeout, crypto,
+    Date: class extends Date {
+      constructor(...args) { super(...(args.length ? args : [clock().getTime()])); }
+      static now() { return clock().getTime(); }
+    }, ...globals,
     require(name) {
+      if (name === "./useVoucherClock") return load("rewards/useVoucherClock", react, clock, globals);
       if (Object.hasOwn(mocks, name)) return mocks[name];
       if (name.endsWith(".module.css")) return {};
       if (name.startsWith("react/jsx-")) return require(name);
