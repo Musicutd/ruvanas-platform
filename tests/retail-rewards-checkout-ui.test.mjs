@@ -79,9 +79,11 @@ const require = createRequire(import.meta.url), React = require("react"), babel 
 const claimsCode = babel.transformSync(readFileSync(new URL("../app/rewards/ShopperClaimsClient.js", import.meta.url), "utf8"), {
   filename: "ShopperClaimsClient.js", babelrc: false, configFile: false, envName: "test", presets: [require.resolve("next/babel")]
 }).code;
-function mountIssuedWallet(transport, { qrTestOnly = false, reviewOnly = false, offer = null, schedule = setTimeout } = {}) {
+function mountIssuedWallet(transport, { qrTestOnly = false, reviewOnly = false, offer = null, schedule = setTimeout, hasMore = false, initialCode } = {}) {
   const fixture = createShopperMobilePreview({ clock: () => new Date("2031-04-16T07:30:00Z"), delayMs: 0 }); fixture.loadSampleWallet();
   const initialData = fixture.initialWallet(), cells = [], effects = []; let cursor = 0, tree;
+  initialData.hasMore = hasMore;
+  if (initialCode) Object.assign(initialData, { ok: false, code: initialCode });
   if (qrTestOnly) initialData.qrTestOnly = true;
   if (reviewOnly) initialData.reviewOnly = true;
   const document = new EventTarget(), window = new EventTarget();
@@ -92,6 +94,7 @@ function mountIssuedWallet(transport, { qrTestOnly = false, reviewOnly = false, 
   };
   const css = { __esModule: true, default: new Proxy({}, { get: (_, name) => String(name) }) };
   const mocks = { react: hooks, "@/lib/retail-rewards/shopper-ui.mjs": shopperUi, "@/lib/retail-rewards/offer-ui.mjs": offerUi,
+    "./useVoucherClock": { useVoucherClock() {} },
     "@/lib/retail-rewards/checkout-ui.mjs": checkoutUi, "@/lib/retail-rewards/reversal-ui.mjs": reversalUi,
     "@/lib/retail-rewards/checkout-qr.mjs": { renderCheckoutQr() {} }, "./ShopperChrome": { ShopperHeader: () => null, ShopperNav: () => null },
     "./shopper-claims.module.css": css, "./shopper-discovery.module.css": css };
@@ -117,6 +120,7 @@ function mountIssuedWallet(transport, { qrTestOnly = false, reviewOnly = false, 
       while (effects.length) effects.shift()();
       return nodes(detail);
     },
+    nodes,
     cards: () => nodes().filter(node => node.type?.name === "WalletClaimCard"),
     issued: () => nodes().find(node => node.type?.name === "IssuedClaim"),
     back: () => nodes().find(node => node.type === "button" && node.props.children === "← Back to my vouchers"),
@@ -124,6 +128,122 @@ function mountIssuedWallet(transport, { qrTestOnly = false, reviewOnly = false, 
     signIn: () => nodes().find(node => node.type === "a" && node.props.href === "/rewards/sign-in"),
     open() { const card = this.cards()[0]; card.props.onOpen(card.props.claim); render(); return this.issued(); } };
 }
+
+test("issued page search and receipt filters stay local, preserve the current page and never request a code", async t => {
+  const paths = [];
+  const h = mountIssuedWallet(async (path, options) => {
+    paths.push([path, options.method]);
+    return Response.json({ ...h.initialData, page: 2, hasMore: false, claims: h.initialData.claims.slice(4) });
+  }, { hasMore: true });
+  t.after(() => h.unmount());
+  const button = name => h.nodes().find(n => n.type === "button" &&
+    (Array.isArray(n.props.children) ? n.props.children[0] : n.props.children) === name);
+  const search = () => h.nodes().find(n => n.type === "input" && n.props.type === "search");
+  const states = () => h.cards().map(n => n.props.state);
+  assert.deepEqual(states(), ["READY", "READY", "REDEEMED", "REVERSED", "EXPIRED", "UNAVAILABLE"]);
+  search().props.onChange({ target: { value: "  HOME  " } }); h.render();
+  assert.deepEqual(states(), ["REVERSED", "UNAVAILABLE"]);
+  button("Receipts").props.onClick(); h.render();
+  assert.deepEqual(states(), ["REVERSED"]);
+  assert.equal(button("Receipts").props["aria-pressed"], true);
+  assert.deepEqual(paths, []);
+  assert.equal(button("Next →").props.disabled, false);
+  await button("Next →").props.onClick(); h.render();
+  assert.equal(search().props.value, "  HOME  ");
+  assert.deepEqual(states(), ["REVERSED"]);
+  h.open();
+  assert.ok(h.detail().some(n => n.type?.name === "Receipt"));
+  assert.ok(!h.detail().some(n => n.type === "button" && n.props.children === "Show checkout code"));
+  await h.back().props.onClick(); h.render();
+  assert.deepEqual(states(), ["REVERSED"]);
+  button("Clear filters").props.onClick(); h.render();
+  assert.equal(search().props.value, "");
+  assert.deepEqual(states(), ["REVERSED", "UNAVAILABLE"]);
+  assert.deepEqual(paths, [["/api/rewards/claims?page=2", "GET"], ["/api/rewards/claims?page=2", "GET"]]);
+});
+
+test("a receipt keeps its original benefit and weekdays, and shows the separate allowance after a correction", t => {
+  const h = mountIssuedWallet(() => assert.fail("receipt details must not request credentials"));
+  t.after(() => h.unmount());
+  const fixture = createShopperMobilePreview({ clock: () => new Date("2026-10-25T00:55:00Z"), delayMs: 0 });
+  const original = fixture.loadSampleWallet().claims[0];
+  assert.equal(original.usage.remaining, 7);
+  assert.ok(fixture.redeemLatest());
+  const redeemed = fixture.initialWallet().claims[0];
+  assert.ok(fixture.reverseLatest());
+  const reversed = fixture.initialWallet().claims[0];
+  reversed.receipt.reversal.reversedAt = "2026-10-25T01:05:00Z";
+  const text = node => React.isValidElement(node) ? text(node.props.children)
+    : Array.isArray(node) ? node.map(text).join("") : typeof node === "string" ? node : "";
+  const select = h.cards()[0].props.onOpen;
+  function detail(claim) {
+    select(claim);
+    const nodes = h.detail();
+    assert.ok(!nodes.some(n => n.type?.name === "ClaimUsage" || n.type?.name === "CheckoutQr" || n.props.children === "Show checkout code"));
+    const receipt = nodes.find(n => n.type?.name === "Receipt");
+    const content = receipt.type(receipt.props);
+    const explore = h.nodes(content).some(n => n.type?.name === "ExploreOffers");
+    return { html: text(content), explore };
+  }
+  const confirmed = detail(redeemed);
+  assert.match(confirmed.html, /6 of 10 uses left/);
+  const corrected = detail(reversed);
+  assert.match(corrected.html, /7 of 10 uses left/);
+  assert.match(corrected.html, /02:55 GMT\+2.*02:05 GMT\+1/);
+  assert.match(corrected.html, /old code stays used/);
+  assert.equal(corrected.explore, true);
+  const manual = h.initialData.claims.find(c => c.status === "REDEEMED");
+  manual.receipt.offerTitle = "Lunch special";
+  manual.receipt.discountMinor = null;
+  Object.assign(manual.terms, { title: "Lunch special", type: "BOGO", buyQuantity: 2, getQuantity: 1, percentBps: null, eligibleWeekdays: [1, 3] });
+  const exhausted = detail(manual);
+  assert.match(exhausted.html, /Buy 2, get 1 free.*Mon, Wed.*Applied manually by the shop.*0 of 10 uses left/);
+  assert.doesNotMatch(exhausted.html, /Not valid today|new voucher/);
+  assert.equal(exhausted.explore, false);
+  const unknown = detail({ ...manual, usage: undefined });
+  assert.match(unknown.html, /Refresh My vouchers/);
+  assert.doesNotMatch(unknown.html, /0 of 10 uses/);
+  assert.equal(unknown.explore, false);
+});
+
+test("a denied page read clears the issued search, results and filters", async t => {
+  const h = mountIssuedWallet(async () => new Response(null, { status: 403 }));
+  t.after(() => h.unmount());
+  const input = h.nodes().find(n => n.type === "input" && n.props.type === "search");
+  input.props.onChange({ target: { value: "urban edit" } }); h.render();
+  assert.equal(h.cards().length, 2);
+  await h.refresh().props.onClick(); h.render();
+  assert.ok(h.signIn());
+  assert.equal(h.cards().length, 0);
+  assert.equal(h.nodes().some(n => n.type === "input" || n.props?.["aria-pressed"] !== undefined), false);
+});
+
+test("an initial expired session immediately hides the list and links to sign-in", async t => {
+  const h = mountIssuedWallet(() => assert.fail("no request after denial"), { initialCode: "UNAUTHENTICATED" });
+  t.after(() => h.unmount());
+  assert.ok(h.signIn());
+  assert.ok(h.refresh().props.disabled);
+  assert.equal(h.cards().length, 0);
+  assert.equal(h.nodes().some(n => n.props.type === "search"), false);
+  await h.refresh().props.onClick();
+});
+
+test("refresh releases a stuck read after 15 seconds and ignores its late list", async t => {
+  let release, timeout, count = 0;
+  const h = mountIssuedWallet(() => ++count === 1 ? new Promise(resolve => { release = resolve; })
+    : { ...h.initialData, claims: h.initialData.claims.slice(0, 1) },
+  { schedule(fn, delay) { assert.equal(delay, 15000); timeout = fn; } });
+  t.after(() => h.unmount());
+  const first = h.refresh().props.onClick(); h.render();
+  assert.ok(h.refresh().props.disabled);
+  timeout(); await first; h.render();
+  assert.equal(h.refresh().props.disabled, false);
+  assert.ok(h.nodes().some(n => n.props.role === "alert" && /timed out/.test(n.props.children)));
+  await h.refresh().props.onClick(); h.render();
+  assert.equal(h.cards().length, 1);
+  release(h.initialData); await new Promise(resolve => setImmediate(resolve)); h.render();
+  assert.equal(h.cards().length, 1);
+});
 
 test("returning from an issued voucher reads the current claim status instead of restoring the old list", async t => {
   const h = mountIssuedWallet(async (path, options) => {
@@ -404,7 +524,7 @@ for (const [status, code, message, canRetry] of [
     if (status === 429) assert.doesNotMatch(h.prompts(), /Tap “Retry replacement”/);
     assert.equal(h.current(), undefined);
     assert.equal(Boolean(h.button("Retry replacement")), canRetry);
-    assert.equal(Boolean(h.button("Show first QR")), !canRetry);
+    assert.equal(Boolean(h.button("Show first QR")), !canRetry && code !== "CLAIM_UNAVAILABLE");
     assert.equal(h.paths.length, 2);
   });
 }
@@ -566,6 +686,40 @@ test("review-only issued wallet refresh keeps the test and refuses an ordinary c
   await h.detail().find(node => node.props.children === "Show checkout code").props.onClick();
   assert.equal(h.detail().find(node => node.type?.name === "CheckoutQr"), undefined);
   assert.ok(h.detail().find(node => node.props.role === "alert"));
+});
+
+for (const [label, mode] of [["ordinary", {}], ["review only", { reviewOnly: true }], ["QR test", { qrTestOnly: true }]]) {
+  for (const reason of ["ALREADY_REDEEMED", "CLAIM_EXPIRED", "CLAIM_UNAVAILABLE", "no remaining uses"]) {
+    test(`${label} stops offering codes when a fresh check reports ${reason}`, async t => {
+      const h = mountIssuedWallet(async () => {
+        if (reason !== "no remaining uses") return Response.json({ ok: false, code: reason }, { status: reason === "CLAIM_UNAVAILABLE" ? 404 : 409 });
+        const claim = structuredClone(h.initialData.claims[0]);
+        claim.usage = { ...claim.usage, used: claim.usage.limit, remaining: 0 };
+        return { ok: true, claim, ...mode, token: "a".repeat(64), tokenExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+          ...(mode.qrTestOnly ? { qrVersion: firstVersion } : {}) };
+      }, mode);
+      t.after(() => h.unmount());
+      h.open(); h.detail();
+      const show = mode.qrTestOnly ? "Show first QR" : "Show checkout code";
+      await h.detail().find(n => n.props.children === show).props.onClick();
+      for (const hidden of [false, true, false]) {
+        h.document.hidden = hidden;
+        if (hidden) h.document.dispatchEvent(new Event("visibilitychange"));
+        const nodes = h.detail();
+        assert.ok(nodes.some(n => n.props.role === "alert"));
+        assert.ok(nodes.every(n => n.type?.name !== "CheckoutQr" && n.type?.name !== "ClaimUsage" &&
+          n.props.children !== show && n.props.children !== "Ready for checkout" && n.type !== "output"));
+      }
+    });
+  }
+}
+
+test("a temporary failure still lets the shopper retry an ordinary code", async t => {
+  const h = qrWallet(t, (n, body) => n === 1 ? { ok: false, code: "UNAVAILABLE" } : body, false);
+  await h.button("Show checkout code").props.onClick();
+  assert.equal(h.current(), undefined);
+  await h.button("Show checkout code").props.onClick();
+  assert.ok(h.current());
 });
 
 test("ordinary shoppers keep normal checkout with no test controls", async t => {

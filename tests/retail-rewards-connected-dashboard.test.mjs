@@ -55,6 +55,7 @@ function mount({ handler, initialWallet, failWallet = false, bookmarks = new Map
     return preview.transport(path, options);
   }
   const mocks = { react: hooks, "./ShopperVoucherDashboard": { __esModule: true, default: () => null }, "./ConnectedShopBrowsePane": { __esModule: true, default: () => null, ConnectedPagination: () => null }, "./ShopperClaimsClient": { ClaimOfferAction: () => null },
+    "./useVoucherClock": { useVoucherClock() {} },
     "@/lib/retail-rewards/connected-voucher-ui.mjs": adapter, "@/lib/retail-rewards/checkout-ui.mjs": checkoutUi, "@/lib/retail-rewards/shopper-ui.mjs": shopper, "@/lib/retail-rewards/offer-contracts.mjs": offers,
     "./connected-shopper.module.css": { __esModule: true, default: new Proxy({}, { get: (_, key) => String(key) }) } };
   const module = { exports: {} };
