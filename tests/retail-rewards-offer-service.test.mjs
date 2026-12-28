@@ -141,6 +141,40 @@ function fixture({ role = "OWNER", env = { RUVANAS_RETAIL_REWARDS_ENABLED: "true
   };
 }
 
+test("publishing and resuming require a remaining eligible day, but today can be excluded", async () => {
+  const f = fixture();
+  const schedule = { eligibleWeekdays: [1], startsAt: "2026-11-14T08:00:00.000Z", endsAt: "2026-11-22T23:00:00.000Z" };
+  const draft = await f.create(schedule);
+  // Saturday, before the one available Monday.
+  const published = await f.service.transition(draft.id, "PUBLISH", { expectedVersion: draft.version });
+  assert.equal(published.ok, true);
+  const paused = await f.service.transition(draft.id, "PAUSE", { expectedVersion: published.offer.version });
+  assert.equal(paused.ok, true);
+  f.setClock(new Date("2026-11-16T23:00:00.000Z")); // Tuesday midnight in Malta
+  const version = { expectedVersion: paused.offer.version };
+  assert.equal((await f.service.transition(draft.id, "RESUME", version)).code, "CONFLICT");
+  assert.equal((await f.service.transition(draft.id, "PUBLISH", version)).code, "INVALID_REQUEST");
+  assert.equal(f.data.revisions.length, 1);
+  // Extending the exclusive end one minute into the next Monday makes it usable.
+  const edited = await f.service.update(draft.id, { ...version, terms: terms({ ...schedule, endsAt: "2026-11-22T23:01:00.000Z" }) });
+  assert.equal(edited.ok, true);
+  assert.equal((await f.service.transition(draft.id, "PUBLISH", { expectedVersion: edited.offer.version })).ok, true);
+});
+
+test("changing a draft's allowed days cannot silently change the approved coupon revision", async () => {
+  const f = fixture();
+  const draft = await f.create({ eligibleWeekdays: [1, 2, 3, 4, 5] });
+  const published = await f.service.transition(draft.id, "PUBLISH", { expectedVersion: draft.version });
+  assert.equal(published.ok, true);
+  const edited = await f.service.update(draft.id, { expectedVersion: published.offer.version, terms: terms({ eligibleWeekdays: [6, 7] }) });
+  assert.equal(edited.ok, true);
+  assert.deepEqual(edited.offer.publishedTerms.eligibleWeekdays, [1, 2, 3, 4, 5]);
+  assert.deepEqual(edited.offer.draft.eligibleWeekdays, [6, 7]);
+  const revised = await f.service.transition(draft.id, "PUBLISH", { expectedVersion: edited.offer.version });
+  assert.deepEqual(revised.offer.publishedTerms.eligibleWeekdays, [6, 7]);
+  assert.deepEqual(f.data.revisions.map(r => r.terms.eligibleWeekdays), [[1, 2, 3, 4, 5], [6, 7]]);
+});
+
 test("free merchant can create, edit and publish its own offers without any radio subscription", async () => {
   const f = fixture(); f.data.participations = [freeMerchantParticipation(f.data.grants[0])];
   f.data.grants = []; f.context.membership.organisation.subscription = null;
@@ -332,4 +366,28 @@ test("cancelled offers retain evidence and cannot be edited or resurrected", asy
   assert.equal((await f.service.update(draft.id, { expectedVersion: 3, terms: terms() })).code, "CONFLICT");
   assert.deepEqual(f.data, before);
   assert.equal((await f.service.list({ state: "CANCELLED" })).offers[0].publishedRevision, 1);
+});
+
+test("a current-version edit from an old client cannot drop a restricted draft's days", async () => {
+  const f = fixture();
+  const draft = await f.create({ eligibleWeekdays: [1, 3, 5] });
+  const before = clone(f.data);
+  const input = { expectedVersion: draft.version, terms: terms({ title: "Renamed in an older editor" }) };
+  assert.equal((await f.service.update(draft.id, input)).code, "CONFLICT");
+  assert.deepEqual(f.data, before);
+  input.terms.eligibleWeekdays = [1, 2, 3, 4, 5, 6, 7];
+  const cleared = await f.service.update(draft.id, input);
+  assert.equal(cleared.ok, true);
+  assert.equal(Object.hasOwn(cleared.offer.draft, "eligibleWeekdays"), false);
+  assert.equal(Object.hasOwn(f.data.offers[0].draft, "eligibleWeekdays"), false);
+  assert.deepEqual(input.terms.eligibleWeekdays, [1, 2, 3, 4, 5, 6, 7]);
+  const renamed = await f.service.update(draft.id, { expectedVersion: cleared.offer.version, terms: terms() });
+  assert.equal(renamed.ok, true);
+});
+
+test("creating a voucher with all seven days stores the legacy daily shape", async () => {
+  const f = fixture();
+  const draft = await f.create({ eligibleWeekdays: [1, 2, 3, 4, 5, 6, 7] });
+  assert.deepEqual(draft.draft, terms());
+  assert.deepEqual(f.data.offers[0].draft, terms());
 });

@@ -176,6 +176,31 @@ test("free merchant shop and offer discovery approval does not require radio bil
   assert.equal(f.calls.some(c => c.model === "lock" && /FROM "(?:Subscription|BillingContract|RewardEntitlementGrant)"/.test(c.sql)), false);
 });
 
+test("a free shop cannot obtain discovery approval when every eligible day has passed", async () => {
+  const f = freeMerchant(fixture()); f.addOffer();
+  assert.equal((await f.service.publishShop(SHOP)).ok, true);
+  const offer = f.data.rewardOffer[0], terms = offer.publishedSnapshot.terms;
+  terms.eligibleWeekdays = [5]; // Friday, with the following Friday outside the window
+  offer.publishedEndsAt = new Date("2026-11-19T23:00:00.000Z");
+  terms.endsAt = offer.publishedEndsAt.toISOString();
+  assert.deepEqual((await f.service.overview({ organisationId: "org-one" })).offers, []);
+  const request = { organisationId: "org-one", offerId: "offer-one", revision: 1, publicSlug: "free-coupon", confirm: true };
+  assert.equal((await f.service.approveOffer(request)).code, "OFFER_UNAVAILABLE");
+  assert.equal(f.data.rewardOfferDiscovery.length, 0);
+  f.data.rewardOffer[0].publishedSnapshot.terms.eligibleWeekdays = [1]; // Next Monday is in range.
+  const approval = await f.service.approveOffer(request);
+  assert.equal(approval.ok, true, JSON.stringify(approval));
+});
+
+test("the approval overview shows the days and time zone of the published revision", async () => {
+  const f = freeMerchant(fixture()); f.addOffer();
+  const terms = f.data.rewardOffer[0].publishedSnapshot.terms;
+  terms.eligibleWeekdays = [1, 3, 6];
+  const result = await f.service.overview({ organisationId: "org-one" });
+  assert.equal(result.offers[0].validDays, `Mon, Wed, Sat (${terms.timezone})`);
+  assert.ok(safePilotAdminResult("overview", result));
+});
+
 test("free merchant overview identifies its own authority without suggesting a Retail trial", async () => {
   const f = freeMerchant(fixture()); f.addOffer(); f.data.rewardProgram[0].networkOptIn = false;
   const before = copy(f.data), result = await f.service.overview({ organisationId: "org-one" });

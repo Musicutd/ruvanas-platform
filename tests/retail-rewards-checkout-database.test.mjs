@@ -390,6 +390,60 @@ test("RR-03c PostgreSQL checkout, atomic receipts, pinned limits and authority r
       assert.equal((await db.rewardOfferUsagePolicy.findUnique({where:{offerId:f.offer.id}})).timezone,'Europe/Malta');
     });
 
+    await t.test("an excluded local weekday rejects new claims and rolls back a pending claim with its retry key", async () => {
+      const { requireRewardShopperAccess } = await import("../lib/retail-rewards/shopper-access.mjs");
+      const { createShopperDiscoveryService } = await import("../lib/retail-rewards/shopper-discovery-service.mjs");
+      const sunday = new Date("2026-11-14T23:00:00Z");
+      let at = new Date(+sunday - 1000);
+      const clock = () => at, f = await fixture(db, { now: at, offerTerms: { eligibleWeekdays: [6] } });
+      const input = claimInput(f), where = { shopperId: f.shopper.shopper.id };
+      const loadShopper = async tx => {
+        const access = await requireRewardShopperAccess({ db: tx, env: ENV, token: f.shopper.token, clock });
+        if (tx !== db && await tx.rewardClaimRequest.count({ where })) at = sunday;
+        return access;
+      };
+      const service = await serviceFor(db, f, f.shopper, clock, { loadShopper });
+      denied(await service.claim(input), "CLAIM_UNAVAILABLE");
+      assert.equal(at, sunday, "the pending request must exist before midnight");
+      const discovery = createShopperDiscoveryService({ db, env: ENV, clock, loadShopper });
+      const listing = ok(await discovery.offer(input.shopSlug, input.offerSlug));
+      assert.deepEqual(listing.offer.terms.eligibleWeekdays, [6]);
+      denied(await service.claim(input), "CLAIM_UNAVAILABLE");
+      assert.equal(await db.rewardClaimRequest.count({ where }), 0);
+      assert.equal(await db.rewardClaim.count({ where }), 0);
+      assert.equal(await db.rewardOfferUsagePolicy.count({ where: { offerId: f.offer.id } }), 0);
+    });
+
+    await t.test("a midnight sale rolls back while the issued voucher keeps its original weekday and retry mapping", async () => {
+      const sunday = new Date("2026-11-14T23:00:00Z");
+      let at = new Date(+sunday - 1000);
+      const clock = () => at, f = await fixture(db, { now: at, offerTerms: { eligibleWeekdays: [6] } });
+      const load = freshContext(db, f), where = { offerId: f.offer.id };
+      const service = await serviceFor(db, f, f.shopper, clock, { loadContext: async tx => {
+        const context = await load(tx);
+        if (tx !== db && await tx.rewardRedemption.count({ where })) at = sunday;
+        return context;
+      } });
+      const input = claimInput(f), { claim, code } = await issued(service, f, input);
+      assert.equal(code.tokenExpiresAt, sunday.toISOString());
+      const revision = await publishRevision(db, f, { eligibleWeekdays: [7] });
+      const scan = { token: code.token, locationId: f.location.id };
+      assert.deepEqual(ok(await service.validate(scan)).review.terms.eligibleWeekdays, [6]);
+      denied(await service.redeem(redeemInput(f, code)), "CLAIM_EXPIRED");
+      assert.equal(at, sunday, "the receipt must have been inserted before midnight");
+      assert.equal(await db.rewardRedemption.count({ where }), 0);
+      const retry = ok(await service.claim(input)).claim;
+      assert.equal(retry.id, claim.id);
+      assert.equal(retry.status, "UNAVAILABLE");
+      assert.deepEqual(retry.terms.eligibleWeekdays, [6]);
+      assert.deepEqual(ok(await service.wallet()).claims, [retry]);
+      denied(await service.credential(claim.id), "CLAIM_UNAVAILABLE");
+      denied(await service.validate(scan), "CLAIM_EXPIRED");
+      denied(await service.claim(claimInput(f, { expectedRevision: revision })), "CONFLICT");
+      assert.equal(await db.rewardClaim.count({ where }), 1);
+      assert.equal(await db.rewardClaimRequest.count({ where: { shopperId: f.shopper.shopper.id } }), 1);
+    });
+
     await t.test("Europe/Malta repeated DST hour remains one daily limit window", async () => {
       const now=new Date('2026-10-25T01:30:00Z'),f=await fixture(db,{now,offerTerms:{perShopperDailyLimit:1}}),s=await serviceFor(db,f,f.shopper,()=>now);
       const first=await rawClaim(db,f,{createdAt:new Date('2026-10-25T00:30:00Z'),expiresAt:new Date('2026-10-25T02:30:00Z')});

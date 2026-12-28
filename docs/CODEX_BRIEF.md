@@ -19,7 +19,7 @@ Saving is not claiming. Claiming or displaying a code consumes no use. Only a co
 
 Net shopper benefit uses confirmed savings and the settled membership payment/refund ledger. Claims, pending Stripe payments and fictional examples do not create savings. A membership refund and reversal of a shop purchase are different events; neither is silently invented from the other. Public examples remain explicitly fictional, with no guaranteed-savings promise.
 
-Offers need clear terms, expiry, eligible locations, enforced eligible days and explicit total/per-member/repeat-use rules. Structured weekday restrictions are still pending; written terms and start/end dates are not a substitute. Staff permissions are scoped to the merchant and permitted locations. Shop publication and public discovery remain controlled during the private pilot.
+Offers need clear terms, expiry, eligible locations, enforced eligible days and explicit total/per-member/repeat-use rules. Owners select [eligible days](rewards-voucher-days.md) under Shops & rules. The offer's time zone governs claims, codes, review and redemption. Staff permissions are scoped to the merchant and permitted locations. Shop publication and public discovery remain controlled during the private pilot.
 
 ## Platform boundaries
 

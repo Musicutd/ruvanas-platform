@@ -36,9 +36,10 @@ export function VoucherCard({ offer, shopName, qrTestOnly = false, reviewOnly = 
     <div className={styles.cardTop}><div><span className={styles.cardBrand}>RUVANAS REWARDS</span><strong className={styles.cardShop}>{shopName}</strong></div><span className={styles.usageBadge}>{offer.terms.usage === "REUSABLE" ? "Reusable" : "Single use"}</span></div>
     <p className={`${styles.couponBenefit} ${summary.benefit.length > 14 ? styles.longBenefit : ""}`}>{summary.benefit}</p>
     <p className={styles.cardSpend}>{summary.spend}</p>
+    {summary.weekdays && <p className={styles.cardSpend}>{summary.offDay && <strong>Not valid today. </strong>}Valid on {summary.weekdays}.</p>}
     <div className={styles.cardMeta}><strong className={styles.remaining}>{usage.label}</strong><span>Until {shopperShortExpiry(offer.terms)}</span></div>
     <span className={styles.cardMonogram} aria-hidden="true">R</span>
-    {!detail && <button type="button" className={styles.useVoucher} disabled={loading || usage.exhausted} onClick={onOpen} aria-label={reviewOnly ? `Test checkout for ${offer.terms.title}` : qrTestOnly ? `Test QR for ${offer.terms.title}` : `Use voucher: ${offer.terms.title}`}>{usage.exhausted ? "All uses redeemed" : reviewOnly ? "Test checkout" : qrTestOnly ? "Test QR" : "Use voucher"}<ShopperIcon name="arrow" width="17" height="17" /></button>}
+    {!detail && !summary.offDay && <button type="button" className={styles.useVoucher} disabled={loading || usage.exhausted} onClick={onOpen} aria-label={reviewOnly ? `Test checkout for ${offer.terms.title}` : qrTestOnly ? `Test QR for ${offer.terms.title}` : `Use voucher: ${offer.terms.title}`}>{usage.exhausted ? "All uses redeemed" : reviewOnly ? "Test checkout" : qrTestOnly ? "Test QR" : "Use voucher"}<ShopperIcon name="arrow" width="17" height="17" /></button>}
   </article>;
 }
 

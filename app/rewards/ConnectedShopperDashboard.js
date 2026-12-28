@@ -18,6 +18,28 @@ const initialBrowse = () => ({ step: "locations", location: null, category: null
 const unavailable = "We couldn’t load this right now. Please try again.";
 const accessDeniedCodes = new Set(["UNAUTHENTICATED", "FORBIDDEN", "NOT_ENTITLED", "FEATURE_DISABLED"]);
 
+// Re-evaluate the displayed days on minute boundaries, including midnight in
+// non-whole-hour zones. No network refresh, claim or code request is needed.
+function useVoucherClock(enabled) {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (!enabled) return;
+    let timer;
+    function schedule() {
+      if (!document.hidden) timer = setTimeout(update, 60_000 - (Date.now() % 60_000));
+    }
+    function update() {
+      clearTimeout(timer);
+      if (document.hidden) return;
+      tick(value => value + 1);
+      schedule();
+    }
+    schedule();
+    document.addEventListener("visibilitychange", update);
+    return () => { clearTimeout(timer); document.removeEventListener("visibilitychange", update); };
+  }, [enabled]);
+}
+
 function CheckoutDialog({ checkout, enableClaims, qrTestOnly, reviewOnly, transport, onClose }) {
   const panel = useRef(null), close = useRef(null);
   useEffect(() => {
@@ -37,10 +59,13 @@ function CheckoutDialog({ checkout, enableClaims, qrTestOnly, reviewOnly, transp
   }, []);
   const { shop, offer } = checkout, summary = offer ? shopperCouponSummary(offer.terms) : null;
   const usage = offer ? shopperVoucherUsage(offer) : null;
-  return <div className={styles.overlay}><section className={styles.dialog} role="dialog" aria-modal="true" aria-labelledby="connected-checkout-title" ref={panel} tabIndex={-1}><div className={styles.dialogTop}><div><small>{shop?.name || checkout.card.shopName}</small><h2 id="connected-checkout-title">{offer?.terms.title || (enableClaims ? "Prepare your voucher" : "Voucher terms")}</h2></div><button type="button" ref={close} onClick={onClose} aria-label={enableClaims ? "Close voucher checkout" : "Close voucher terms"}>Close</button></div>
+  const checkoutEnabled = enableClaims && !(summary?.offDay ?? checkout.card.offDay);
+  return <div className={styles.overlay}><section className={styles.dialog} role="dialog" aria-modal="true" aria-labelledby="connected-checkout-title" ref={panel} tabIndex={-1}><div className={styles.dialogTop}><div><small>{shop?.name || checkout.card.shopName}</small><h2 id="connected-checkout-title">{offer?.terms.title || (checkoutEnabled ? "Prepare your voucher" : "Voucher terms")}</h2></div><button type="button" ref={close} onClick={onClose} aria-label={checkoutEnabled ? "Close voucher checkout" : "Close voucher terms"}>Close</button></div>
     {checkout.loading && <p role="status">Checking the current offer and your uses…</p>}{checkout.error && <p className={styles.notice} role="alert">{checkout.error}</p>}
-    {offer && <><p><strong>{summary.benefit}</strong> · {summary.spend}</p><p>{usage.label} · {summary.daily}</p><p>Valid {summary.starts} to {summary.ends} ({offer.terms.timezone}).</p><details open={!qrTestOnly && !reviewOnly}><summary>Terms and conditions</summary><p className={styles.terms}>{offer.terms.legalTerms}</p>{offer.terms.exclusions && <p className={styles.terms}><strong>Exclusions: </strong>{offer.terms.exclusions}</p>}<p>{summary.combinable}. {summary.pause}</p></details>
-      {usage.exhausted ? <p className={styles.notice}>You’ve used all your redemptions for this offer.</p> : enableClaims ? <ClaimOfferAction qrTestOnly={qrTestOnly} reviewOnly={reviewOnly} key={`${shop.slug}:${offer.slug}:${offer.revision}:${qrTestOnly}:${reviewOnly}`} shopSlug={shop.slug} offer={offer} transport={transport} /> : <p className={styles.notice}>Checkout is not available right now. You can still browse offers and save vouchers.</p>}
+    {offer && <><p><strong>{summary.benefit}</strong> · {summary.spend}</p><p>{usage.label} · {summary.daily}</p><p>Valid {summary.starts} to {summary.ends} ({offer.terms.timezone}).</p>
+      {summary.weekdays && <p className={styles.notice}>{summary.offDay && <strong>Not valid today. </strong>}Valid only on {summary.weekdays}.</p>}
+      <details open={summary.offDay || (!qrTestOnly && !reviewOnly)}><summary>Terms and conditions</summary><p className={styles.terms}>{offer.terms.legalTerms}</p>{offer.terms.exclusions && <p className={styles.terms}><strong>Exclusions: </strong>{offer.terms.exclusions}</p>}<p>{summary.combinable}. {summary.pause}</p></details>
+      {usage.exhausted ? <p className={styles.notice}>You’ve used all your redemptions for this offer.</p> : checkoutEnabled ? <ClaimOfferAction qrTestOnly={qrTestOnly} reviewOnly={reviewOnly} key={`${shop.slug}:${offer.slug}:${offer.revision}:${qrTestOnly}:${reviewOnly}`} shopSlug={shop.slug} offer={offer} transport={transport} /> : !enableClaims && <p className={styles.notice}>Checkout is not available right now. You can still browse offers and save vouchers.</p>}
     </>}
   </section></div>;
 }
@@ -222,6 +247,9 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
   }
   const cards = connectedVoucherCards(shopData?.shop, shopData?.offers);
   const walletCards = connectedWalletCards(wallet.items);
+  const dialogDays = checkout?.offer?.terms?.eligibleWeekdays;
+  useVoucherClock(!signingOut && !signedOut && !accessUnavailable &&
+    (cards.some(card => card.weekdays) || walletCards.some(card => card.weekdays) || dialogDays?.length < 7));
   const savedIds = [...new Set([...Object.entries(savedStatus).filter(([, id]) => Boolean(id)).map(([key]) => key), ...walletCards.map(card => card.id)])];
   async function toggleSave(id) {
     if (accessLost.current || saving.current || signingOutRef.current || signedOut) return false;

@@ -1,9 +1,9 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { shopperCouponSummary, shopperMoney, shopperVoucherUsage } from "@/lib/retail-rewards/shopper-ui.mjs";
+import { shopperCouponSummary, shopperMoney, shopperRedemptionDays, shopperVoucherUsage } from "@/lib/retail-rewards/shopper-ui.mjs";
 import { offerDateLabel } from "@/lib/retail-rewards/offer-ui.mjs";
-import { checkoutAttempt, checkoutMessage, checkoutRequest, checkoutTransport, inspectShopperReply, shopperQrFailure, testQrFingerprint } from "@/lib/retail-rewards/checkout-ui.mjs";
+import { checkoutAttempt, checkoutMessage, checkoutRequest, checkoutTransport, inspectShopperReply, matchesIssuedVoucher, sameOfferWeekdays, shopperQrFailure, testQrFingerprint } from "@/lib/retail-rewards/checkout-ui.mjs";
 import styles from "./shopper-claims.module.css";
 import { reversalReasonLabel } from "@/lib/retail-rewards/reversal-ui.mjs";
 import { renderCheckoutQr } from "@/lib/retail-rewards/checkout-qr.mjs";
@@ -44,14 +44,16 @@ function ClaimUsage({ claim, compact = false }) {
 function WalletClaimCard({ claim, onOpen, reviewOnly }) {
   const summary = shopperCouponSummary(claim.terms);
   const history = claim.status === "REDEEMED" || claim.status === "REVERSED";
+  const offDay = summary.offDay && !history && claim.status !== "EXPIRED";
   return <article className={styles.card}>
-    <div className={styles.topline}><span className={styles.walletBrand}>RUVANAS REWARDS</span><span className={styles.badge}>{reviewOnly && claim.status === "READY" ? "Review only" : claim.status.toLowerCase().replaceAll("_", " ")}</span></div>
+    <div className={styles.topline}><span className={styles.walletBrand}>RUVANAS REWARDS</span><span className={styles.badge}>{offDay ? "Not valid today" : reviewOnly && claim.status === "READY" ? "Review only" : claim.status.toLowerCase().replaceAll("_", " ")}</span></div>
     <p className={styles.walletBenefit}>{summary.benefit}</p><h2>{claim.shop.name}</h2><p>{claim.terms.title}</p>
+    {summary.weekdays && <p>Valid on {summary.weekdays}.</p>}
     <ClaimUsage claim={claim} compact />
     <p className={styles.walletExpiry}>Checkout voucher expires {offerDateLabel(claim.expiresAt, claim.terms.timezone)} · {claim.terms.timezone}</p>
     {history && <p className={styles.walletState}>This voucher stays used. Any remaining uses require a new voucher from the offer.</p>}
     {claim.status === "EXPIRED" && <p className={styles.walletState}>This checkout voucher has expired. Any remaining uses require a new voucher from the offer.</p>}
-    {claim.status === "UNAVAILABLE" && <p className={styles.walletState}>This voucher is currently unavailable, even if uses remain.</p>}
+    {claim.status === "UNAVAILABLE" && !offDay && <p className={styles.walletState}>This voucher is currently unavailable, even if uses remain.</p>}
     <button type="button" className={styles.secondary} onClick={() => onOpen(claim)} aria-label={history ? `View receipt for ${claim.terms.title}` : `Open coupon ${claim.terms.title}`}>{history ? "View receipt →" : "Open voucher →"}</button>
   </article>;
 }
@@ -63,15 +65,6 @@ function Receipt({ receipt }) {
 const qrTag = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 // The private version is opaque. Only the single 64-character token belongs in the QR.
 const testQrVersion = value => typeof value === "string" && /^[a-f0-9]{64}\.[a-f0-9]{64}$/.test(value);
-
-// A test credential rotates the QR only. The issued voucher and its published
-// terms are fixed snapshots. A partial reply must not replace the open card.
-function matchesIssuedVoucher(issued, received) {
-  return received.revision === issued.revision && received.createdAt === issued.createdAt &&
-    received.expiresAt === issued.expiresAt && received.shop?.slug === issued.shop.slug &&
-    received.shop?.name === issued.shop.name &&
-    Object.keys(issued.terms).every(key => received.terms?.[key] === issued.terms[key]);
-}
 
 function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact = false, qrTestOnly = false, reviewOnly = false }) {
   const [code, setCode] = useState(null), [busy, setBusy] = useState(false), [error, setError] = useState(""), [message, setMessage] = useState("");
@@ -108,9 +101,13 @@ function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact =
     const timer = setTimeout(() => { clearCode(); setMessage(reviewOnly ? "This code expired. Restart the test with the cashier." : qrTestOnly ? "This QR expired. Restart the test on both devices." : "The checkout code has expired. Request a fresh code if this coupon is still available."); }, Math.max(0, Date.parse(expiresAt) - Date.now()));
     return () => clearTimeout(timer);
   }, [expiresAt, qrTestOnly, reviewOnly]);
-  const summary = shopperCouponSummary(claim.terms), ready = claim.status === "READY" && Date.parse(claim.expiresAt) > Date.now();
+  const summary = shopperCouponSummary(claim.terms);
+  const unexpired = Date.parse(claim.expiresAt) > Date.now();
+  const offDay = summary.offDay && !claim.receipt && unexpired;
+  const ready = claim.status === "READY" && !offDay && unexpired;
   async function showCode() {
     if (!ready || active.current || document.hidden || (reviewOnly && code) || (qrTestOnly && code?.replacement)) return;
+    if (shopperRedemptionDays(claim.terms).offDay) { clearCode(); setError(checkoutMessage("CLAIM_UNAVAILABLE")); return; }
     // Keep the version and comparison data in memory for an explicit retry.
     // A lost response must never silently issue a new first code.
     const original = qrTestOnly && code ? { version: code.version, fingerprint: code.fingerprint, expiresAt: code.expiresAt } : retry;
@@ -137,11 +134,11 @@ function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact =
         method: "POST", body: original ? { replaceVersion: original.version } : {}, signal: controller.signal, qrTestOnly, reviewOnly
       });
       if (!current()) return;
-      if (result.claim?.id !== claim.id || result.claim.status !== "READY" || result.claim.receipt !== null ||
+      if (!matchesIssuedVoucher(claim, result.claim) || result.claim.status !== "READY" || result.claim.receipt !== null ||
           !qrTag(result.token) || !Number.isFinite(Date.parse(result.tokenExpiresAt))) return fail("QR_RESPONSE");
       let fingerprint;
       if (qrTestOnly) {
-        if (!matchesIssuedVoucher(claim, result.claim) || Date.parse(result.tokenExpiresAt) > Date.parse(claim.expiresAt)) return fail("QR_RESPONSE");
+        if (Date.parse(result.tokenExpiresAt) > Date.parse(claim.expiresAt)) return fail("QR_RESPONSE");
         try { fingerprint = await testQrFingerprint(result.token); }
         catch { if (current()) fail("QR_BROWSER"); return; }
       }
@@ -163,13 +160,14 @@ function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact =
     }
   }
   async function copyCode() {
-    if (!code || Date.parse(code.expiresAt) <= Date.now()) { setCode(null); return; }
+    if (!code || Date.parse(code.expiresAt) <= Date.now() || shopperRedemptionDays(claim.terms).offDay) { setCode(null); return; }
     try { await navigator.clipboard.writeText(code.token); setMessage("Code copied. Share it only with staff at this shop."); }
     catch { setMessage("Copy is unavailable here. Select the code and copy it manually."); }
   }
   return <section className={styles.detail} aria-label="Your issued coupon">
     <div className={styles.topline}><span className={styles.badge}>{claim.status === "REVERSED" ? "Redemption reversed" : claim.status === "REDEEMED" ? "Redeemed" : ready ? reviewOnly ? "Review only" : qrTestOnly ? "QR test only" : "Ready for checkout" : "Not available"}</span><span className={styles.help}>Issued terms · version {claim.revision}</span></div>
     {!compact && <><p className={styles.benefit}>{summary.benefit}</p><h3>{claim.terms.title}</h3><p className={styles.shop}>{claim.shop.name}</p></>}
+    {summary.weekdays && (!compact || offDay) && <p className={styles.notice}>{offDay && <strong>Not valid today. </strong>}Valid on {summary.weekdays}.</p>}
     {!(qrTestOnly && ready) && <ClaimUsage claim={claim} />}
     {claim.receipt ? <Receipt receipt={claim.receipt} /> : ready && reviewOnly ? (
       <section className={styles.qrTest} aria-label="Cashier review test">
@@ -218,10 +216,10 @@ function IssuedClaim({ claim, transport = checkoutTransport, onUpdate, compact =
     ) : ready ? <section className={styles.checkoutBox} aria-label="Show at checkout"><h4>Show this at the shop</h4><p>Staff at <strong>{claim.shop.name}</strong> confirm your redemption. Showing the code does not use the voucher.</p>
       {code ? <><p className={styles.help}>Show this private code to staff. It expires at {offerDateLabel(code.expiresAt, claim.terms.timezone)} ({claim.terms.timezone}).</p><CheckoutQr token={code.token} /><output aria-label="Checkout code" className={styles.code}>{code.token}</output><div className={styles.actions}><button type="button" className={styles.primary} onClick={copyCode}>Copy code</button><button type="button" className={styles.secondary} onClick={() => { clearCode(); setMessage("Code hidden. A fresh code replaces the previous one."); }}>Hide code</button></div></> : <button type="button" className={styles.primary} disabled={busy} onClick={showCode}>{busy ? "Preparing code…" : "Show checkout code"}</button>}
       {code && <button type="button" className={styles.textButton} disabled={busy} onClick={showCode}>Get a fresh code</button>}<p className={styles.help}>Codes expire within five minutes and hide when you leave this page. A fresh code replaces the previous one.</p>
-    </section> : <p className={styles.notice}>This issued coupon cannot currently be used. Refresh your coupons to check its latest status.</p>}
+    </section> : !(offDay && summary.weekdays) && <p className={styles.notice}>This issued coupon cannot currently be used. Refresh your coupons to check its latest status.</p>}
     <details className={styles.terms}><summary>Voucher conditions and limits</summary><dl className={styles.facts}><div><dt>Minimum spend</dt><dd>{summary.spend}</dd></div><div><dt>Coupon expires</dt><dd>{offerDateLabel(claim.expiresAt, claim.terms.timezone)}<small>{claim.terms.timezone}</small></dd></div><div><dt>Offer use limits</dt><dd>{summary.usage}<small>{summary.daily}</small></dd></div></dl><p>{claim.terms.description}</p><p className={styles.preWrap}>{claim.terms.legalTerms}</p>{claim.terms.exclusions && <p><strong>Exclusions: </strong>{claim.terms.exclusions}</p>}<p>{summary.combinable}. {summary.pause}</p><p>The offer allows up to {claim.terms.totalLimit} successful uses across all shoppers. These limits are checked at checkout; a coupon does not reserve a use.</p><p>Offer dates: {summary.starts} to {summary.ends} ({claim.terms.timezone}).</p></details>
     {!qrTestOnly && !reviewOnly && claim.terms.usage === "REUSABLE" && <p className={styles.help}>After a successful use, return to the offer to get a new coupon. Lifetime and daily use limits still apply.</p>}
-    {!(qrTestOnly && ready) && error && <p className={styles.error} role="alert">{error}</p>}{!((qrTestOnly || reviewOnly) && ready) && message && <p className={styles.notice} role="status">{message}</p>}
+    {!(qrTestOnly && ready) && error && <p className={styles.error} role="alert">{error}</p>}{!offDay && !((qrTestOnly || reviewOnly) && ready) && message && <p className={styles.notice} role="status">{message}</p>}
   </section>;
 }
 
@@ -231,6 +229,7 @@ export function ClaimOfferAction({ shopSlug, offer, transport = checkoutTranspor
   useEffect(() => { alive.current = true; return () => { alive.current = false; active.current?.abort(); attempt.current = null; }; }, []);
   async function getCoupon() {
     if (pending.current || claim) return;
+    if (shopperRedemptionDays(offer.terms).offDay) { setError(checkoutMessage("CLAIM_UNAVAILABLE")); return; }
     const payload = { shopSlug, offerSlug: offer.slug, expectedRevision: offer.revision };
     attempt.current = checkoutAttempt(attempt.current, payload);
     pending.current = true; setBusy(true); setError("");
@@ -241,11 +240,16 @@ export function ClaimOfferAction({ shopSlug, offer, transport = checkoutTranspor
         setError("QR test mode has changed. Reload the page before continuing.");
         return;
       }
+      if (alive.current && (!result.claim?.terms || !sameOfferWeekdays(offer.terms, result.claim.terms))) {
+        setError("The voucher days could not be verified. Refresh the offer before continuing."); return;
+      }
       if (alive.current) { setClaim(result.claim); attempt.current = null; }
     } catch (problem) { if (alive.current) setError(checkoutMessage(problem.code)); }
     finally { clearTimeout(timer); pending.current = false; active.current = null; if (alive.current) setBusy(false); }
   }
   if (claim) return <IssuedClaim qrTestOnly={qrTestOnly} reviewOnly={reviewOnly} key={claim.id} claim={claim} transport={transport} onUpdate={setClaim} compact />;
+  const { weekdays, offDay } = shopperRedemptionDays(offer.terms);
+  if (offDay) return <p className={styles.notice} role="status">{weekdays ? `Not valid today. Return on ${weekdays}.` : "Voucher days unavailable. Refresh the offer."}</p>;
   if (qrTestOnly || reviewOnly) return <section className={styles.claimAction} aria-label="Get a test coupon">
     <h3>{reviewOnly ? "Review only · Redemption disabled" : "Test a QR code"}</h3>
     <p>Get a coupon and check it with the cashier. No uses or savings will change.</p>

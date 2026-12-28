@@ -2,7 +2,7 @@
 
 import { useMemo, useRef, useState } from "react";
 import { REWARD_CATEGORIES, validateOfferTerms } from "@/lib/retail-rewards/offer-contracts.mjs";
-import { emptyOfferForm, termsToOfferForm, offerFormToTerms, offerBenefit, offerDateLabel } from "@/lib/retail-rewards/offer-ui.mjs";
+import { emptyOfferForm, termsToOfferForm, offerFormToTerms, offerTermsForSave, offerBenefit, offerDateLabel, OFFER_WEEKDAYS, OFFER_DAY_PRESETS, offerWeekdayLabel } from "@/lib/retail-rewards/offer-ui.mjs";
 import styles from "./reward-offers.module.css";
 
 const label = value => value?.charAt(0) + value?.slice(1).toLowerCase().replaceAll("_", " ");
@@ -13,7 +13,7 @@ const sameTerms = (left, right) => {
 };
 const EMPTY = { offers: [], locations: [], capabilities: { manage: false, publish: false }, limits: {}, page: 1, hasMore: false };
 const TRANSITIONS = {
-  PUBLISH: { title: "Publish these offer terms?", verb: "Publish offer", note: "This saves the exact terms as a published revision. Shopper discovery requires separate approval for this revision. Claiming and checkout also depend on current access and the offer’s dates and use limits." },
+  PUBLISH: { title: "Publish these offer terms?", verb: "Publish offer", note: "This saves the exact terms as a published revision. Shopper discovery requires separate approval for this revision. Claiming and checkout also depend on current access, offer dates, eligible days and use limits." },
   PAUSE: { title: "Pause this offer?", verb: "Pause offer", note: "The offer stops accepting new claims. Already-issued coupons follow the pause policy in their issued terms. Its saved terms and history are kept." },
   RESUME: { title: "Resume the published offer?", verb: "Resume offer", note: "This resumes the last published revision. Any newer draft changes stay unpublished." },
   CANCEL: { title: "Cancel this offer?", verb: "Cancel offer", note: "Cancellation is final for this offer. Its history is kept; create a new offer if you need another one." }
@@ -28,6 +28,29 @@ async function browserTransport(path, options = {}) {
   return data;
 }
 
+function EligibleDays({ selected, onChange, error }) {
+  function toggle(value, checked) {
+    onChange(checked ? [...selected, value].sort((a, b) => a - b) : selected.filter(day => day !== value));
+  }
+  return <fieldset className={`${styles.shopChoices} ${styles.weekdayChoices}`} aria-invalid={Boolean(error)}
+    aria-describedby={error ? "offer-days-help offer-days-error" : "offer-days-help"}>
+    <legend>Eligible days</legend>
+    <small id="offer-days-help">Shoppers can claim and redeem this offer only on the selected days, within the dates and timezone above.</small>
+    <div className={styles.actionRow}>
+      {OFFER_DAY_PRESETS.map(({ label, days }) => <button key={label} type="button" className={styles.secondary}
+        aria-pressed={selected.length === days.length && days.every(day => selected.includes(day))}
+        onClick={() => onChange([...days])}>{label}</button>)}
+    </div>
+    <div className={styles.weekdayOptions}>
+      {OFFER_WEEKDAYS.map(({ value, label, short }) => <label key={value} className={styles.check}>
+        <input type="checkbox" aria-label={label} checked={selected.includes(value)} onChange={event => toggle(value, event.target.checked)} />
+        {short}
+      </label>)}
+    </div>
+    {error && <div id="offer-days-error" className={styles.warning} role="alert">{error}</div>}
+  </fieldset>;
+}
+
 function TermsPreview({ terms, locations, heading = "Offer preview" }) {
   const names = new Map(locations.map(row => [row.id, row.name]));
   const money = amount => new Intl.NumberFormat("en-GB", { style: "currency", currency: terms.currency }).format(amount / 100);
@@ -40,10 +63,12 @@ function TermsPreview({ terms, locations, heading = "Offer preview" }) {
       <div><dt>Shopper use</dt><dd>{terms.usage === "SINGLE_USE" ? "Once per shopper" : `Up to ${terms.perShopperLimit} uses per shopper · ${terms.perShopperDailyLimit} per day`}</dd></div>
       <div><dt>Valid from</dt><dd>{offerDateLabel(terms.startsAt, terms.timezone)}</dd></div>
       <div><dt>Valid until</dt><dd>{offerDateLabel(terms.endsAt, terms.timezone)}</dd></div>
+      <div><dt>Eligible days</dt><dd>{offerWeekdayLabel(terms)}</dd></div>
+      <div><dt>Timezone</dt><dd>{terms.timezone}</dd></div>
       <div><dt>Participating shops</dt><dd>{terms.locationIds.map(id => names.get(id) || "Shop unavailable").join(", ")}</dd></div>
       <div><dt>Total uses across this offer</dt><dd>{terms.totalLimit}</dd></div>
     </dl>
-    <p className={styles.small}>{terms.timezone} · {terms.combinable ? "Can be combined with other offers" : "Cannot be combined with other offers"}</p>
+    <p className={styles.small}>{terms.combinable ? "Can be combined with other offers" : "Cannot be combined with other offers"}</p>
     {terms.exclusions && <p><strong>Exclusions: </strong>{terms.exclusions}</p>}
     <p className={styles.preWrap}><strong>Terms: </strong>{terms.legalTerms}</p>
     <p className={styles.small}>If paused: {terms.pausedClaimsPolicy === "HONOUR_ISSUED" ? "already-issued claims keep their published terms" : "already-issued claims are blocked while the offer is paused"}.</p>
@@ -73,8 +98,13 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
     if (!form) return null;
     try {
       const result = validateOfferTerms(offerFormToTerms(form));
-      return result.ok ? result : { ok: false, error: result.issues.map(issue => `${label(issue.field)}: ${issue.message}`).slice(0, 5).join(" ") };
-    } catch (problem) { return { ok: false, error: problem.message }; }
+      if (result.ok) return result;
+      const dayError = result.issues.find(issue => issue.field === "eligibleWeekdays")?.message;
+      const error = result.issues.map(issue => issue.field === "eligibleWeekdays" ? issue.message : `${label(issue.field)}: ${issue.message}`).slice(0, 5).join(" ");
+      return { ok: false, error, dayError };
+    } catch (problem) {
+      return { ok: false, error: problem.message, dayError: form.eligibleWeekdays.length === 0 ? problem.message : undefined };
+    }
   }, [form]);
   const update = (key, value) => { setForm(current => ({ ...current, [key]: value })); setConfirm(null); setError(""); };
 
@@ -132,7 +162,7 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
     inFlight.current = true; setBusy(true); setError(""); setMessage("");
     try {
       const result = await request(editor.id ? `${apiBase}/${encodeURIComponent(editor.id)}` : apiBase,
-        { method: editor.id ? "PATCH" : "POST", body: { terms: preview.terms, ...(editor.id ? { expectedVersion: editor.version } : {}) } });
+        { method: editor.id ? "PATCH" : "POST", body: { terms: offerTermsForSave(preview.terms, editor.draft), ...(editor.id ? { expectedVersion: editor.version } : {}) } });
       rememberOffer(result.offer); setMessage("Draft saved. Published terms have not changed."); setStep(3);
     } catch (problem) { setError(problem.message); }
     finally { inFlight.current = false; setBusy(false); }
@@ -142,7 +172,7 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
     inFlight.current = true; setBusy(true); setError(""); setMessage("");
     try {
       const result = await request(`${apiBase}/${encodeURIComponent(editor.id)}/${confirm.toLowerCase()}`, { method: "POST", body: { expectedVersion: editor.version } });
-      rememberOffer(result.offer); setMessage(confirm === "PUBLISH" ? `Offer revision ${result.offer.publishedRevision} published. This revision needs separate approval for shopper discovery. Claiming and checkout remain subject to current access, dates and use limits.` : `Offer ${confirm === "CANCEL" ? "cancelled" : confirm === "PAUSE" ? "paused" : "resumed"}.`);
+      rememberOffer(result.offer); setMessage(confirm === "PUBLISH" ? `Offer revision ${result.offer.publishedRevision} published. This revision needs separate approval for shopper discovery. Claiming and checkout remain subject to current access, dates, eligible days and use limits.` : `Offer ${confirm === "CANCEL" ? "cancelled" : confirm === "PAUSE" ? "paused" : "resumed"}.`);
       setConfirm(null); setConfirmed(false);
     } catch (problem) { setError(problem.message); }
     finally { inFlight.current = false; setBusy(false); }
@@ -168,6 +198,7 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
             <div className={styles.cardTop}><span className={styles.category}>{categories[offer.draft.category]}</span><span className={styles.badge} data-state={offer.displayState}>{label(offer.displayState || offer.state)}</span></div>
             <h3>{offer.draft.title}</h3><p className={styles.offerSaving}>{offerBenefit(offer.draft)}{offer.draft.minimumSpendMinor > 0 && <span> when spending {new Intl.NumberFormat("en-GB", { style: "currency", currency: offer.draft.currency }).format(offer.draft.minimumSpendMinor / 100)}</span>}</p>
             <p className={styles.small}>{offer.draft.usage === "SINGLE_USE" ? "Once per shopper" : `Up to ${offer.draft.perShopperLimit} uses per shopper`} · {offer.draft.locationIds.length} {offer.draft.locationIds.length === 1 ? "shop" : "shops"}</p>
+            <p className={styles.small}>{offerWeekdayLabel(offer.draft)} · {offer.draft.timezone}</p>
             {offer.publishedRevision && !sameTerms(offer.draft, offer.publishedTerms) && <p className={styles.draftNote}>Unpublished draft changes</p>}
             <div className={styles.cardBottom}><small>{offer.publishedRevision ? `Published revision ${offer.publishedRevision}` : "Not published"}</small><button type="button" className={styles.subtle} onClick={() => openEditor(offer)} disabled={busy}>{data.capabilities.manage && offer.state !== "CANCELLED" ? "Review / edit" : "View offer"} →</button></div>
           </article>)}</div>
@@ -197,6 +228,7 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
                 {form.locationIds.some(id => !data.locations.some(row => row.id === id)) && <div className={styles.warning}><p>A previously selected shop is no longer available. Review the participating shops before saving.</p><button type="button" className={styles.secondary} onClick={() => update("locationIds", form.locationIds.filter(id => data.locations.some(row => row.id === id)))}>Remove unavailable selections</button></div>}
                 <div className={styles.twoColumns}><label>Starts<input type="datetime-local" value={form.startsAt} onChange={e => update("startsAt", e.target.value)} /></label><label>Ends<input type="datetime-local" value={form.endsAt} onChange={e => update("endsAt", e.target.value)} /></label></div>
                 <label>Timezone<input value={form.timezone} maxLength={64} list="reward-timezones" onChange={e => update("timezone", e.target.value)} /><datalist id="reward-timezones"><option value="Europe/Malta" /><option value="Europe/London" /><option value="America/New_York" /><option value="UTC" /></datalist><small>Both dates above use this timezone, even if your computer is elsewhere.</small></label>
+                <EligibleDays selected={form.eligibleWeekdays} onChange={days => update("eligibleWeekdays", days)} error={preview?.dayError} />
                 <div className={styles.twoColumns}><label>Minimum spend ({form.currency})<input inputMode="decimal" value={form.minimumSpend} onChange={e => update("minimumSpend", e.target.value)} /><small>Use 0 for no minimum.</small></label><label>Shopper use<select aria-label="Shopper use" value={form.usage} onChange={e => update("usage", e.target.value)}><option value="SINGLE_USE">Once per shopper</option><option value="REUSABLE">More than once</option></select></label></div>
                 {form.usage === "REUSABLE" && <div className={styles.twoColumns}><label>Uses per shopper<input inputMode="numeric" value={form.perShopperLimit} onChange={e => update("perShopperLimit", e.target.value)} /></label><label>Maximum per shopper per day<input inputMode="numeric" value={form.perShopperDailyLimit} onChange={e => update("perShopperDailyLimit", e.target.value)} /></label></div>}
                 <label>Total uses across all shoppers<input inputMode="numeric" value={form.totalLimit} onChange={e => update("totalLimit", e.target.value)} /></label>
