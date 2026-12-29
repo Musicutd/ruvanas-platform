@@ -174,7 +174,9 @@ export default async function AdminOrganisationsPage() {
       musicSchedules: { where: { status: "PUBLISHED" }, select: { id: true } },
       playerListenerLeases: { where: { revokedAt: null, expiresAt: { gt: now } }, select: { id: true } },
       schoolProfile: { select: { id: true } },
-      ...(canReviewPreparation ? { rewardShopperSetups: { take: 1, select: { organisationId: true } } } : {}),
+      ...(canReviewPreparation ? { rewardShopperSetups: {
+        where: { shopper: { complimentaryGrant: { is: null } } }, take: 1, select: { organisationId: true }
+      } } : {}),
       correctionsProfile: { select: { policyConfiguredAt: true } },
       schoolSafeguardingReadiness: { select: { status: true } },
       staffSupervisors: { where: { active: true }, select: { id: true } },
@@ -272,6 +274,7 @@ export default async function AdminOrganisationsPage() {
                     <td style={styles.tableCellStrong}>
                       <div>{organisation.name}</div>
                       <div style={styles.slug}>{organisation.slug}</div>
+                      {canManageEntitlements && <div style={styles.slug}>Workspace ID <code style={{ overflowWrap: "anywhere", userSelect: "all" }}>{organisation.id}</code></div>}
                     </td>
 
                     <td style={styles.tableCell}>

@@ -37,6 +37,7 @@ function matches(row, where = {}) {
       if (Object.hasOwn(wanted, "equals")) return wanted.mode === "insensitive"
         ? typeof actual === "string" && actual.toLowerCase() === wanted.equals.toLowerCase() : actual === wanted.equals;
       if (Object.hasOwn(wanted, "in")) return wanted.in.includes(actual);
+      if (key === "complimentaryGrant" && wanted.is === null) return actual == null;
       if (Object.hasOwn(wanted, "not")) return actual !== wanted.not;
       if (Object.hasOwn(wanted, "gt")) return actual > wanted.gt;
       if (Object.hasOwn(wanted, "lte")) return actual <= wanted.lte;

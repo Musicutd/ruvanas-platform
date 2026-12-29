@@ -2,6 +2,7 @@
 import { useRef, useState } from "react";
 import styles from "./free-merchant.module.css";
 const API = "/api/admin/retail-rewards/merchants";
+const membershipsPage = "/admin/retail-rewards/merchants/complimentary";
 
 function ShopSetupSteps({ shop }) {
   if (shop.status === "PENDING") return <p>Review activation to approve free participation. The owner can then manage offers when Rewards is available.</p>;
@@ -99,9 +100,22 @@ export default function FreeMerchantSetup({ initialData }) {
       </fieldset></form>
     </details>
     <section className={styles.panel}><div className={styles.row}><h2>Prepared shops</h2><button disabled={busy} onClick={refresh}>Refresh</button></div>
+      {data?.ok && <details className={styles.steps}>
+        <summary>Find complimentary memberships by workspace ID</summary>
+        <p>For shops outside the 100 most recent entries, copy the workspace ID from Organisations. Check the name and ID before making changes.</p>
+        <form method="get" action={membershipsPage} className={styles.fields}>
+          <label>Workspace ID<input name="organisationId" required maxLength={191} pattern={"[A-Za-z0-9][A-Za-z0-9_\\-]{0,190}"}
+            autoComplete="off" autoCapitalize="none" spellCheck={false} disabled={busy || !!review} /></label>
+          <button type="submit" className={styles.secondary} disabled={busy || !!review}>View memberships</button>
+        </form>
+      </details>}
       {!data?.ok ? <p role="alert">{data?.error || "Preparation could not be loaded."}</p> : !data.merchants.length ? <p>No free Rewards shops have been prepared.</p> : <ul className={styles.shops}>{data.merchants.map(shop => <li key={shop.id}>
         <h3>{shop.name}</h3><p><strong>{shop.status}</strong> · Version {shop.version} · {shop.expiresAt ? `Ends ${shop.expiresAt}` : "No participation expiry"}</p>
         <p>Discovery consent: {shop.networkOptIn ? "Given" : "Not given"}. Shop profiles and offers require their own publication review.</p>
+        {shop.onboarding?.manageComplimentary === true && ["ACTIVE", "SUSPENDED", "CLOSED"].includes(shop.status) &&
+          <p><a href={`${membershipsPage}?organisationId=${encodeURIComponent(shop.organisationId)}`}>
+            {shop.status === "ACTIVE" ? "Manage 5 complimentary memberships" : "Review complimentary memberships"}
+          </a></p>}
         <p className={styles.small}>Workspace: {shop.organisationId}</p><div className={styles.row}>
           {["PENDING", "SUSPENDED"].includes(shop.status) && <button disabled={busy} onClick={() => { setReview({ shop, status: "ACTIVE" }); setConfirmed(false); }}>Review activation</button>}
           {shop.status === "ACTIVE" && <button disabled={busy} onClick={() => { setReview({ shop, status: "SUSPENDED" }); setConfirmed(false); }}>Review suspension</button>}
@@ -110,6 +124,7 @@ export default function FreeMerchantSetup({ initialData }) {
         </div>
           {review?.shop.id === shop.id && <section className={styles.panel} aria-label="Review participation change"><h2>{consentReview ? review.networkOptIn ? "Give discovery consent for" : "Remove discovery consent for" : review.status === "ACTIVE" ? "Activate" : review.status === "SUSPENDED" ? "Suspend" : "Close"} {review.shop.name}?</h2>
       <p>{consentReview ? review.networkOptIn ? "With the shop’s permission, allow its separately reviewed shop profile and approved offers to appear in Rewards discovery when Rewards is enabled. This does not publish the shop or any offer, open Rewards or register shoppers." : "Withdraw permission for this shop and its offers to appear in Rewards discovery. Saved records and audit history remain." : review.status === "ACTIVE" ? "This approves the shop’s free participation. Its Rewards tools become available when Rewards is enabled. Global Rewards and registration settings are unchanged; no paid service begins." : review.status === "SUSPENDED" ? "This blocks its Rewards operations. Existing vouchers, receipts and audit history remain saved. Paid radio access is separate." : "This closes participation permanently in this preparation flow. Saved offers, receipts and audit history remain; no account or radio service is deleted."}</p>
+      {["SUSPENDED", "CLOSED"].includes(review.status) && <p>Existing complimentary memberships continue until expiry. To end access early, revoke each membership separately.</p>}
       <label className={styles.confirm}><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} />I confirm this change for this shop only.</label>
       <div className={styles.row}><button disabled={busy || !confirmed} onClick={() => submit(consentReview ? { operation: "setDiscoveryConsent", organisationId: review.shop.organisationId, expectedVersion: review.shop.version, expectedNetworkOptIn: review.shop.networkOptIn, networkOptIn: review.networkOptIn, confirm: true } : { operation: "transition", organisationId: review.shop.organisationId, expectedVersion: review.shop.version, status: review.status, confirm: true })}>Confirm {consentReview ? "discovery consent" : review.status.toLowerCase()}</button><button className={styles.secondary} disabled={busy} onClick={() => setReview(null)}>Cancel</button></div>
     </section>}

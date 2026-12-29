@@ -60,6 +60,7 @@ function project(row, select) {
 function matches(row, where = {}) {
   return Object.entries(where).every(([key, value]) => {
     if (key === "OR") return value.some(part => matches(row, part));
+    if (key === "shopper" && value?.complimentaryGrant?.is === null) return row.shopper?.complimentaryGrant == null;
     if (value && typeof value === "object") {
       if ("in" in value) return value.in.includes(row[key]);
       if ("is" in value) return value.is === row[key];

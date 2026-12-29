@@ -39,7 +39,10 @@ function project(row, select) {
     Array.isArray(row[key]) ? row[key].map(item => project(item, value.select)) : project(row[key], value.select)]));
 }
 function matches(row, where = {}) {
-  return Object.entries(where).every(([key, value]) => value && typeof value === "object" && "in" in value ? value.in.includes(row[key]) : row[key] === value);
+  return Object.entries(where).every(([key, value]) => {
+    if (key === "shopper" && value?.complimentaryGrant?.is === null) return row.shopper?.complimentaryGrant == null;
+    return value && typeof value === "object" && "in" in value ? value.in.includes(row[key]) : row[key] === value;
+  });
 }
 function harness(change, hook) {
   const f = fixture(); change?.(f); const calls = [], writes = [];
@@ -77,6 +80,15 @@ test("closed Rewards preparation uses durable provenance without temporary allow
   assert.equal(result.grantExpiresAt, END.toISOString()); assert.deepEqual(h.writes, []);
   assert.doesNotMatch(JSON.stringify(result), /shopper-one|admin@example|token|fingerprint|authVersion|password|requestId|createdByUserId/i);
   assert.ok(safePilotPreparationSnapshot(result, "org-one")); assert.equal(safePilotPreparationSnapshot(result, "foreign"), null);
+});
+test("launch recipients never enter pilot readiness counts or require a pilot audit", async () => {
+  const h = harness(f => f.setups.push({ ...f.setups[0], shopperId: "launch-member",
+    shopper: { id: "launch-member", status: "ACTIVE", complimentaryGrant: { id: "grant-one" } } }));
+  const result = await h.service.inspect({ organisationId: "org-one" });
+  assert.equal(result.ok, true);
+  assert.equal(result.preparedShoppers.total, 1);
+  assert.equal(result.preparedShoppers.active, 0);
+  assert.deepEqual(h.writes, []);
 });
 test("ordinary established preview owner works with pilot flags and allowlist absent", async () => {
   const h = harness(f => {

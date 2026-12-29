@@ -10,7 +10,7 @@ export const metadata = { title: "Ruvanas Rewards · Shopper", robots: { index: 
 
 export default async function ShopperRewardsPage() {
   if (!readShopperFeaturePolicy(process.env).enabled) notFound();
-  const { loadShopperDiscoveryPage } = await import("@/lib/retail-rewards/shopper-server");
+  const { loadShopperDiscoveryPage, canShowShopperSubscription } = await import("@/lib/retail-rewards/shopper-server");
   const result = await loadShopperDiscoveryPage();
   const authEnabled = readShopperAuthPolicy(process.env).enabled;
   if (!result.ok) return <main style={{ maxWidth: 680, margin: "48px auto", padding: 24 }}>
@@ -21,5 +21,6 @@ export default async function ShopperRewardsPage() {
     {authEnabled && <p><a href="/rewards/sign-in">Sign in with private shopper access</a></p>}
   </main>;
   const checkout = readCheckoutPolicy(process.env);
-  return <ConnectedShopperDashboard initialData={JSON.parse(JSON.stringify(result))} enableSignOut={authEnabled} enableClaims={checkout.enabled} qrTestOnly={checkout.qrTestOnly === true} reviewOnly={checkout.reviewOnly === true} enableBilling={readShopperStripeBillingPolicy(process.env).enabled} />;
+  const enableBilling = readShopperStripeBillingPolicy(process.env).enabled && await canShowShopperSubscription();
+  return <ConnectedShopperDashboard initialData={JSON.parse(JSON.stringify(result))} enableSignOut={authEnabled} enableClaims={checkout.enabled} qrTestOnly={checkout.qrTestOnly === true} reviewOnly={checkout.reviewOnly === true} enableBilling={enableBilling} />;
 }
