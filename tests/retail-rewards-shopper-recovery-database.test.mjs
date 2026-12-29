@@ -10,6 +10,7 @@ import { buildAccountRecoveryEmail } from "../lib/account-recovery.mjs";
 import { hashRewardCheckoutToken } from "../lib/retail-rewards/checkout-service.mjs";
 import { createShopperRecoveryService } from "../lib/retail-rewards/shopper-recovery-service.mjs";
 import { createShopperAuthService } from "../lib/retail-rewards/shopper-auth-service.mjs";
+import { checkComplimentaryRecovery } from "./integration/complimentary-recovery.mjs";
 
 const requested = process.env.RUVANAS_REWARDS_SHOPPER_RECOVERY_LOCAL_TEST !== undefined ||
   process.env.RUVANAS_REWARDS_CI_TEST !== undefined || process.env.GITHUB_JOB === "rewards-database";
@@ -243,4 +244,7 @@ test("shopper-only recovery on disposable PostgreSQL 16", { skip: !requested, ti
     assert.equal((await createShopperAuthService({ db, env }).login({ email, password: replacement })).ok, false);
     assert.deepEqual(await db.rewardShopperMembership.findUnique({ where }), ended);
   });
+
+  await t.test("complimentary launch membership recovery", t =>
+    checkComplimentaryRecovery(t, db, { pilotEmail: email, checkoutFixture }));
 });
