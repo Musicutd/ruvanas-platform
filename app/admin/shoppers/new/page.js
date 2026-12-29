@@ -16,10 +16,10 @@ export default async function NewShopperPage({ searchParams } = {}) {
   if (Object.keys(query).some(key => key !== "organisationId") ||
     selected !== undefined && (typeof selected !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,190}$/.test(selected)))
     redirect("/admin/retail-rewards/merchants");
-  const scope = selected ? { where: { organisationId: selected } } : {};
+  const where = { ...(selected ? { organisationId: selected } : {}), shopper: { complimentaryGrant: { is: null } } };
   const [organisations, setups] = await Promise.all([
     prisma.organisation.findMany({ where: selected ? { id: selected } : {}, orderBy: { name: "asc" }, select: { id: true, name: true } }),
-    prisma.rewardShopperSetup.findMany({ ...scope, take: 20, orderBy: [{ createdAt: "desc" }, { shopperId: "asc" }],
+    prisma.rewardShopperSetup.findMany({ where, take: 20, orderBy: [{ createdAt: "desc" }, { shopperId: "asc" }],
       select: { shopperId: true, emailCanonical: true, organisation: { select: { name: true } },
         shopper: { select: { displayName: true, status: true } } } })
   ]);

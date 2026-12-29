@@ -1,0 +1,39 @@
+.panel { overflow-wrap: anywhere; }
+.panel h2, .panel h3 { margin: 0; }
+.panel h2 { min-width: min(200px, 100%); }
+.panel button { min-height: 44px; }
+.panel button:not(:disabled):hover { filter: brightness(.96); }
+.panel button.revoke { color: #98211b; border-color: #e3b2ac; background: #fff; }
+.panel button.revoke[type=submit] { color: #fff; border-color: #932018; background: #ac291e; }
+.summary, .line, .actions, .place { display: flex; align-items: center; gap: 10px; }
+.summary { margin-top: 20px; gap: 16px; }
+.meter { display: flex; gap: 5px; flex: 1; max-width: 220px; }
+.meter span { flex: 1; height: 7px; border-radius: 4px; background: #e2e8f0; }
+.meter span.used { background: #b67a0b; }
+.list { list-style: none; padding: 0; margin: 20px 0 0; }
+.list li { padding: 16px 0; border-top: 1px solid #e2e8f0; }
+.list li:last-child { padding-bottom: 0; }
+.place { gap: 14px; justify-content: space-between; }
+.recipient { display: grid; gap: 6px; min-width: 0; }
+.recipient > span { color: #475569; }
+.line { flex-wrap: wrap; }
+.status { padding: 4px 10px; border-radius: 6px; font-size: .82rem; font-weight: 700; background: #eef2f7; color: #475569; }
+.status[data-status=scheduled] { color: #805100; background: #fff3cc; }
+.status[data-status=invited], .status[data-status=assigned] { color: #234997; background: #e9f1ff; }
+.status[data-status=accepted], .success { color: #145931; background: #edfbf3; }
+.status[data-status=revoked] { color: #922018; background: #fff0ef; }
+.actions { flex-shrink: 0; }
+.actions:empty { display: none; }
+.review, .success { padding: 18px; border-radius: 10px; margin-top: 16px; }
+.review { background: #f3f7fc; }
+.invalid { color: #922018; font-size: .9rem; }
+.success { border: 1px solid #80bf99; }
+.success label { font-weight: 700; }
+.success textarea { display: block; width: 100%; margin-top: 8px; padding: 12px; box-sizing: border-box; resize: vertical; font: 1rem/1.5 monospace; color: #172033; background: white; border: 1px solid #64748b; border-radius: 8px; }
+@media (max-width: 560px) {
+  .place { align-items: stretch; flex-direction: column; }
+  .actions { flex-wrap: wrap; }
+  .actions button { flex: 1 1 auto; }
+  .review, .success { padding: 14px; }
+  .success textarea { min-height: 11rem; }
+}

@@ -13,7 +13,7 @@ function setup(patch = {}) {
     authorize: async () => { seen.push("auth"); return { ok: true, userId: "admin-1" }; },
     rateLimit: async ({ userId }) => { seen.push(userId ? "user-limit" : "ip-limit"); return { allowed: true }; },
     loadService: async () => { seen.push("load"); return { run: async value => { seen.push(value); return saved; }, list: async () => ({ ok: true,
-      merchants: [{ ...merchant, onboarding: { prepareCashier: true, prepareShopper: true, reviewPilot: false } }], policy: FREE_MERCHANT_SETUP_LIMITS }) }; }, ...patch }) };
+      merchants: [{ ...merchant, onboarding: { prepareCashier: true, prepareShopper: true, reviewPilot: false, manageComplimentary: true } }], policy: FREE_MERCHANT_SETUP_LIMITS }) }; }, ...patch }) };
 }
 function request(body = input, { method = "POST", query = "", headers = {}, raw } = {}) {
   return new Request(`https://rewards.example.invalid/api/admin/retail-rewards/merchants${query}`, { method,
@@ -40,9 +40,9 @@ test("successful state update is exact, private and no-store", async () => {
 test("listing accepts no caller-supplied tenant selection and only emits the exact safe projection", async () => {
   const { http } = setup(), response = await http.run(request(null, { method: "GET" }));
   assert.equal(response.status, 200);
-  assert.deepEqual((await response.json()).merchants[0].onboarding, { prepareCashier: true, prepareShopper: true, reviewPilot: false });
+  assert.deepEqual((await response.json()).merchants[0].onboarding, { prepareCashier: true, prepareShopper: true, reviewPilot: false, manageComplimentary: true });
   const unsafe = setup({ loadService: async () => ({ list: async () => ({ ok: true, merchants: [{ ...merchant,
-    onboarding: { prepareCashier: true, prepareShopper: true, reviewPilot: false, details: {} } }], policy: FREE_MERCHANT_SETUP_LIMITS }) }) });
+    onboarding: { prepareCashier: true, prepareShopper: true, reviewPilot: false, manageComplimentary: true, details: {} } }], policy: FREE_MERCHANT_SETUP_LIMITS }) }) });
   assert.equal((await unsafe.http.run(request(null, { method: "GET" }))).status, 503);
   for (const bad of [{ ...saved, secret: "private-token" }, { ...saved, merchant: { ...merchant, passwordHash: "private-token" } },
     { ...saved, merchant: { ...merchant, limits: { ...merchant.limits, monthlyPrice: 1 } } }]) {

@@ -223,7 +223,7 @@ test("Independent free shop onboarding from an empty workspace through approved 
     assert.equal((await listing()).onboarding.prepareCashier, false);
     refused(await cashierSetup.inspect({ organisationId }));
     closed.RUVANAS_RETAIL_REWARDS_PILOT_ORGANISATION_IDS = JSON.stringify([organisationId]);
-    assert.deepEqual((await listing()).onboarding, { prepareCashier: true, prepareShopper: true, reviewPilot: false });
+    assert.deepEqual((await listing()).onboarding, { prepareCashier: true, prepareShopper: true, reviewPilot: false, manageComplimentary: true });
     assert.equal(expectOk(await cashierSetup.inspect({ organisationId }), "cashier setup").freeMerchant, true);
     const cashier = expectOk(await cashierSetup.create({ organisationId, email: email("cashier"),
       password: cashierPassword, name: "Local cashier", confirmCreate: true }), "create cashier");
