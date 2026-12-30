@@ -124,6 +124,82 @@ test("Complimentary launch memberships on a fresh PostgreSQL 16 database", {
     const revoked = ok(await service.change(change("revoke", closedShop.slots[0], other.organisationId)));
     assert.equal(revoked.slots[0].status, "revoked");
   });
+  await t.test("the shop directory counts revoked places per shop without exposing recipients", async () => {
+    const listing = ok(await setup.list());
+    assert.equal(listing.total, 2);
+    assert.equal(listing.merchants.find(row => row.organisationId === organisationId).complimentaryAssigned, 5);
+    assert.equal(listing.merchants.find(row => row.organisationId === other.organisationId).complimentaryAssigned, 1);
+    const serialized = JSON.stringify(listing);
+    assert.doesNotMatch(serialized, /@example\.invalid|"(?:email|emailCanonical|slots|complimentaryMemberships|shopperId|grantId)"/i);
+    const grants = await db.rewardComplimentaryMembership.findMany({ select: { id: true, shopperId: true, membershipId: true } });
+    for (const grant of grants) for (const id of Object.values(grant)) assert.ok(!serialized.includes(id));
+  });
+  await t.test("the shop directory pages past 100 newer shops and searches literal names, locations and workspace IDs", async () => {
+    const rollback = new Error("Discard the directory fixtures");
+    await assert.rejects(db.$transaction(async tx => {
+      // Tie all newer timestamps to exercise the participation ID tie-breaker.
+      const latest = await tx.rewardMerchantParticipation.findFirstOrThrow({ orderBy: { createdAt: "desc" }, select: { createdAt: true } });
+      const createdAt = new Date(+latest.createdAt + 1);
+      const ids = Array.from({ length: 100 }, (_, i) => "directory-" + String(i).padStart(3, "0"));
+      await tx.organisation.createMany({ data: ids.map(id => ({ id, slug: id, name: "New shop " + id })) });
+      await tx.rewardProgram.createMany({ data: ids.map(organisationId => ({ organisationId })) });
+      await tx.rewardMerchantParticipation.createMany({ data: [...ids].reverse().map(organisationId => ({
+        id: "participation-" + organisationId, organisationId, startsAt: clock(), createdAt, updatedAt: createdAt, ...shop.limits
+      })) });
+      await tx.rewardMerchantParticipationAudit.createMany({ data: ids.map(organisationId => ({
+        participationId: "participation-" + organisationId, organisationId, actorUserId: admin.id,
+        action: "PREPARED", toStatus: "PENDING", version: 1
+      })) });
+      await tx.location.createMany({ data: [
+        { organisationId: ids[0], slug: "north", status: "PAUSED", name: "North 50%_off\\sale" },
+        { organisationId: ids[1], slug: "south", status: "ACTIVE", name: "South 50xxoffsale" },
+        // Excluded locations sort first so the two-label limit cannot mask an incorrect filter.
+        { id: "directory-place-1", organisationId: ids[2], slug: "former", status: "CLOSED", name: "Former branch", city: "Qormi" },
+        { id: "directory-place-2", organisationId: ids[2], slug: "facility", status: "ACTIVE", name: "Restricted facility", city: "Qormi" },
+        { id: "directory-place-3", organisationId: ids[2], slug: "hill", status: "ACTIVE", name: "Hill market", city: "Qormi" },
+        { id: "directory-place-4", organisationId: ids[2], slug: "lane", status: "PAUSED", name: "Lane market", city: "Qormi" },
+        { id: "directory-place-5", organisationId: ids[2], slug: "valley", status: "ACTIVE", name: "Valley market", city: "Qormi" }
+      ] });
+      await tx.correctionsFacility.create({ data: { locationId: "directory-place-2" } });
+      await tx.$executeRaw`SET CONSTRAINTS ALL IMMEDIATE`;
+      // Bind the directory's transaction to the uncommitted fixtures.
+      const directory = createFreeMerchantSetupService({ db: { session: tx.session, $transaction: read => read(tx) },
+        env: closed, clock, loadSession });
+      const list = async input => ok(await directory.list(input));
+      const page1 = await list(), page2 = await list({ page: 2, status: "PENDING", q: "shop" }), page6 = await list({ page: 6 });
+      assert.deepEqual([page1.page, page2.page, page6.page], [1, 2, 6]);
+      assert.deepEqual([page1.total, page2.total, page6.total], [102, 100, 102]);
+      assert.deepEqual(page1.merchants.map(row => row.organisationId), ids.slice(0, 20));
+      assert.deepEqual(page2.merchants.map(row => row.organisationId), ids.slice(20, 40));
+      assert.ok(page1.merchants.every(row => row.complimentaryAssigned === 0));
+      assert.deepEqual(page6.merchants.map(row => row.organisationId).sort(), [organisationId, other.organisationId].sort());
+      const matches = async (input, expected) => {
+        const { merchants, total } = await list(input);
+        assert.equal(total, expected.length, JSON.stringify(input));
+        assert.deepEqual(merchants.map(row => row.organisationId).sort(), [...expected].sort(), JSON.stringify(input));
+        return merchants;
+      };
+      const labels = [{ name: "Hill market", city: "Qormi" }, { name: "Lane market", city: "Qormi" }];
+      assert.deepEqual(page1.merchants.find(row => row.organisationId === ids[2]).locations, labels);
+      const [byTown] = await matches({ q: "Qormi" }, [ids[2]]);
+      assert.deepEqual(byTown.locations, labels);
+      const [byBranch] = await matches({ q: "Valley" }, [ids[2]]);
+      assert.deepEqual(byBranch.locations, [{ name: "Valley market", city: "Qormi" }]);
+      await matches({ q: "Former branch" }, []);
+      await matches({ q: "Restricted facility" }, []);
+      await matches({ q: "UnCh ShOp 1" }, [organisationId]);
+      await matches({ q: "aMrU" }, [organisationId, other.organisationId]);
+      await matches({ q: "RaNcH", status: "ACTIVE" }, [organisationId]);
+      await matches({ q: "launch", status: "CLOSED" }, [other.organisationId]);
+      await matches({ q: "launch", status: "PENDING" }, []);
+      await matches({ status: "SUSPENDED" }, []);
+      await matches({ q: "recipient1" }, []);
+      await matches({ q: organisationId }, [organisationId]);
+      await matches({ q: organisationId.slice(0, -1) }, []);
+      for (const q of ["50%", "_off", "\\sale"]) await matches({ q }, [ids[0]]);
+      throw rollback;
+    }, { isolationLevel: "RepeatableRead", timeout: 15000 }), error => error === rollback);
+  });
   const password = randomUUID();
   await t.test("no invitations before midnight or during closure, reissuance invalidates the first code", async () => {
     ms = START - 1;
