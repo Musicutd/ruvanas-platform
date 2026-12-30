@@ -65,6 +65,44 @@ function mount({ initialData = fixture(), handler, browser, ...extra } = {}) {
   render(); render(); return { props, render, button, refresh, unmount, requests, get tree() { return tree; }, get afterUnmount() { return afterUnmount; } };
 }
 
+function complimentaryFixture(discounts = []) {
+  const checkedAt = "2028-02-29T12:00:00.000Z";
+  const receipts = discounts.map((discountMinor, i) => ({ id: "receipt-" + i, currency: "EUR", discountMinor,
+    shopperId: "free-member", occurredAt: checkedAt, reversedAt: null }));
+  return contracts.withComplimentarySavings(contracts.projectShopperSavings({ shopperId: "free-member", checkedAt, receipts }));
+}
+
+test("complimentary members see the last Malta day and no fee before using a voucher", () => {
+  const h = mount({ initialData: complimentaryFixture() });
+  const content = text(h.tree);
+  for (const phrase of ["Complimentary membership", "Valid through 20 March 2028 (Malta time)", "No automatic renewal",
+    "No membership fee", "Your savings start here", "Explore vouchers"]) assert.ok(content.includes(phrase), phrase);
+  assert.doesNotMatch(content, /not available|settled subscription|payment history|Stripe|€0\.00/i);
+  assert.equal(h.requests.length, 0);
+  h.unmount();
+});
+
+test("complimentary members see their net benefit and zero fee until access is denied", async () => {
+  const h = mount({ initialData: complimentaryFixture([600, 650]), handler: () => Response.json({ ok: false, code: "FORBIDDEN" }, { status: 403 }) });
+  const content = text(h.tree);
+  for (const label of ["Coupon savings€12.50", "Membership fee€0.00", "+€12.50", "an extra €12.50 in your pocket",
+    "Your membership is free"]) assert.ok(content.includes(label), label);
+  assert.doesNotMatch(content, /payment history|subscription paid|not available/i);
+  await h.refresh();
+  assert.doesNotMatch(text(h.tree), /Complimentary|membership fee|€12\.50|20 March 2028/i);
+  assert.match(text(h.tree), /access could not be confirmed/);
+  h.unmount();
+});
+
+test("complimentary membership keeps the fee visible but does not claim incomplete net savings", () => {
+  const h = mount({ initialData: complimentaryFixture([600, null]) });
+  assert.match(text(h.tree), /Your net benefitNot available yet/);
+  assert.match(text(h.tree), /Coupon savings€6\.00/);
+  assert.match(text(h.tree), /Membership fee€0\.00/);
+  assert.doesNotMatch(text(h.tree), /extra €|payment total is not available/);
+  h.unmount();
+});
+
 test("savings renders the requested example and separate shopper navigation without a request", () => {
   const h = mount({ previewOnly: true }), content = text(h.tree);
   for (const expected of ["My savings", "Subscription paid€15.00", "Coupon savings€25.00", "+€10.00", "With Ruvanas, you have an extra €10.00 in your pocket so far.", "LOCAL PREVIEW"]) assert.ok(content.includes(expected), expected);

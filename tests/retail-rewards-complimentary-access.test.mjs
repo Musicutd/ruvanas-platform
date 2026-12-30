@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readCurrentShopperMembership, shopperMembershipAuthorityKey } from "../lib/retail-rewards/shopper-membership-access.mjs";
 import { createShopperAuthService, hashShopperInvitationToken } from "../lib/retail-rewards/shopper-auth-service.mjs";
-import { hashShopperSessionToken, requireRewardShopperAccess } from "../lib/retail-rewards/shopper-access.mjs";
+import { hashShopperSessionToken, requireRewardShopperAccess, requireRewardShopperSavingsAccess } from "../lib/retail-rewards/shopper-access.mjs";
+import { createShopperSavingsService } from "../lib/retail-rewards/shopper-savings-service.mjs";
+import { createShopperSavingsHttp } from "../lib/retail-rewards/shopper-savings-http.mjs";
+import { safeShopperSavingsSnapshot } from "../lib/retail-rewards/shopper-savings-contracts.mjs";
 import { createShopperCheckoutAccess, readShopperCheckoutAdmissionPolicy } from "../lib/retail-rewards/shopper-checkout-admission.mjs";
 import { createRewardCheckoutService } from "../lib/retail-rewards/checkout-service.mjs";
 import { fixture as checkoutFixture, ACCESS, ENV, SECRET } from "./fixtures/rewards-checkout.mjs";
@@ -52,6 +55,145 @@ function fixture(at = START) {
     shopperId: ACCESS.shopperId, now: f.now, clock: f.clock, lock });
   return f;
 }
+
+function savingsFixture(at = START + DAY, statementClock) {
+  const f = fixture(at);
+  f.paymentsRead = 0;
+  f.membershipReads = [];
+  f.coverage = { id: ACCESS.membershipId, shopperId: ACCESS.shopperId, createdAt: new Date(START - DAY) };
+  f.db.rewardShopperMembership = { async findUnique(query) {
+    f.membershipReads.push(query);
+    f.beforeCoverage?.();
+    return f.coverage;
+  } };
+  f.receipts = [];
+  f.db.rewardRedemption = { async findMany() { return f.receipts; } };
+  f.add = (currency, discountMinor, reversed = false) => {
+    const id = "receipt-" + f.receipts.length, claimId = "claim-" + f.receipts.length;
+    const scope = { organisationId: "another-shop", offerId: "offer-one", shopperId: ACCESS.shopperId, locationId: "shop-one" };
+    f.receipts.push({ ...scope, claimId, id, claim: { id: claimId, ...scope }, currency, discountMinor,
+      occurredAt: new Date(START), reversal: reversed ? { redemptionId: id, organisationId: scope.organisationId, occurredAt: f.now } : null });
+  };
+  const loadShopper = () => requireRewardShopperSavingsAccess({ db: f.db, clock: f.clock, token: TOKEN, env: f.env });
+  const service = createShopperSavingsService({ db: f.db, env: f.env, clock: statementClock ?? f.clock, loadShopper,
+    readStripeHistory: () => { f.paymentsRead++; throw new Error("No billing calls for a free membership"); } });
+  f.inspect = service.inspect;
+  const http = createShopperSavingsHttp({ env: f.env, authorize: loadShopper,
+    rateLimit: async () => ({ allowed: true }), loadService: async () => service });
+  f.request = () => http.inspect(new Request("https://example.invalid/api/rewards/savings"));
+  return f;
+}
+
+test("complimentary savings use scoped receipts, exclude reversals and never expose grant or shopper details", async () => {
+  const f = savingsFixture();
+  assert.deepEqual(await f.access(), ACCESS);
+  f.add("EUR", 600); f.add("EUR", 650); f.add("USD", 100); f.add("EUR", 5000, true);
+  const response = await f.request();
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("cache-control"), /private, no-store/);
+  const checkedAt = f.now.toISOString();
+  assert.deepEqual(await response.json(), { ok: true, checkedAt, period: { kind: "ALL_TIME", through: checkedAt },
+    paymentEvidence: "COMPLIMENTARY", currencies: [
+      { currency: "EUR", couponSavingsMinor: 1250, netBenefitMinor: 1250, subscriptionPaidMinor: 0, valuedRedemptions: 2, unvaluedRedemptions: 0 },
+      { currency: "USD", couponSavingsMinor: 100, netBenefitMinor: 100, subscriptionPaidMinor: 0, valuedRedemptions: 1, unvaluedRedemptions: 0 }
+    ] });
+  assert.deepEqual(f.membershipReads, [{ where: { id: ACCESS.membershipId, shopperId: ACCESS.shopperId, source: "COMPLIMENTARY",
+    shopper: { is: { billingBinding: null, stripeCustomerBinding: null } } },
+    select: { id: true, shopperId: true, createdAt: true } }]);
+  assert.equal(f.paymentsRead, 0);
+});
+
+test("free savings before the first receipt, after a correction and with an unvalued redemption", async () => {
+  const f = savingsFixture();
+  for (const add of [false, true]) {
+    if (add) f.add("EUR", 600, true);
+    const empty = await f.inspect();
+    assert.equal(empty.paymentEvidence, "COMPLIMENTARY");
+    assert.deepEqual(empty.currencies, []);
+    assert.equal("history" in empty, false);
+  }
+  f.add("EUR", 600); f.add("EUR", null); f.add("GBP", 0);
+  const result = await f.inspect();
+  assert.deepEqual(result.currencies.map(row => [row.currency, row.subscriptionPaidMinor, row.couponSavingsMinor, row.netBenefitMinor]),
+    [["EUR", 0, 600, null], ["GBP", 0, 0, 0]]);
+  assert.equal(f.paymentsRead, 0);
+});
+
+test("unverified fee coverage never converts unknown payments into zero or hides a valid discount", async () => {
+  for (const change of [
+    f => { f.coverage = null; }, f => { f.coverage.shopperId = "another-shopper"; },
+    f => { f.coverage.id = "another-member"; }, f => { f.coverage.createdAt = new Date(START + 1); },
+    f => { f.coverage.createdAt = new Date(NaN); }, f => { f.receipts[0].occurredAt = new Date(START - 1); },
+    f => { f.beforeCoverage = () => { throw new Error("read unavailable"); }; }
+  ]) {
+    const f = savingsFixture();
+    f.add("EUR", 600); change(f);
+    const result = await f.inspect();
+    assert.equal(result.paymentEvidence, "UNAVAILABLE");
+    assert.equal(result.currencies[0].couponSavingsMinor, 600);
+    assert.equal(result.currencies[0].subscriptionPaidMinor, null);
+    assert.equal(result.currencies[0].netBenefitMinor, null);
+    assert.equal(f.paymentsRead, 0);
+  }
+});
+
+test("complimentary statement rejects invalid grants, changed sources, closure and revocation during the read", async () => {
+  for (const change of [
+    f => { f.grant = null; }, f => { f.grant.shopperId = "unrelated"; },
+    f => { f.beforeCoverage = () => { f.grant.revokedAt = f.now; }; },
+    f => { f.beforeCoverage = () => { f.member.source = "MANUAL_INTERNAL"; }; },
+    f => { f.beforeCoverage = () => { f.env.RUVANAS_RETAIL_REWARDS_ENABLED = "false"; }; },
+    f => { f.beforeCoverage = () => { f.now = new Date(END); }; }
+  ]) {
+    const f = savingsFixture(END - 1); change(f);
+    const result = await f.inspect();
+    assert.equal(result.ok, false);
+    assert.equal("currencies" in result || "paymentEvidence" in result, false);
+    assert.equal(f.paymentsRead, 0);
+  }
+});
+
+test("the entire statement is withheld if the term ends just after the last session check", async () => {
+  for (const coverage of [true, false]) {
+    // The session still passes at 23:59:59.999 in Malta. The final statement
+    // clock sees midnight, even if checking the fee waiver was inconclusive.
+    const times = [END - 1, END - 1, END];
+    const f = savingsFixture(END - 1, () => new Date(times.shift()));
+    if (!coverage) f.coverage = null;
+    f.add("EUR", 600);
+    const response = await f.request();
+    assert.equal(response.status, 403);
+    const body = await response.json();
+    assert.equal(body.code, "FORBIDDEN");
+    assert.equal("currencies" in body || "paymentEvidence" in body || "history" in body, false);
+    assert.equal(f.paymentsRead, 0);
+  }
+});
+
+test("a complimentary statement cannot start before launch even if the session clock is ahead", async () => {
+  const f = savingsFixture(START, () => new Date(START - 1));
+  assert.equal((await f.request()).status, 403);
+  assert.deepEqual(f.membershipReads, []);
+});
+
+test("only a zero-fee, internally consistent complimentary snapshot within the fixed term is accepted", async () => {
+  for (const at of [START, Date.parse("2028-02-29T11:00:00Z"), END - 1]) {
+    const f = savingsFixture(at);
+    f.add("EUR", 600);
+    const valid = await f.inspect();
+    assert.equal(valid.paymentEvidence, "COMPLIMENTARY");
+    assert.deepEqual(safeShopperSavingsSnapshot(valid), valid);
+    for (const bad of [{ subscriptionPaidMinor: 1, netBenefitMinor: 599 }, { netBenefitMinor: 0 },
+      { subscriptionPaidMinor: null, netBenefitMinor: null }, { valuedRedemptions: 0, couponSavingsMinor: 0, netBenefitMinor: 0 }]) {
+      assert.equal(safeShopperSavingsSnapshot({ ...valid, currencies: [{ ...valid.currencies[0], ...bad }] }), null);
+    }
+    for (const boundary of [START - 1, END]) {
+      const checkedAt = new Date(boundary).toISOString();
+      assert.equal(safeShopperSavingsSnapshot({ ...valid, checkedAt, period: { kind: "ALL_TIME", through: checkedAt } }), null);
+    }
+    assert.equal(safeShopperSavingsSnapshot({ ...valid, grantId: "private" }), null);
+  }
+});
 
 test("complimentary access covers exactly the Malta launch year, including leap day, without a billing provider", async () => {
   for (const [at, granted] of [[START - 1, false], [START, true], [Date.parse("2028-02-29T12:00Z"), true],

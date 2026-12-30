@@ -1,14 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { PrismaClient } from "@prisma/client";
 import { createFreeMerchantSetupService } from "../../lib/retail-rewards/free-merchant-setup-service.mjs";
 import { createComplimentaryService } from "../../lib/retail-rewards/complimentary-service.mjs";
 import { createShopperAuthService } from "../../lib/retail-rewards/shopper-auth-service.mjs";
+import { requireRewardShopperSavingsAccess } from "../../lib/retail-rewards/shopper-access.mjs";
+import { createShopperSavingsService } from "../../lib/retail-rewards/shopper-savings-service.mjs";
 import { shopperRecoveryEnabled } from "../../lib/retail-rewards/shopper-recovery-policy.mjs";
 import { createShopperRecoveryService } from "../../lib/retail-rewards/shopper-recovery-service.mjs";
 import { pilotPreviewEnvironment } from "../fixtures/rewards-pilot-preview.mjs";
+import { newOffer, rawClaim, rawReceipt } from "../fixtures/shopper-saved-wallet-database.mjs";
 import { PILOT_PREPARATION_SESSION_SELECT } from "../../lib/retail-rewards/pilot-preparation-context.mjs";
 import { checkComplimentaryConstraints } from "./complimentary-constraints.mjs";
 
@@ -155,6 +158,53 @@ test("Complimentary launch memberships on a fresh PostgreSQL 16 database", {
     ok(await auth.login({ email: email(1), password }));
     const audit = JSON.stringify(await db.auditLog.findMany({ where: { entityType: "RewardComplimentaryMembership" } }));
     assert.ok(!audit.includes(fresh.token) && !audit.includes(email(1)));
+  });
+  await t.test("My savings verifies the accepted free membership on a new account without creating billing history", async () => {
+    const { rawSessionToken } = ok(await auth.login({ email: email(1), password }));
+    const service = createShopperSavingsService({ db, clock, env: simulation,
+      loadShopper: client => requireRewardShopperSavingsAccess({ db: client, env: simulation, clock, token: rawSessionToken }) });
+    const snapshot = ok(await service.inspect());
+    assert.equal(snapshot.paymentEvidence, "COMPLIMENTARY");
+    assert.deepEqual(snapshot.currencies, []);
+    assert.equal(Object.hasOwn(snapshot, "history"), false);
+  });
+  await t.test("the free shop receipt, conflicting billing record and reversal produce the correct savings", async () => {
+    const { rawSessionToken } = ok(await auth.login({ email: email(1), password }));
+    const loadShopper = client => requireRewardShopperSavingsAccess({ db: client, env: simulation, clock, token: rawSessionToken });
+    const inspect = async client => ok(await createShopperSavingsService({ db: client, clock, env: simulation, loadShopper }).inspect());
+    const { shopperId } = ok(await loadShopper(db));
+    const member = await db.organisationMember.findFirstOrThrow({ where: { organisationId, role: "OWNER" } });
+    const fixture = { organisation: { id: organisationId }, user: { id: member.userId }, member,
+      program: await db.rewardProgram.findUniqueOrThrow({ where: { organisationId } }),
+      location: await db.location.findFirstOrThrow({ where: { organisationId } }),
+      shopper: { shopper: { id: shopperId } }, profile: { displayName: "Launch shop", publicSlug: "launch-shop" } };
+    const { offer } = await newOffer(db, fixture, { startsAt: clock().toISOString(), endsAt: new Date(END).toISOString() });
+    const claim = await rawClaim(db, { ...fixture, offer }, { createdAt: clock() });
+    const receipt = await rawReceipt(db, { ...fixture, offer }, claim, clock());
+    const earned = await inspect(db);
+    assert.equal(earned.paymentEvidence, "COMPLIMENTARY");
+    assert.deepEqual(earned.currencies, [{ currency: "EUR", valuedRedemptions: 1, unvaluedRedemptions: 0,
+      couponSavingsMinor: 500, subscriptionPaidMinor: 0, netBenefitMinor: 500 }]);
+
+    // Introduce conflicting local evidence inside a rolled-back transaction.
+    // The coupon remains known. No fee or net amount can be inferred.
+    const rollback = new Error("Discard the conflicting fixture");
+    await assert.rejects(db.$transaction(async tx => {
+      await tx.rewardShopperBillingBinding.create({ data: { shopperId, recordedByUserId: admin.id, source: "LOCAL_TEST",
+        externalAccountRef: randomUUID(), historyStartsAt: clock(), createdAt: clock() } });
+      const conflicting = await inspect(tx);
+      assert.equal(conflicting.paymentEvidence, "UNAVAILABLE");
+      assert.deepEqual(conflicting.currencies, [{ ...earned.currencies[0], subscriptionPaidMinor: null, netBenefitMinor: null }]);
+      throw rollback;
+    }), error => error === rollback);
+    assert.deepEqual(await inspect(db), earned);
+
+    await db.rewardRedemptionReversal.create({ data: { organisationId, redemptionId: receipt.id, actorUserId: member.userId,
+      actorOrganisationMemberId: member.id, reason: "WRONG_COUPON", occurredAt: clock(),
+      idempotencyKeyHash: randomBytes(32).toString("hex"), requestHash: randomBytes(32).toString("hex") } });
+    const corrected = await inspect(db);
+    assert.equal(corrected.paymentEvidence, "COMPLIMENTARY");
+    assert.deepEqual(corrected.currencies, []);
   });
   await t.test("pilot password recovery cannot send mail or reset an accepted launch member", async () => {
     const env = { ...simulation, ...pilotPreviewEnvironment([organisationId]),

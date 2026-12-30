@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { checkoutRequest, checkoutTransport } from "@/lib/retail-rewards/checkout-ui.mjs";
-import { safeShopperSavingsSnapshot } from "@/lib/retail-rewards/shopper-savings-contracts.mjs";
+import { complimentaryLastDay, safeShopperSavingsSnapshot } from "@/lib/retail-rewards/shopper-savings-contracts.mjs";
 import { shopperMoney } from "@/lib/retail-rewards/shopper-ui.mjs";
 import { ShopperHeader, ShopperIcon, ShopperNav } from "./ShopperChrome";
 import shared from "./shopper-discovery.module.css";
@@ -111,6 +111,7 @@ export default function ShopperSavingsClient({ initialData = null, transport = c
     finally { clearTimeout(timer); if (current()) { setBusy(false); active.current = null; } }
   }
 
+  const complimentary = snapshot?.paymentEvidence === "COMPLIMENTARY";
   return <main className={shared.page}>
     {previewOnly && <div className={shared.previewBanner}><strong>LOCAL PREVIEW</strong> · Example savings · No payments or live accounts</div>}
     <ShopperHeader onHome={onBrowse} />
@@ -123,9 +124,23 @@ export default function ShopperSavingsClient({ initialData = null, transport = c
       {error && <p role="alert" tabIndex={-1} ref={errorFocus} className={shared.error}>{error}</p>}
       {!snapshot && !busy && !error && <p role="status" className={styles.notice}>Your savings and payment history are hidden. Select <strong>Refresh savings</strong> to check your account again.</p>}
       {snapshot && <div ref={statement}>
+        {complimentary && <section className={styles.membership} aria-labelledby="membership-title">
+          <div className={styles.memberIcon}><ShopperIcon name="check" width="22" height="22" /></div>
+          <div>
+            <h2 id="membership-title">Complimentary membership</h2>
+            <p>Valid through <strong>{complimentaryLastDay}</strong> (Malta time). No automatic renewal.</p>
+          </div>
+          <span className={styles.noFee}>No membership fee</span>
+        </section>}
         {snapshot.history && <p className={styles.testMode}><strong>Stripe test mode</strong> Payments and refunds are simulated. No real money moved.</p>}
         <p className={styles.timestamp}>{snapshot.history ? "All coupon savings · Current membership fees" : "All time"} · checked <time dateTime={snapshot.checkedAt}>{dateLabel(snapshot.checkedAt)}</time> Malta time.</p>
-        {snapshot.currencies.length === 0 && <section className={styles.empty}><ShopperIcon name="savings" width="32" height="32" /><h2>Your savings start here</h2><p>No coupon savings have been recorded yet. Browse the shops and use a voucher on your next visit.</p><p>{snapshot.paymentEvidence === "UNAVAILABLE" ? "Your subscription payment total is not available yet." : "No settled subscription payments have been recorded."}</p><a href="/rewards" onClick={onBrowse ? event => { event.preventDefault(); onBrowse(); } : undefined} className={shared.primary}>Explore vouchers</a></section>}
+        {snapshot.currencies.length === 0 && <section className={styles.empty}>
+          <ShopperIcon name="savings" width="32" height="32" />
+          <h2>Your savings start here</h2>
+          <p>No coupon savings have been recorded yet. Browse the shops and use a voucher on your next visit.</p>
+          {!complimentary && <p>{snapshot.paymentEvidence === "UNAVAILABLE" ? "Your subscription payment total is not available yet." : "No settled subscription payments have been recorded."}</p>}
+          <a href="/rewards" onClick={onBrowse ? event => { event.preventDefault(); onBrowse(); } : undefined} className={shared.primary}>Explore vouchers</a>
+        </section>}
         {snapshot.currencies.map(row => <section className={styles.currencySection} key={row.currency} aria-label={`${row.currency} savings`}>
           <div className={styles.benefit} data-tone={row.netBenefitMinor > 0 ? "positive" : "neutral"}>
             <div className={styles.currencyHeading}><span>{row.currency}</span><h2>Your net benefit</h2></div>
@@ -133,12 +148,23 @@ export default function ShopperSavingsClient({ initialData = null, transport = c
           </div>
           <dl className={styles.totals}>
             <div><dt>Coupon savings</dt><dd>{shopperMoney(row.couponSavingsMinor, row.currency)}<small>{row.valuedRedemptions} {row.valuedRedemptions === 1 ? "valued redemption" : "valued redemptions"}</small></dd></div>
-            <div><dt>Subscription paid</dt><dd>{row.subscriptionPaidMinor === null ? "Not available" : shopperMoney(row.subscriptionPaidMinor, row.currency)}<small>{snapshot.history && row.currency !== snapshot.history.currency ? `Billed in ${snapshot.history.currency}` : "Payments after refunds"}</small></dd></div>
+            <div><dt>{complimentary ? "Membership fee" : "Subscription paid"}</dt>
+              <dd>{row.subscriptionPaidMinor === null ? "Not available" : shopperMoney(row.subscriptionPaidMinor, row.currency)}
+                <small>{complimentary ? "Complimentary" : snapshot.history && row.currency !== snapshot.history.currency ? `Billed in ${snapshot.history.currency}` : "Payments after refunds"}</small>
+              </dd>
+            </div>
           </dl>
           {row.unvaluedRedemptions > 0 && <p className={styles.notice}>{row.unvaluedRedemptions} {row.unvaluedRedemptions === 1 ? "redeemed offer has" : "redeemed offers have"} no recorded money value and {row.unvaluedRedemptions === 1 ? "is" : "are"} excluded from the coupon savings shown above.</p>}
         </section>)}
         {snapshot.history && <PaymentHistory history={snapshot.history} />}
-        <details className={styles.explanation}><summary>How your savings are counted</summary><p>Coupon savings come from confirmed redemptions with a recorded money value. Saved or unused vouchers do not count. Reversed redemptions are removed.</p><p>Net benefit is coupon savings minus your subscription payments after refunds. {snapshot.history ? "We count all recorded coupon savings in your billing currency and the fees on your current Stripe test subscription." : "It appears only when we can verify both totals."}</p><p>Different currencies are shown separately. No payments or refunds can be made from this page.</p></details>
+        <details className={styles.explanation}>
+          <summary>How your savings are counted</summary>
+          <p>Coupon savings come from confirmed redemptions with a recorded money value. Saved or unused vouchers do not count. Reversed redemptions are removed.</p>
+          {complimentary
+            ? <p>Your membership is free, so your net benefit equals your coupon savings. We show it when every redemption in that currency has a recorded value.</p>
+            : <p>Net benefit is coupon savings minus your subscription payments after refunds. {snapshot.history ? "We count all recorded coupon savings in your billing currency and the fees on your current Stripe test subscription." : "It appears only when we can verify both totals."}</p>}
+          <p>Different currencies are shown separately. No payments or refunds can be made from this page.</p>
+        </details>
       </div>}
     </div>
     <ShopperNav active="savings" onExplore={onBrowse} onWallet={onWallet} onAccount={onAccount} enableWallet={enableClaims} />

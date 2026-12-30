@@ -100,6 +100,32 @@ async function simulateRedemption(h, card) {
   }
 }
 
+test("complimentary dashboard shows the confirmed term with coupon totals and removes it on lost access", async t => {
+  const checkedAt = "2027-03-21T11:00:00.000Z";
+  let allowed = true;
+  const h = mount({ handler: ({ path }) => {
+    if (path !== "/api/rewards/savings") return;
+    if (!allowed) return { ok: false, code: "FORBIDDEN" };
+    return { ok: true, checkedAt, period: { kind: "ALL_TIME", through: checkedAt }, paymentEvidence: "COMPLIMENTARY",
+      currencies: [{ currency: "EUR", couponSavingsMinor: 600, netBenefitMinor: 600,
+        subscriptionPaidMinor: 0, valuedRedemptions: 1, unvaluedRedemptions: 0 }] };
+  } });
+  t.after(() => h.unmount());
+  const account = () => elementsIn(h.tree.props.accountActions);
+  const term = () => account().find(node => node.props.className === "memberTerm");
+  assert.equal(term(), undefined);
+  h.tree.props.onViewChange("wallet"); await h.flush();
+  assert.ok(account().some(node => node.props.children === "Complimentary"));
+  assert.ok(term().props.children.includes("20 March 2028"));
+  assert.equal(h.tree.props.totalSavedMinor, 600);
+  assert.equal(h.tree.props.currency, "EUR");
+  assert.ok(account().some(node => node.props.href === "/rewards/savings"));
+  allowed = false;
+  h.tree.props.onViewChange("explore"); await h.flush();
+  assert.equal(term(), undefined);
+  assert.equal(h.tree.props.totalSavedMinor, null);
+});
+
 test("closing checkout refreshes unsaved uses from staff confirmation and never spends a use itself", async t => {
   const h = mount(); t.after(() => h.unmount()); await h.openShop();
   const card = h.tree.props.cards[1];

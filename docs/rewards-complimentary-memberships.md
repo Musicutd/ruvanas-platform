@@ -15,6 +15,14 @@ The shared term starts at midnight on 21 March 2027 and ends at midnight on 21 M
 
 Suspension or closure prevents further assignments and code issuance. It does not cancel a grant or an outstanding code. The Super Admin can still review and revoke places for that shop. There is no automatic conversion to paid access, renewal or refund. No automatic invitation emails are sent.
 
+## What members see
+
+The shopper dashboard shows **Complimentary** and the last day of the term next to **My savings**. The savings page confirms that the membership has no fee or automatic renewal. A member can see the term before using a voucher. The page waits for a recorded redemption before showing any currency.
+
+For example, two discounts of €6 and €6.50 give a net benefit of €12.50. Reversing the €6 redemption leaves €6.50. Each currency stays separate. If an active receipt lacks a monetary value, the page still shows the recorded savings and zero fee, but withholds the net benefit for that currency.
+
+The savings reader checks the shopper session and active grant before and after reading the receipts. If the term ends during a request, the server withholds the entire statement. A dedicated membership must have no billing links and all receipts must fall within the membership period and on or after assignment. If that fee evidence is missing or inconsistent while access is valid, the page keeps the verified coupon savings and treats fees as unknown. No new billing or membership records are written.
+
 ## Operational scope
 
 - Existing Super Admin permissions protect both the page and the API. Assignment can be prepared while Rewards is closed. Closed settings, a private rehearsal or a future start date cannot be used to activate a launch account.

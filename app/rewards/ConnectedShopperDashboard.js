@@ -292,7 +292,19 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
     finally { clearTimeout(timer); signingOutRef.current = false; if (alive.current) setSigningOut(false); }
   }
   const actions = { locations: showLocations, categories: showCategories, chooseLocation, chooseCategory, shops: showShops, shop: openShop, field: (name, value) => setBrowse(current => ({ ...current, [name]: value })), retry: () => retry.current() };
-  const accountActions = <section id="account" ref={accountPanel} tabIndex={-1} aria-label="Your Rewards account" className={styles.accountActions}><a href="/rewards/savings" onClick={event => { event.preventDefault(); navigate("/rewards/savings"); }}>My savings</a>{enableClaims && <a href="/rewards/wallet" onClick={event => { event.preventDefault(); navigate("/rewards/wallet"); }}>Issued vouchers & receipts</a>}{enableBilling === true && !accessUnavailable && !signingOut && !signedOut && <a href="/rewards/subscription" onClick={event => { event.preventDefault(); navigate("/rewards/subscription"); }}>Subscription test</a>}{enableSignOut && <button type="button" disabled={signingOut} onClick={signOut}>{signingOut ? "Signing out…" : "Sign out of Rewards"}</button>}{accountError && <p role="alert">{accountError}</p>}{accessUnavailable && <a href="/rewards/sign-in">Sign in to Rewards</a>}{walletError && <p role="alert">{walletError}</p>}</section>;
+  const { complimentaryUntil, ...savingsPill } = connectedSavingsPill(savings);
+  const accountActions = <section id="account" ref={accountPanel} tabIndex={-1} aria-label="Your Rewards account" className={styles.accountActions}>
+    {complimentaryUntil && !signingOut && !signedOut && !accessUnavailable && <span className={styles.memberTerm}>
+      <strong>Complimentary</strong> Through {complimentaryUntil} (Malta time)
+    </span>}
+    <a href="/rewards/savings" onClick={event => { event.preventDefault(); navigate("/rewards/savings"); }}>My savings</a>
+    {enableClaims && <a href="/rewards/wallet" onClick={event => { event.preventDefault(); navigate("/rewards/wallet"); }}>Issued vouchers & receipts</a>}
+    {enableBilling === true && !complimentaryUntil && !accessUnavailable && !signingOut && !signedOut && <a href="/rewards/subscription" onClick={event => { event.preventDefault(); navigate("/rewards/subscription"); }}>Subscription test</a>}
+    {enableSignOut && <button type="button" disabled={signingOut} onClick={signOut}>{signingOut ? "Signing out…" : "Sign out of Rewards"}</button>}
+    {accountError && <p role="alert">{accountError}</p>}
+    {accessUnavailable && <a href="/rewards/sign-in">Sign in to Rewards</a>}
+    {walletError && <p role="alert">{walletError}</p>}
+  </section>;
   const visibleSavedIds = new Set(walletCards.map(card => card.savedId));
   const unavailableItems = wallet.items.filter(item => !visibleSavedIds.has(item.id));
   const walletLocked = walletChanging || walletBusy || accessUnavailable || signingOut;
@@ -324,7 +336,7 @@ export default function ConnectedShopperDashboard({ initialData, initialWallet =
   if (signedOut) return <main><h1>Signed out of Rewards</h1><a href="/rewards/sign-in">Shopper sign-in</a></main>;
   return <ShopperVoucherDashboard detailsOnly={!enableClaims} qrTestOnly={qrTestOnly} reviewOnly={reviewOnly} cards={cards} walletCards={walletCards}
     walletState={{ ready: walletReady && !accessUnavailable, busy: walletBusy || walletChanging, accessUnavailable, unavailable: unavailableItems.length, paged: pagedWallet }}
-    savedIds={savedIds} savedCount={walletReady ? wallet.savedCount : undefined} {...connectedSavingsPill(savings)} canSaveCard={card => !walletLocked && (Boolean(card.savedId) ? walletReady : statusReady)} onToggleSave={signingOut || accessUnavailable ? undefined : toggleSave} onRedeem={signingOut || accessUnavailable ? undefined : openRedeem} onSavings={() => navigate("/rewards/savings")} onViewChange={refreshDashboard} accountActions={accountActions} walletNotice={walletNotice} walletFooter={walletFooter} locationLabel={browse.location?.locality} onHome={showLocations} modalOpen={Boolean(checkout)} renderExplore={renderCard => <><ConnectedShopBrowsePane state={browse} locationsData={locationsData} shopsData={shopsData} shopData={shopData} cards={cards} busy={browseBusy || signingOut} error={browseError} actions={actions} renderCard={renderCard} />{browse.step === "shop" && cards.length > 0 && !statusReady && !walletError && <p role="status">Checking your saved wallet…</p>}</>}>
+    savedIds={savedIds} savedCount={walletReady ? wallet.savedCount : undefined} {...savingsPill} canSaveCard={card => !walletLocked && (Boolean(card.savedId) ? walletReady : statusReady)} onToggleSave={signingOut || accessUnavailable ? undefined : toggleSave} onRedeem={signingOut || accessUnavailable ? undefined : openRedeem} onSavings={() => navigate("/rewards/savings")} onViewChange={refreshDashboard} accountActions={accountActions} walletNotice={walletNotice} walletFooter={walletFooter} locationLabel={browse.location?.locality} onHome={showLocations} modalOpen={Boolean(checkout)} renderExplore={renderCard => <><ConnectedShopBrowsePane state={browse} locationsData={locationsData} shopsData={shopsData} shopData={shopData} cards={cards} busy={browseBusy || signingOut} error={browseError} actions={actions} renderCard={renderCard} />{browse.step === "shop" && cards.length > 0 && !statusReady && !walletError && <p role="status">Checking your saved wallet…</p>}</>}>
     {checkout && <CheckoutDialog expired={dialogEnd <= now.getTime()} qrTestOnly={qrTestOnly} reviewOnly={reviewOnly} checkout={checkout} enableClaims={enableClaims && !signingOut && !accessUnavailable} transport={guardedCheckoutTransport} onClose={closeCheckout} />}
   </ShopperVoucherDashboard>;
 }
