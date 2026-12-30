@@ -37,10 +37,10 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
 
@@ -147,9 +147,9 @@ jobs:
       RUVANAS_RETAIL_REWARDS_PUBLIC_CLAIMS_ENABLED: "false"
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
       - name: Install dependencies
@@ -193,9 +193,9 @@ jobs:
       RUVANAS_PUBLIC_REGISTRATION_ENABLED: "false"
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
       - name: Install dependencies
@@ -257,9 +257,9 @@ jobs:
       RUVANAS_RETAIL_REWARDS_PUBLIC_CLAIMS_ENABLED: "false"
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
       - name: Install dependencies
@@ -301,9 +301,9 @@ jobs:
       RUVANAS_RETAIL_REWARDS_PUBLIC_CLAIMS_ENABLED: "false"
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
       - name: Install dependencies
@@ -381,9 +381,9 @@ jobs:
       RUVANAS_RETAIL_REWARDS_PUBLIC_CLAIMS_ENABLED: "false"
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
       - name: Install dependencies
@@ -427,9 +427,9 @@ jobs:
       RUVANAS_RETAIL_REWARDS_PUBLIC_CLAIMS_ENABLED: "false"
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
       - name: Install dependencies
@@ -474,9 +474,9 @@ jobs:
       PG_BINDIR: /usr/lib/postgresql/16/bin
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
       - name: Install PostgreSQL 16 backup tools
@@ -531,9 +531,9 @@ jobs:
       RUVANAS_RETAIL_REWARDS_PUBLIC_CLAIMS_ENABLED: "false"
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
       - name: Install dependencies
@@ -589,9 +589,9 @@ jobs:
       PG_BINDIR: /usr/lib/postgresql/16/bin
     steps:
       - name: Check out candidate
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check out the exact pre-merchant application for rollback reads
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: 51452a520f365d1b2480a890d5d7684b2b367f1a
           path: free-merchant-baseline
@@ -600,7 +600,7 @@ jobs:
         working-directory: free-merchant-baseline
         run: test "$(git rev-parse HEAD)" = "51452a520f365d1b2480a890d5d7684b2b367f1a"
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
       - name: Install PostgreSQL 16 backup tools
@@ -663,9 +663,9 @@ jobs:
       RUVANAS_PUBLIC_REGISTRATION_ENABLED: "false"
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
       - name: Install dependencies
@@ -692,7 +692,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build and validate Online Radio encoder image
         run: docker build --file Dockerfile.online-radio-worker --tag ruvanas-online-radio-encoder:ci .
