@@ -15,6 +15,14 @@ The shared term starts at midnight on 21 March 2027 and ends at midnight on 21 M
 
 Suspension or closure prevents further assignments and code issuance. It does not cancel a grant or an outstanding code. The Super Admin can still review and revoke places for that shop. There is no automatic conversion to paid access, renewal or refund. No automatic invitation emails are sent.
 
+## What shop owners see
+
+When Rewards is available, the owner of an approved free shop can open **Shop Rewards** and see **Team memberships** above **Your offers**. Select **Refresh** in **Your offers** to check the latest allocation. Only Super Admins can assign a place, issue or replace an invitation, or revoke access.
+
+The five numbered places belong to the whole organisation. **Scheduled** means a place is reserved before launch. During the term, **Assigned** means the place has no usable invitation, **Invited** means the invitation is still open, and **Accepted** means the member has accepted it. A timed-out invitation returns to **Assigned**. **Revoked** and **Expired** places still count towards the five. No place can be assigned after the term ends.
+
+The panel shows no member names, email addresses, invitation codes, purchases or savings. Staff and cashiers cannot view it. If the count is unavailable, the owner can still manage offers and try **Refresh** again.
+
 ## What members see
 
 The shopper dashboard shows **Complimentary** and the last day of the term next to **My savings**. The savings page confirms that the membership has no fee or automatic renewal. A member can see the term before using a voucher. The page waits for a recorded redemption before showing any currency.

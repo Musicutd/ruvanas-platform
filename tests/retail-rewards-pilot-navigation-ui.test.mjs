@@ -30,7 +30,7 @@ const compiled = new Map();
 const staffShops = { ok: true, page: 1, hasMore: false, locations: [{ id: "shop-one", name: "Assigned shop" }] };
 const cashierRoute = "app/dashboard/retail/rewards/redeem/";
 
-function loadUi(file, { env = pilotPreviewEnvironment(), checkout = false, loadStaff = async () => staffShops } = {}) {
+function loadUi(file, { env = pilotPreviewEnvironment(), checkout = false, loadStaff = async () => staffShops, hooks = React } = {}) {
   if (!compiled.has(file)) {
     // Resolve the page's lazy server modules through this harness's strict
     // dependency map; never import a real database or authorization service.
@@ -75,19 +75,22 @@ function loadUi(file, { env = pilotPreviewEnvironment(), checkout = false, loadS
       return h("button", { type: "button", disabled: true }, "Sign out");
     },
     "./reward-offers.module.css": styles,
+    "./team-memberships.module.css": styles,
     "./pilot-business-shell.module.css": styles,
     "../shopper-auth.module.css": styles
   };
   vm.runInNewContext(compiled.get(file), {
     module, exports: module.exports, process: { env: { NODE_ENV: "test",
       ...(checkout && { RUVANAS_RETAIL_REWARDS_CHECKOUT_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true" }), ...env } },
-    fetch: forbidden, console,
+    fetch: forbidden, console, URLSearchParams, AbortController, setTimeout, clearTimeout, requestAnimationFrame: fn => fn(),
     require(name) {
       if (Object.hasOwn(mocks, name)) return mocks[name];
+      if (name === "./TeamMemberships") return loadUi("app/dashboard/retail/rewards/TeamMemberships.js");
       if (file === cashierRoute + "page.js" && ["./QrTestCheckout", "./CheckoutClient"].includes(name)) {
         return loadUi(cashierRoute + name.slice(2) + ".js", { env, checkout, loadStaff });
       }
-      if (name === "react" || name === "react/jsx-runtime" || name === "react/jsx-dev-runtime") return require(name);
+      if (name === "react") return hooks;
+      if (name === "react/jsx-runtime" || name === "react/jsx-dev-runtime") return require(name);
       if (name.startsWith("@babel/runtime/")) return require(`next/dist/compiled/${name}`);
       throw new Error(`UNEXPECTED_UI_DEPENDENCY:${name}`);
     }
@@ -203,6 +206,108 @@ test("pilot shell preserves one child main landmark and only its fixed workspace
     assert.doesNotMatch(html, /<form/);
     assert.match(html, /Public registration remains closed/);
   }
+});
+
+function renderOffers(teamMemberships) {
+  const Offers = loadUi("app/dashboard/retail/rewards/RewardOffersClient.js");
+  return renderToStaticMarkup(h(Offers, { initialData: {
+    ok: true, offers: [], locations: [], capabilities: { manage: true, publish: true },
+    limits: {}, page: 1, hasMore: false, teamMemberships
+  } }));
+}
+
+test("shop owners see a read-only summary above their offers with no invitation controls or member identifiers", () => {
+  const html = renderOffers({ phase: "current", slots: ["accepted", "invited", "assigned", "revoked", "empty"] });
+  const panel = html.match(/<section [^>]*aria-labelledby="team-memberships-title">[\s\S]*?<\/section>/)?.[0];
+  assert.ok(panel && html.indexOf(panel) < html.indexOf('aria-label="Your offers"'));
+  assert.match(panel, /4 of 5 assigned.*1 unassigned/);
+  assert.match(panel, /21 March 2027.*20 March 2028.*Malta time/);
+  assert.match(panel, /Revoked places cannot be reused/);
+  assert.match(panel, /Super Admin/);
+  assert.match(panel, /Shopping history stays private/);
+  assert.deepEqual([...panel.matchAll(/<li [^>]*><span[^>]*>(\d)<\/span> (\w+)<\/li>/g)]
+    .map(match => match.slice(1)), [["1", "Accepted"], ["2", "Invited"], ["3", "Assigned"], ["4", "Revoked"], ["5", "Unassigned"]]);
+  assert.doesNotMatch(panel, /<(?:button|a |form|input)|@|stripe|savings|payment/i);
+});
+
+test("owners get time-specific guidance, including when all five places were assigned", () => {
+  const future = renderOffers({ phase: "scheduled", slots: ["scheduled", ...Array(4).fill("empty")] });
+  assert.match(future, /1 of 5 assigned.*4 unassigned/);
+  assert.match(future, /Invitations can be issued once the term starts/);
+  const ended = renderOffers({ phase: "ended", slots: Array(5).fill("expired") });
+  assert.match(ended, /5 of 5 assigned.*0 unassigned/);
+  assert.match(ended, /The term has ended/);
+  assert.doesNotMatch(ended, /Invitations can be issued/);
+});
+
+test("the panel is absent without permission and unavailable data never looks like five empty places", () => {
+  assert.doesNotMatch(renderOffers(undefined), /Team memberships|Membership places/);
+  for (const summary of [null, { phase: "current", slots: [] },
+    { phase: "current", slots: ["private@example.invalid", ...Array(4).fill("empty")] },
+    { phase: "unknown", slots: Array(5).fill("empty") }]) {
+    const html = renderOffers(summary);
+    assert.match(html, /Team memberships are unavailable/);
+    assert.match(html, /aria-label="Your offers"/);
+    assert.match(html, />Refresh<\/button>/);
+    assert.doesNotMatch(html, /of 5 assigned|Membership places|private@example.invalid/);
+  }
+});
+
+test("offer edits and server refreshes cannot keep a previous owner's panel after a permission change", async () => {
+  const cells = [];
+  let cursor, finishRecheck;
+  const hooks = { ...React,
+    useState(initial) {
+      const i = cursor++;
+      if (!(i in cells)) cells[i] = initial;
+      return [cells[i], next => { cells[i] = typeof next === "function" ? next(cells[i]) : next; }];
+    },
+    useRef(current) { return cells[cursor++] ??= { current }; },
+    useMemo(fn) { return fn(); }
+  };
+  const Offers = loadUi("app/dashboard/retail/rewards/RewardOffersClient.js", { hooks });
+  const offer = { id: "offer-A", state: "DRAFT", version: 1, draft: offerUi.offerFormToTerms({
+    ...offerUi.emptyOfferForm(new Date("2027-03-21T08:00:00Z")), title: "Test offer",
+    legalTerms: "Show this offer at checkout.", locationIds: ["shop-one"]
+  }) };
+  const staff = { ...staffShops, offers: [offer], capabilities: { manage: true, publish: false } };
+  const owner = { ...staff, teamMemberships: { phase: "current", slots: Array(5).fill("accepted") } };
+  const calls = [];
+  function transport(path, options) {
+    calls.push(options.method || "GET");
+    if (options.method === "PATCH") return Promise.resolve({ ok: true, offer: { ...offer, version: 2 } });
+    if (calls.length === 2) return new Promise(resolve => { finishRecheck = resolve; });
+    return Promise.resolve(calls.length === 3 ? staff : { ok: false, error: "Access ended" });
+  }
+  function render(initialData = owner) {
+    cursor = 0;
+    return Offers({ initialData, transport });
+  }
+  function find(tree, match) {
+    if (!React.isValidElement(tree)) return;
+    if (match(tree)) return tree;
+    for (const child of React.Children.toArray(tree.props.children)) {
+      const result = find(child, match);
+      if (result) return result;
+    }
+  }
+  const button = name => find(render(), el => el.type === "button" && React.Children.toArray(el.props.children).includes(name));
+  const panel = tree => find(tree, el => Object.hasOwn(el.props, "summary")).props.summary;
+  assert.equal(panel(render()), owner.teamMemberships);
+  button("Review / edit").props.onClick();
+  button("Review").props.onClick();
+  await find(render(), el => el.type === "form" && el.props.noValidate).props.onSubmit({ preventDefault() {} });
+  assert.deepEqual(calls, ["PATCH", "GET"]);
+  assert.equal(panel(render()), undefined);
+  await button("Refresh").props.onClick();
+  finishRecheck(owner);
+  await Promise.resolve();
+  assert.equal(panel(render()), undefined, "a late owner response must not restore the panel");
+  const fresh = { ...owner };
+  assert.equal(panel(render(fresh)), fresh.teamMemberships);
+  assert.equal(panel(render(staff)), undefined);
+  await button("Refresh").props.onClick();
+  assert.equal(panel(render()), undefined);
 });
 
 test("merchant guidance distinguishes offer publication from shopper discovery approval", () => {

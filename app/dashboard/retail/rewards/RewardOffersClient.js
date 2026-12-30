@@ -4,6 +4,7 @@ import { useMemo, useRef, useState } from "react";
 import { REWARD_CATEGORIES, validateOfferTerms } from "@/lib/retail-rewards/offer-contracts.mjs";
 import { emptyOfferForm, termsToOfferForm, offerFormToTerms, offerTermsForSave, offerBenefit, offerDateLabel, OFFER_WEEKDAYS, OFFER_DAY_PRESETS, offerWeekdayLabel } from "@/lib/retail-rewards/offer-ui.mjs";
 import styles from "./reward-offers.module.css";
+import TeamMemberships from "./TeamMemberships";
 
 const label = value => value?.charAt(0) + value?.slice(1).toLowerCase().replaceAll("_", " ");
 const categories = Object.fromEntries(REWARD_CATEGORIES.map(row => [row.value, row.label]));
@@ -78,6 +79,10 @@ function TermsPreview({ terms, locations, heading = "Offer preview" }) {
 
 export default function RewardOffersClient({ initialData, apiBase = "/api/retail-rewards/offers", transport = browserTransport, previewOnly = false }) {
   const [data, setData] = useState({ ...EMPTY, ...initialData });
+  // A new server render takes precedence over any older client-side result.
+  const [teamSnapshot, setTeamSnapshot] = useState(null);
+  const teamMemberships = teamSnapshot && teamSnapshot.source === initialData
+    ? teamSnapshot.value : initialData?.teamMemberships;
   const [filters, setFilters] = useState({ search: "", category: "", state: "" });
   const [appliedFilters, setAppliedFilters] = useState({ search: "", category: "", state: "" });
   const [editor, setEditor] = useState(null);
@@ -134,6 +139,8 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
       }
       return result;
     } catch (problem) {
+      // Do not retain an earlier owner's summary when access cannot be confirmed.
+      setTeamSnapshot({ source: initialData, value: undefined });
       if (problem.name === "AbortError") throw new Error(options.method ? "The save could not be confirmed. Reload the saved offers before trying again; the server may have completed it." : "Loading took too long. Try again.");
       throw problem;
     } finally { clearTimeout(timer); }
@@ -145,12 +152,30 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
       const query = new URLSearchParams({ page: String(page) });
       for (const [key, value] of Object.entries(selectedFilters)) if (value.trim()) query.set(key, value.trim());
       const result = await request(`${apiBase}?${query}`);
+      setTeamSnapshot({ source: initialData, value: result.teamMemberships });
       setData({ ...EMPTY, ...result }); setAppliedFilters({ ...selectedFilters });
       setMessage("Saved offers refreshed. Unsaved editor changes have been kept.");
     } catch (problem) { setError(problem.message); }
     finally { inFlight.current = false; setBusy(false); }
   }
+  async function recheckTeam() {
+    // Staff may edit offers. Only the list request confirms owner access.
+    if (teamMemberships === undefined && !teamSnapshot?.pending) return;
+    const pending = { source: initialData, pending: true };
+    setTeamSnapshot(pending);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    let value;
+    try {
+      const result = await transport(apiBase, { signal: controller.signal });
+      if (result?.ok === true && !controller.signal.aborted) value = result.teamMemberships;
+    } catch { /* Leave the panel hidden without changing the saved offer. */ }
+    finally { clearTimeout(timer); }
+    // Another refresh or edit may already have superseded this response.
+    setTeamSnapshot(current => current === pending ? { source: initialData, value } : current);
+  }
   function rememberOffer(offer) {
+    void recheckTeam();
     setData(current => ({ ...current, offers: current.offers.some(row => row.id === offer.id) ? current.offers.map(row => row.id === offer.id ? offer : row) : [offer, ...current.offers] }));
     setEditor(offer); const saved = termsToOfferForm(offer.draft); setForm(saved); setBaseline(JSON.stringify(saved)); setConflict(false);
   }
@@ -185,6 +210,7 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
       <header className={styles.hero}><div><p className={styles.eyebrow}>RUVANAS RETAIL REWARDS · CLIENT ADMIN</p><h1>Give shoppers a reason to return.</h1><p>Create offers for your own shops. Choose the saving, set clear conditions, then review the exact terms before publishing.</p></div>
         {data.capabilities.manage && <button type="button" className={styles.primary} onClick={() => openEditor(null)} disabled={busy}>＋ Create an offer</button>}</header>
       <p className={styles.stageNote}>Manage offers for your own shops. Published revisions need separate approval for shopper discovery. Shoppers use their own accounts; authorised shop staff confirm redemptions under the issued terms and use limits.</p>
+      <TeamMemberships summary={teamMemberships} />
       <div className={styles.workspace}>
         <section className={styles.listPanel} aria-label="Your offers">
           <div className={styles.sectionHead}><div><h2>Your offers</h2><p>Only your organisation’s offers and shops.</p></div><button type="button" className={styles.subtle} onClick={() => load(data.page)} disabled={busy}>Refresh</button></div>
