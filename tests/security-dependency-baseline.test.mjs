@@ -87,3 +87,14 @@ test("sharp override, every locked resolution and installed version retain the s
     if (/(?:^|\/)node_modules\/sharp$/.test(path)) assert.ok(atLeast(entry.version, SHARP_MINIMUM), `${path} must not resolve to vulnerable sharp.`);
   }
 });
+
+test("semver range parsing stays patched across all locked copies (GHSA-rfgr-cjwv-66j6)", async () => {
+  const minimumByMajor = { 5: "5.7.3", 6: "6.3.2", 7: "7.8.6" };
+  for (const [path, entry] of Object.entries(lock.packages)) {
+    if (!/(?:^|\/)node_modules\/semver$/.test(path)) continue;
+    const [major] = stableVersion(entry.version);
+    const minimum = minimumByMajor[major] ?? "7.8.6";
+    assert.ok(atLeast(entry.version, minimum), `${path} resolves to unpatched semver ${entry.version}.`);
+  }
+  assert.equal((await json("node_modules/semver/package.json")).version, lockedPackage("semver").version);
+});
