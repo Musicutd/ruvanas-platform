@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import vm from "node:vm";
+import { buildAccountRecoveryEmail } from "../lib/account-recovery.mjs";
+import { COMPLIMENTARY_START_MS, COMPLIMENTARY_END_MS } from "../lib/retail-rewards/complimentary-term.mjs";
 import * as auth from "../lib/retail-rewards/shopper-auth-contracts.mjs";
 import * as recoveryPolicy from "../lib/retail-rewards/shopper-recovery-policy.mjs";
 import { pilotPreviewEnvironment, pilotWindowFixture } from "./fixtures/rewards-pilot-preview.mjs";
@@ -39,32 +41,48 @@ function load(file, dependencies = {}, globals = {}) {
   return module.exports;
 }
 
-test("only an enabled shopper sign-in offers recovery and both reset pages enforce their server gate", () => {
+test("only an enabled shopper sign-in offers recovery and both reset pages enforce their server gate", t => {
+  let now = COMPLIMENTARY_START_MS;
+  t.mock.method(Date, "now", () => now);
   const Auth = load("ShopperAuthClient.js").default;
   const Recovery = load("ShopperRecoveryClient.js").default;
   const link = 'href="/rewards/forgot-password"';
   for (const props of [{}, { mode: "invitation", recoveryEnabled: true }]) {
     assert.equal(renderToStaticMarkup(React.createElement(Auth, props)).includes(link), false);
   }
-  const active = { ...pilotPreviewEnvironment(), RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true",
+  const ordinary = { RUVANAS_RETAIL_REWARDS_ENABLED: "true", RUVANAS_PUBLIC_URL: "https://rewards.example.invalid",
+    RUVANAS_RETAIL_REWARDS_SHOPPER_ENABLED: "true",
     RUVANAS_RETAIL_REWARDS_SHOPPER_AUTH_ENABLED: "true", RUVANAS_RETAIL_REWARDS_SHOPPER_RECOVERY_ENABLED: "true",
     SESSION_SECRET: "test-".repeat(8), NOTIFICATION_EMAIL_ENDPOINT: "https://mail.example.invalid/endpoint",
     NOTIFICATION_EMAIL_TOKEN: "local-test-".repeat(3), NOTIFICATION_EMAIL_FROM: "rewards@example.invalid" };
-  for (const [env, canSignIn, enabled] of [
+  const active = { ...ordinary, ...pilotPreviewEnvironment() };
+  for (const [env, canSignIn, enabled, instant = COMPLIMENTARY_START_MS] of [
+    [ordinary, true, false, COMPLIMENTARY_START_MS - 1],
+    [ordinary, true, true],
+    [ordinary, true, true, COMPLIMENTARY_END_MS - 1],
+    [ordinary, true, false, COMPLIMENTARY_END_MS],
+    [{ ...ordinary, RUVANAS_RETAIL_REWARDS_SHOPPER_RECOVERY_ENABLED: "false" }, true, false],
+    [{ ...ordinary, RUVANAS_RETAIL_REWARDS_ENABLED: "false" }, false, false],
     [active, true, true],
     [{ ...active, RUVANAS_RETAIL_REWARDS_SHOPPER_RECOVERY_ENABLED: "false" }, true, false],
     [{ ...active, NOTIFICATION_EMAIL_TOKEN: "" }, true, false],
     [{ ...active, ...pilotWindowFixture(Date.now() - 180_000, 60_000) }, false, false],
     [{}, false, false]
   ]) {
+    now = instant;
     const dependencies = {
       "../ShopperAuthClient": Auth, "../ShopperRecoveryClient": Recovery,
       "next/navigation": { notFound() { throw new Error("NOT_FOUND"); } },
       "@/lib/retail-rewards/shopper-recovery-policy.mjs": recoveryPolicy
     };
     const page = path => load(path + "/page.js", dependencies, { process: { env } });
-    if (canSignIn) assert.equal(renderToStaticMarkup(page("sign-in").default()).includes(link), enabled);
-    else assert.throws(page("sign-in").default, /NOT_FOUND/);
+    if (canSignIn) {
+      const login = renderToStaticMarkup(page("sign-in").default());
+      assert.equal(login.includes(link), enabled);
+      assert.match(login, /email address from your shopper invitation/);
+      assert.match(login, /Public registration is closed/);
+      assert.doesNotMatch(login, /pilot|complimentary|stripe|radio plan/i);
+    } else assert.throws(page("sign-in").default, /NOT_FOUND/);
     for (const [path, mode] of [["forgot-password", "request"], ["reset-password", "reset"]]) {
       const current = page(path);
       assert.equal(current.dynamic, "force-dynamic");
@@ -74,14 +92,30 @@ test("only an enabled shopper sign-in offers recovery and both reset pages enfor
       const element = current.default();
       assert.equal(element.props.mode, mode);
       const html = renderToStaticMarkup(element);
-      if (mode === "request") assert.match(html, /does not create an account or extend your membership/);
-      else {
+      assert.doesNotMatch(html, /pilot|complimentary|stripe|radio plan/i);
+      if (mode === "request") {
+        assert.match(html, /email address you used to accept your shopper invitation/);
+        assert.match(html, /href="\/rewards\/accept-invitation"/);
+        assert.match(html, /does not create an account or extend your membership/);
+      } else {
+        assert.doesNotMatch(html, /href="\/rewards\/accept-invitation"/);
         assert.match(html, /signs you out on all devices and cancels outstanding checkout codes/);
         assert.match(html, /Your vouchers and membership stay the same/);
       }
       assert.equal(html.includes("<form"), mode === "request");
     }
   }
+});
+
+test("shopper mail displays the exact term cutoff without exposing membership or shop details", () => {
+  const resetUrl = "https://rewards.example.invalid/rewards/reset-password#token=" + token;
+  const mail = buildAccountRecoveryEmail({ shopper: true, recipientEmail: "member@example.invalid",
+    from: "recovery@example.invalid", tokenId: "synthetic-only", resetUrl, expiresAt: new Date(COMPLIMENTARY_END_MS) });
+  assert.equal(mail.subject, "Reset your Ruvanas shopper password");
+  assert.ok(mail.text.includes(new Date(COMPLIMENTARY_END_MS).toUTCString()));
+  assert.equal(mail.text.split(resetUrl).length, 2);
+  assert.match(mail.text, /works once/);
+  assert.doesNotMatch(mail.subject + mail.text, /pilot|complimentary|stripe|radio plan|synthetic-only|within 30 minutes/i);
 });
 
 function nodes(tree) {

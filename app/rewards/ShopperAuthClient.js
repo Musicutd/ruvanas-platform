@@ -9,7 +9,7 @@ const messages = {
   AUTH_FAILED: "We couldn’t sign you in. Check your shopper email and password, or contact the person who invited you.",
   INVITATION_UNAVAILABLE: "This invitation cannot be used. It may have expired or already been accepted. Contact the person who invited you.",
   RATE_LIMITED: "There have been too many attempts. Please wait before trying again.",
-  FEATURE_DISABLED: "Private shopper sign-in is not available right now.",
+  FEATURE_DISABLED: "Shopper sign-in is unavailable right now.",
   INVALID_REQUEST: "Please check the information you entered and try again."
 };
 const unavailable = "We couldn’t complete this request. Please try again shortly.";
@@ -37,7 +37,7 @@ export default function ShopperAuthClient({ mode = "login", transport = defaultT
     if (inFlight.current || complete) return;
     setError("");
     if (!shopperPasswordSchema.safeParse(password).success) {
-      setError("Use a password with at least 15 characters and no more than 72 UTF-8 bytes. Spaces are allowed; some characters use more than one byte."); return;
+      setError("Use a password with at least 15 characters and no more than 72 UTF-8 bytes. Spaces are allowed. Some characters use more than one byte."); return;
     }
     let body;
     if (invitation) {
@@ -84,7 +84,7 @@ export default function ShopperAuthClient({ mode = "login", transport = defaultT
     {previewOnly && <div className={styles.preview}><strong>LOCAL SHOPPER PREVIEW</strong> · Sample credentials only · Nothing is sent to Ruvanas</div>}
     <header className={styles.header}><div className={styles.headerInner}><a href="/rewards" className={styles.brand}><span>RUVANAS</span><strong>Rewards</strong></a><span className={styles.badge}>Shopper</span></div></header>
     <div className={styles.layout}>
-      <section className={styles.intro}><p className={styles.eyebrow}>YOUR PRIVATE SHOPPER ACCESS</p><h1>{invitation ? "An invitation to discover more." : "Welcome back."}</h1><p>{invitation ? "Accept your invitation to see the next step for your shopper account." : "Sign in to see your shopper account’s available options."}</p><div className={styles.steps}><span>Choose a category</span><b aria-hidden="true">→</b><span>Find a shop</span><b aria-hidden="true">→</b><span>Read the offers</span></div><aside className={styles.notice}><strong>Shopper access is separate</strong><p>Use your shopper credentials here. A business or administrator account does not sign you in to Rewards.</p></aside></section>
+      <section className={styles.intro}><p className={styles.eyebrow}>YOUR SHOPPER ACCOUNT</p><h1>{invitation ? "An invitation to discover more." : "Welcome back."}</h1><p>{invitation ? "Accept your invitation to see the next step for your shopper account." : "Sign in with the email address from your shopper invitation."}</p><div className={styles.steps}><span>Choose a category</span><b aria-hidden="true">→</b><span>Find a shop</span><b aria-hidden="true">→</b><span>Read the offers</span></div><aside className={styles.notice}><strong>Shopper access is separate</strong><p>Use your shopper credentials here. A business or administrator account does not sign you in to Rewards.</p></aside></section>
       <section className={styles.card} aria-labelledby="shopper-auth-heading"><p className={styles.eyebrow}>{invitation ? "BY PRIVATE INVITATION" : "SHOPPER SIGN-IN"}</p><h2 id="shopper-auth-heading">{invitation ? "Accept your invitation" : "Sign in to Rewards"}</h2><p className={styles.cardLead}>{invitation ? "Use the code shared with you. Your invitation already identifies the email address for this shopper account." : "Already accepted your invitation? Enter your shopper email and password."}</p>
         <form onSubmit={submit} noValidate>
           {invitation ? <>
@@ -99,7 +99,7 @@ export default function ShopperAuthClient({ mode = "login", transport = defaultT
         </form>
         {mode === "login" && recoveryEnabled && <p className={styles.switchLink}><a href="/rewards/forgot-password">Forgot your shopper password?</a></p>}
         <p className={styles.switchLink}>{invitation ? <>Already accepted? <a href="/rewards/sign-in">Sign in</a></> : <>Have an invitation code? <a href="/rewards/accept-invitation">Accept your invitation</a></>}</p>
-        <div className={styles.privateNote}><strong>Private access only</strong><p>Public registration is closed. If you need access or help signing in, contact the person who invited you.</p></div>
+        <div className={styles.privateNote}><strong>By invitation only</strong><p>Public registration is closed. If you need access or help signing in, contact the person who invited you.</p></div>
       </section>
     </div>
     <footer className={styles.footer}>Coupon claiming and shop redemption depend on your current access and the offer’s terms. Accepting an invitation does not purchase a membership or verify email ownership.</footer>

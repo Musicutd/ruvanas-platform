@@ -117,7 +117,7 @@ export default function ShopperRecoveryClient({ mode }) {
       <section className={styles.intro}>
         <p className={styles.eyebrow}>SHOPPER ACCOUNT</p>
         <h1>{reset ? "Reset your password." : "Forgot your password?"}</h1>
-        <p>Use your shopper email for Rewards. Shop owners and cashiers have a separate sign-in.</p>
+        <p>{reset ? "Choose a new password for your Rewards shopper account." : "Enter the email address you used to accept your shopper invitation."} Shop owners and cashiers have a separate sign-in.</p>
       </section>
       <section className={styles.card} aria-labelledby="recovery-heading">
         <p className={styles.eyebrow}>PASSWORD RECOVERY</p>
@@ -150,7 +150,8 @@ export default function ShopperRecoveryClient({ mode }) {
         {(stage === "invalid" || (!reset && stage === "complete")) &&
           <p className={styles.switchLink}><a href="/rewards/forgot-password">Request another link</a></p>}
         <p className={styles.switchLink}><a href="/rewards/sign-in">Back to shopper sign-in</a></p>
-        <div className={styles.privateNote}><strong>Private access only</strong>
+        <div className={styles.privateNote}><strong>{reset ? "After you reset your password" : "First time signing in?"}</strong>
+          {!reset && <p>If you have a new invitation code, <a href="/rewards/accept-invitation">accept your invitation</a> to set your first password.</p>}
           <p>{reset ? "Resetting your password signs you out on all devices and cancels outstanding checkout codes. Your vouchers and membership stay the same." : "Resetting your password does not create an account or extend your membership."}</p>
         </div>
       </section>
