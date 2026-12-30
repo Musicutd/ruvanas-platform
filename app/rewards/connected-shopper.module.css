@@ -7,3 +7,5 @@
 .savedRow span{font-size:12px;overflow-wrap:anywhere}
 .unavailable :focus-visible,.walletControls button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 .accountActions a[href="/rewards/wallet"]{color:var(--accent);font-weight:650}
+.memberTerm{display:flex;flex-wrap:wrap;gap:4px 8px;align-items:center;color:var(--muted);line-height:1.5}
+.memberTerm strong{color:var(--text);border-radius:20px;padding:4px 10px;background:var(--surface);border:1px solid var(--border)}
