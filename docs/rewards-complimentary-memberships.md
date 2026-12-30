@@ -6,7 +6,7 @@ The shared term starts at midnight on 21 March 2027 and ends at midnight on 21 M
 
 ## Super Admin workflow
 
-1. Open **Free Rewards shops** in administration. For an active participating shop, choose **Manage 5 complimentary memberships**. If the shop is outside the 100 most recent entries, copy its workspace ID from **Organisations** and use **Find complimentary memberships by workspace ID**. Check the shop name and ID before confirming.
+1. Open **Free Rewards shops** in administration. Search by workspace name, shop name, town or exact workspace ID. You can narrow the results by participation status. Check the shop name and workspace ID, then choose **Manage 5 complimentary memberships** for the active shop.
 2. Select **Assign** on an empty place. Enter a new shopper email, check the address and confirm. Existing shopper, invitation, reservation and business identities cannot be adopted. An assigned place is permanent, even after revocation.
 3. Before launch the place shows **Scheduled**. Assignment reserves the email and term. It creates no session, password, email, payment or usable invitation.
 4. During the term, when ordinary Rewards shopper sign-in is available, choose **Issue code**. Deliver the single-use invitation privately to the verified recipient. It is valid for up to 30 minutes or the remaining term, whichever is shorter. Reissuing replaces the previous code. The list never displays it again. If another administrator has already issued or replaced a code, refresh and check with them before replacing it.
@@ -22,6 +22,14 @@ The shopper dashboard shows **Complimentary** and the last day of the term next 
 For example, two discounts of €6 and €6.50 give a net benefit of €12.50. Reversing the €6 redemption leaves €6.50. Each currency stays separate. If an active receipt lacks a monetary value, the page still shows the recorded savings and zero fee, but withholds the net benefit for that currency.
 
 The savings reader checks the shopper session and active grant before and after reading the receipts. If the term ends during a request, the server withholds the entire statement. A dedicated membership must have no billing links and all receipts must fall within the membership period and on or after assignment. If that fee evidence is missing or inconsistent while access is valid, the page keeps the verified coupon savings and treats fees as unknown. No new billing or membership records are written.
+
+## Finding a participating shop
+
+The Super Admin directory covers all prepared workspaces, newest first, with 20 results per page. Select **Search** to apply the text and participation filter together. **Clear** returns to the first unfiltered page. **Refresh** reloads the applied search. A new search or page change cancels any unconfirmed participation review. Saving a new shop returns to the latest entries.
+
+Each workspace appears once. Location matches use active and paused business locations and exclude corrections facilities. The list shows up to two matching location labels. Search leaves shopper names, email addresses and invitation codes out of the results. **Find complimentary memberships by workspace ID** still opens the guarded membership page directly.
+
+The count measures places assigned, including expired and revoked grants. A shop showing **5 of 5 assigned** has no replacement place, even if a member leaves. Use its membership page to review individual invitations.
 
 ## Operational scope
 

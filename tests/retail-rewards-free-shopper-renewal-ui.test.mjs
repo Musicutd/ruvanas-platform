@@ -235,6 +235,7 @@ function setupComponent(filename, mocks = {}, fetch = () => { throw Error("Unexp
     filename, babelrc: false, configFile: false, envName: "test", presets: [require.resolve("next/babel")]
   }).code, module = { exports: {} };
   vm.runInNewContext(compiled, { module, exports: module.exports, process: { env: {} }, fetch,
+    FormData: class { constructor(form) { this.form = form; } get(name) { return this.form[name]; } },
     require(name) {
       if (Object.hasOwn(mocks, name)) return mocks[name];
       if (name === "react" || name.startsWith("react/jsx-")) return require(name);
@@ -257,28 +258,35 @@ function merchantList(...merchants) {
   return renderToStaticMarkup(React.createElement(FreeMerchantSetup, { initialData: { ok: true, merchants } }));
 }
 
-test("a confirmed shop change survives a failed list refresh and requires a fresh review", async () => {
-  const cells = [], requests = [];
+function mountMerchantDirectory(initialData, fetch) {
+  const cells = [];
   let cursor, tree;
   const hooks = { ...React,
     useState(initial) { const key = cursor++; if (!(key in cells)) cells[key] = initial;
       return [cells[key], value => { cells[key] = value; }]; },
     useRef(initial) { const key = cursor++; return cells[key] ??= { current: initial }; }
   };
+  const component = setupComponent("app/admin/retail-rewards/merchants/FreeMerchantSetup.js", { react: hooks }, fetch);
+  const render = () => { cursor = 0; tree = component({ initialData }); };
+  const controls = () => nodes(tree).flatMap(n => typeof n.type === "function" ? nodes(n.type(n.props)) : [n]);
+  const button = name => controls().find(n => n.type === "button" && text(n) === name);
+  return { render, controls, button, output: () => text(tree) };
+}
+
+test("a confirmed shop change survives a failed list refresh and requires a fresh review", async () => {
+  const requests = [];
   const shop = merchant("org-one", { status: "PENDING" }), active = { ...shop, status: "ACTIVE", version: 2 };
-  const component = setupComponent("app/admin/retail-rewards/merchants/FreeMerchantSetup.js", { react: hooks }, async (_, options) => {
+  const { render, button, controls, output } = mountMerchantDirectory({ ok: true, merchants: [shop] }, async (_, options) => {
     requests.push(options.method ?? "GET");
     if (options.method === "POST") return Response.json({ ok: true, merchant: active });
     if (requests.length === 2) throw Error("synthetic refresh error");
     return Response.json({ ok: true, merchants: [active] });
   });
-  const render = () => { cursor = 0; tree = component({ initialData: { ok: true, merchants: [shop] } }); };
-  const button = name => nodes(tree).find(n => n.type === "button" && text(n) === name);
   render(); button("Review activation").props.onClick(); render();
-  nodes(tree).find(n => n.props.checked === false).props.onChange({ target: { checked: true } });
+  controls().find(n => n.props.checked === false).props.onChange({ target: { checked: true } });
   render(); await button("Confirm active").props.onClick(); render();
-  assert.match(text(tree), /org-one: active/);
-  assert.match(text(tree), /Refresh the list/);
+  assert.match(output(), /org-one: active/);
+  assert.match(output(), /Refresh the list/);
   assert.equal(button("Review activation"), undefined);
   await button("Refresh").props.onClick(); render();
   button("Review suspension").props.onClick(); render();
@@ -288,6 +296,121 @@ test("a confirmed shop change survives a failed list refresh and requires a fres
   await pending; render();
   assert.equal(button("Confirm suspended"), undefined);
   assert.deepEqual(requests, ["POST", "GET", "GET", "GET"]);
+});
+
+test("directory search, pagination, refresh and clear keep results and review actions scoped to the visible shops", async () => {
+  const api = "/api/admin/retail-rewards/merchants", requests = [];
+  const first = merchant("shop-first"), last = merchant("shop-last");
+  const response = (merchants, page = 1, total = 21) => ({ ok: true, merchants, pageSize: 20, page, total });
+  const { render, controls, button, output } = mountMerchantDirectory(response([first]), async (url, opts) => {
+    requests.push(url);
+    assert.equal(opts.cache, "no-store");
+    assert.equal(opts.method, undefined);
+    if (url.includes("missing")) return Response.json(response([], 1, 0));
+    if (url.includes("page=2")) return Response.json(response([last], 2));
+    return Response.json(response([first]));
+  });
+  const enter = (type, value) => {
+    controls().find(n => n.type === type && (type !== "input" || n.props.type === "search")).props.onChange({ target: { value } });
+    render();
+  };
+  const search = () => controls().find(n => n.props.role === "search").props.onSubmit({ preventDefault() {} });
+  render();
+  assert.equal(button("Previous").props.disabled, true);
+  button("Review suspension").props.onClick(); render();
+  assert.ok(button("Confirm suspended"));
+  enter("input", "  Ħamrun & Co  "); enter("select", "ACTIVE");
+  assert.equal(button("Confirm suspended"), undefined);
+  assert.equal(button("Review suspension").props.disabled, true);
+  assert.equal(button("Next").props.disabled, true);
+  assert.equal(requests.length, 0);
+  await Promise.all([search(), search()]); render();
+  const filtered = api + "?q=%C4%A6amrun%20%26%20Co&status=ACTIVE";
+  assert.deepEqual(requests, [filtered]);
+  assert.match(output(), /matching “Ħamrun & Co”/);
+  button("Review suspension").props.onClick(); render();
+  await button("Next").props.onClick(); render();
+  assert.equal(button("Confirm suspended"), undefined);
+  assert.match(output(), /shop-last/); assert.doesNotMatch(output(), /shop-first/);
+  assert.equal(button("Next").props.disabled, true);
+  await button("Refresh").props.onClick(); render();
+  await button("Previous").props.onClick(); render();
+  assert.deepEqual(requests, [filtered, filtered + "&page=2", filtered + "&page=2", filtered]);
+  enter("input", "missing"); await search(); render();
+  assert.match(output(), /No shops match/); assert.equal(button("Next"), undefined);
+  await button("Clear").props.onClick(); render();
+  assert.equal(requests.at(-1), api); assert.match(output(), /shop-first/);
+  assert.equal(controls().find(n => n.type === "select").props.value, "");
+});
+
+test("Refresh retries the failed search and page without exposing stale shops or losing access guidance", async () => {
+  const api = "/api/admin/retail-rewards/merchants?q=Valletta", requests = [];
+  const first = { ok: true, merchants: [merchant("first")], page: 1, total: 21, pageSize: 20 };
+  const { render, controls, button, output } = mountMerchantDirectory(first, async url => {
+    requests.push(url);
+    if (requests.length === 1) return Response.json({ ok: false }, { status: 429 });
+    if (requests.length === 2) return Response.json(first);
+    if (requests.length === 3) throw Error("private diagnostic");
+    if (requests.length === 4) return Response.json({ ...first, merchants: [merchant("last-shop")], page: 2 });
+    return Response.json({ ok: false }, { status: 401 });
+  });
+  render();
+  controls().find(n => n.props.type === "search").props.onChange({ target: { value: "Valletta" } });
+  render(); await controls().find(n => n.props.role === "search").props.onSubmit({ preventDefault() {} });
+  render(); assert.match(output(), /wait/i); assert.equal(button("Review suspension"), undefined);
+  await button("Refresh").props.onClick(); render();
+  await button("Next").props.onClick(); render();
+  assert.doesNotMatch(output(), /private diagnostic/);
+  assert.equal(button("Review suspension"), undefined);
+  await button("Refresh").props.onClick(); render();
+  assert.match(output(), /last-shop/);
+  await button("Refresh").props.onClick(); render();
+  assert.match(output(), /sign in/i); assert.doesNotMatch(output(), /last-shop/);
+  assert.deepEqual(requests, [api, api, api + "&page=2", api + "&page=2", api + "&page=2"]);
+});
+
+test("a rejected Super Admin request clears the previous shop and checked confirmation", async () => {
+  const first = { ok: true, merchants: [merchant("restricted-shop")], page: 1, total: 1, pageSize: 20 };
+  const { render, controls, button, output } = mountMerchantDirectory(first,
+    async () => Response.json({ ok: false, error: "Only a Super Admin can do that." }, { status: 403 }));
+  render(); button("Review suspension").props.onClick(); render();
+  controls().find(n => n.props.checked === false).props.onChange({ target: { checked: true } });
+  render(); await button("Confirm suspended").props.onClick(); render();
+  assert.match(output(), /Super Admin/); assert.doesNotMatch(output(), /restricted-shop/);
+  assert.equal(button("Confirm suspended"), undefined);
+});
+
+test("a saved pending shop stays discoverable after a failed automatic refresh from an active-only view", async () => {
+  const api = "/api/admin/retail-rewards/merchants", requests = [];
+  const pending = merchant("new-shop", { status: "PENDING" });
+  const start = { ok: true, merchants: [merchant("old-shop")], pageSize: 20, page: 1, total: 1 };
+  const { render, controls, button, output } = mountMerchantDirectory(start, async (url, opts) => {
+    requests.push([opts.method ?? "GET", url]);
+    if (opts.method === "POST") return Response.json({ ok: true, merchant: pending });
+    if (requests.length === 3) throw Error("synthetic outage");
+    return Response.json(url === api ? { ...start, merchants: [pending] } : start);
+  });
+  render();
+  controls().find(n => n.type === "select").props.onChange({ target: { value: "ACTIVE" } });
+  render(); await controls().find(n => n.props.role === "search").props.onSubmit({ preventDefault() {} });
+  render();
+  const prepare = controls().find(n => n.type === "form" && text(n).includes("Prepare existing shop"));
+  await prepare.props.onSubmit({ preventDefault() {}, currentTarget: { organisationId: "new-shop", locationId: "place", confirm: "on" } });
+  render(); assert.match(output(), /Saved new-shop: pending/);
+  await button("Refresh").props.onClick(); render();
+  assert.deepEqual(requests, [["GET", api + "?status=ACTIVE"], ["POST", api], ["GET", api], ["GET", api]]);
+  assert.match(output(), /new-shop/);
+  assert.equal(controls().find(n => n.type === "select").props.value, "");
+});
+
+test("shop list labels assigned places, location and review-only access without implying a revoked place is available", () => {
+  const html = merchantList(merchant("shop-five", { status: "CLOSED", complimentaryAssigned: 5,
+    locations: [{ name: "Main <Store>", city: "Ħamrun" }], onboarding: { manageComplimentary: true } }));
+  assert.match(html, /5 of 5 assigned/);
+  assert.equal(html.match(/data-filled="true"/g).length, 5);
+  assert.match(html, /Review complimentary memberships/);
+  assert.match(html, /Main &lt;Store&gt; · Ħamrun/);
+  assert.doesNotMatch(html, /Manage 5 complimentary memberships|Review activation|100 prepared shops/);
 });
 
 test("active independent shops pin cashier, Stripe sandbox and manual shopper links to their own workspace", () => {

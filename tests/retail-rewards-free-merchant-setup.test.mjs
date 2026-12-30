@@ -47,7 +47,15 @@ function harness(options = {}) {
       update: async args => { record("program", "update", args); const row = state.programs.find(row => row.id === args.where.id); Object.assign(row, args.data); return structuredClone(row); } },
       rewardMerchantParticipation: {
         findUnique: async args => state.participations.find(row => row.organisationId === args.where.organisationId) ?? null,
-        findMany: async args => { record("participation", "findMany", args); return state.participations.slice(0, args.take).map(row => ({ ...row, organisation: { ...state.organisations.find(org => org.id === row.organisationId), rewardProgram: state.programs.find(program => program.organisationId === row.organisationId) } })); },
+        count: async args => { record("participation", "count", args); return state.participations.length; },
+        findMany: async args => {
+          record("participation", "findMany", args);
+          return state.participations.slice(args.skip, args.skip + args.take).map(row => ({ ...row,
+            _count: { complimentaryMemberships: options.assigned ?? 0 },
+            organisation: { ...state.organisations.find(org => org.id === row.organisationId),
+              locations: state.locations.filter(place => place.organisationId === row.organisationId),
+              rewardProgram: state.programs.find(program => program.organisationId === row.organisationId) } }));
+        },
         create: create("participation", "participations", "participation"),
         updateMany: async args => {
           record("participation", "updateMany", args); options.onWrite?.("participation-update", h);
@@ -81,6 +89,13 @@ function harness(options = {}) {
     };
   }
   const db = { ...client(false), $transaction: async (work, config) => {
+    if (config.isolationLevel === "RepeatableRead") {
+      const start = calls.length;
+      const result = await work(client(true));
+      assert.deepEqual(calls.slice(start).map(c => c.operation), ["count", "findMany"]);
+      options.afterPage?.(h);
+      return result;
+    }
     assert.deepEqual(config, { isolationLevel: "Serializable" }); const saved = structuredClone(state);
     try { return await work(client(true)); } catch (error) { state = saved; throw error; }
   } };
@@ -188,9 +203,44 @@ test("activation requires an eligible owner, active shop and capacity; expired o
 test("private preparation listing returns bounded public fields without passwords", async () => {
   const h = harness(); await h.service.run(input()); const result = await h.service.list();
   assert.equal(result.ok, true); assert.equal(result.merchants.length, 1); assert.ok(!JSON.stringify(result).includes(HASH));
-  assert.deepEqual(h.calls.find(call => call.model === "participation" && call.operation === "findMany").args.take, 100);
+  assert.equal(h.calls.find(call => call.model === "participation" && call.operation === "findMany").args.take, 20);
   h.session.user.role = "OWNER"; assert.equal((await h.service.list()).code, "FORBIDDEN");
   assert.equal(freeMerchantSetupSchema.safeParse({ operation: "transition", organisationId: "org-1", expectedVersion: 1, status: "ACTIVE", confirm: true }).success, true);
+});
+
+test("directory pages use the same filter as totals, clamp after changes and expose only location labels and counts", async () => {
+  const h = harness({ assigned: 5 }); await h.service.run(input()); h.calls.length = 0;
+  const page = await h.service.list({ q: "  50%_off\\branch  ", status: "PENDING", page: 12 });
+  assert.equal(page.ok, true);
+  assert.deepEqual([page.page, page.total, page.pageSize], [1, 1, 20]);
+  assert.deepEqual(page.merchants[0].locations, [{ name: "Valletta shop", city: "Valletta" }]);
+  assert.equal(page.merchants[0].complimentaryAssigned, 5);
+  const [count, rows] = h.calls.filter(c => c.model === "participation").map(c => c.args);
+  assert.deepEqual(count.where, rows.where);
+  assert.equal(rows.where.status, "PENDING");
+  assert.equal(rows.where.OR[1].organisation.name.contains, "50\\%\\_off\\\\branch");
+  const location = rows.select.organisation.select.locations;
+  assert.deepEqual(location.where, rows.where.OR[2].organisation.locations.some);
+  assert.deepEqual(location.where.correctionsFacility, { is: null });
+  assert.deepEqual(location.where.status.in, ["ACTIVE", "PAUSED"]);
+  assert.deepEqual(location.select, { name: true, city: true });
+  assert.deepEqual(rows.select._count, { select: { complimentaryMemberships: true } });
+  assert.deepEqual(rows.orderBy, [{ createdAt: "desc" }, { id: "asc" }]);
+  assert.equal(rows.skip, 0);
+  noWrites(h);
+});
+
+test("a revoked administrator, bad seat count or invalid directory request cannot return a shop", async () => {
+  for (const options of [{ afterPage: h => { h.session.revokedAt = NOW; } }, { assigned: 6 }]) {
+    const h = harness(options); await h.service.run(input());
+    const result = await h.service.list();
+    assert.equal(result.ok, false); assert.ok(!result.merchants);
+  }
+  const h = harness();
+  for (const query of [{ organisationId: "test" }, { status: "SUSPEND" }, { page: "1" }, { q: "\n" }]) {
+    assert.equal((await h.service.list(query)).code, "INVALID_REQUEST");
+  }
+  assert.ok(!h.calls.some(c => c.model === "participation"));
 });
 
 const consent = patch => ({ operation: "setDiscoveryConsent", organisationId: "org-1", expectedVersion: 2,

@@ -24,7 +24,7 @@ function fixture() {
   const counts = new Map(), writes = [];
   let userId;
   const service = {
-    list: () => ({ ok: true, merchants: [], policy: contracts.FREE_MERCHANT_SETUP_LIMITS }),
+    list: () => ({ ok: true, merchants: [], page: 1, total: 0, pageSize: 20, policy: contracts.FREE_MERCHANT_SETUP_LIMITS }),
     run(input) {
       writes.push(input.operation);
       return { ok: true, ownerId: null, locationId: null, merchant: {
