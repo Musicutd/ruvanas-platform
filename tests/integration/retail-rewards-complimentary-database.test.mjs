@@ -5,6 +5,9 @@ import { resolve } from "node:path";
 import { PrismaClient } from "@prisma/client";
 import { createFreeMerchantSetupService } from "../../lib/retail-rewards/free-merchant-setup-service.mjs";
 import { createComplimentaryService } from "../../lib/retail-rewards/complimentary-service.mjs";
+import { createRewardsContextLoader } from "../../lib/retail-rewards/context-loader.mjs";
+import { createRewardOfferService } from "../../lib/retail-rewards/offer-service.mjs";
+import { loadTeamMemberships } from "../../lib/retail-rewards/team-memberships.mjs";
 import { createShopperAuthService } from "../../lib/retail-rewards/shopper-auth-service.mjs";
 import { requireRewardShopperSavingsAccess } from "../../lib/retail-rewards/shopper-access.mjs";
 import { createShopperSavingsService } from "../../lib/retail-rewards/shopper-savings-service.mjs";
@@ -72,6 +75,9 @@ test("Complimentary launch memberships on a fresh PostgreSQL 16 database", {
   }
   const shop = await create(1), other = await create(2);
   const { organisationId } = shop;
+  const team = async (business = shop) => (await loadTeamMemberships(db, {
+    organisationId: business.organisationId, participationId: business.id
+  }))(clock());
   const assign = (slot, address = email(slot), org = organisationId) => service.change({
     operation: "assign", slot, email: address, organisationId: org, confirm: true });
   const change = (operation, entry, org = organisationId) => ({
@@ -80,6 +86,7 @@ test("Complimentary launch memberships on a fresh PostgreSQL 16 database", {
   const view = async () => ok(await service.snapshot({ organisationId }));
   await t.test("two approved shops, no subscriptions, canonical emails and a contested fifth slot", async () => {
     const initial = await view();
+    assert.deepEqual(await team(), { phase: "scheduled", slots: Array(5).fill("empty") });
     assert.equal(initial.slots.length, 5);
     assert.ok(initial.canAssign && !initial.canInvite);
     assert.equal((await assign(1, "OWNER1@example.invalid")).code, "EMAIL_EXISTS");
@@ -115,6 +122,8 @@ test("Complimentary launch memberships on a fresh PostgreSQL 16 database", {
     assert.equal(otherResult.slots.filter(g => g.status === "empty").length, 4);
     assert.equal((await service.change(change("revoke", first, other.organisationId))).code, "CONFLICT");
     assert.equal((await service.change(change("revoke", second))).slots[1].status, "revoked");
+    assert.deepEqual(await team(), { phase: "scheduled", slots: ["scheduled", "revoked", "scheduled", "scheduled", "scheduled"] });
+    assert.deepEqual(await team(other), { phase: "scheduled", slots: ["scheduled", "empty", "empty", "empty", "empty"] });
     assert.equal((await assign(2, email(12))).code, "CONFLICT");
     ok(await setup.run({ operation: "transition", organisationId: other.organisationId, expectedVersion: 2, status: "SUSPENDED", confirm: true }));
     assert.equal((await assign(2, email(12), other.organisationId)).code, "NOT_ENTITLED");
@@ -205,6 +214,7 @@ test("Complimentary launch memberships on a fresh PostgreSQL 16 database", {
     ms = START - 1;
     assert.equal((await launch.change(change("invite", first))).code, "FEATURE_DISABLED");
     ms = START;
+    assert.deepEqual(await team(), { phase: "current", slots: ["assigned", "revoked", "assigned", "assigned", "assigned"] });
     assert.equal((await service.change(change("invite", first))).code, "FEATURE_DISABLED");
     assert.equal((await launch.change(change("invite", second))).code, "CONFLICT");
     const initial = ok(await launch.change(change("invite", first)));
@@ -234,6 +244,17 @@ test("Complimentary launch memberships on a fresh PostgreSQL 16 database", {
     ok(await auth.login({ email: email(1), password }));
     const audit = JSON.stringify(await db.auditLog.findMany({ where: { entityType: "RewardComplimentaryMembership" } }));
     assert.ok(!audit.includes(fresh.token) && !audit.includes(email(1)));
+  });
+  await t.test("the free shop owner's offers include only its five team statuses without member details", async () => {
+    const { userId } = await db.organisationMember.findFirstOrThrow({ where: { organisationId, role: "OWNER" } });
+    // Stub only authentication. Membership, participation and all five places come from PostgreSQL.
+    const owner = { id: randomUUID(), userId, activeOrganisationId: organisationId, authMethod: "PASSWORD",
+      expiresAt: new Date(END), revokedAt: null };
+    const loadContext = createRewardsContextLoader({ db, env: simulation, clock, authenticate: async () => owner });
+    const offers = createRewardOfferService({ db, env: simulation, clock, loadContext });
+    const result = ok(await offers.list({}));
+    assert.deepEqual(result.teamMemberships, { phase: "current", slots: ["accepted", "revoked", "assigned", "assigned", "assigned"] });
+    assert.doesNotMatch(JSON.stringify(result), /@example\.invalid|"(?:email|emailCanonical|shopperId|tokenHash|grantId|membershipId)"/i);
   });
   await t.test("My savings verifies the accepted free membership on a new account without creating billing history", async () => {
     const { rawSessionToken } = ok(await auth.login({ email: email(1), password }));
@@ -298,7 +319,9 @@ test("Complimentary launch memberships on a fresh PostgreSQL 16 database", {
   await t.test("unused codes expire, revocation cancels invitations and signed-in sessions", async () => {
     const third = entries[2], fourth = entries[3];
     const pending = ok(await launch.change(change("invite", third))).invitation;
+    assert.equal((await team()).slots[2], "invited");
     ms += 30 * 60_000;
+    assert.equal((await team()).slots[2], "assigned");
     assert.equal((await auth.acceptInvite({ token: pending.token, password })).ok, false);
     const again = ok(await launch.change(change("invite", (await view()).slots[2]))).invitation;
     ok(await service.change(change("revoke", third)));
@@ -317,6 +340,7 @@ test("Complimentary launch memberships on a fresh PostgreSQL 16 database", {
     assert.equal(ok(await auth.login({ email: email(1), password })).expiresAt.getTime(), END);
     assert.equal(Date.parse(ok(await launch.change(change("invite", entries[4]))).invitation.expiresAt), END);
     ms = END;
+    assert.deepEqual(await team(), { phase: "ended", slots: ["expired", "revoked", "revoked", "revoked", "expired"] });
     assert.equal((await auth.login({ email: email(1), password })).ok, false);
     assert.equal((await launch.change(change("invite", entries[4]))).ok, false);
     const expired = await view();

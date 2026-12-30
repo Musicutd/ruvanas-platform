@@ -134,7 +134,7 @@ function fixture({ role = "OWNER", env = { RUVANAS_RETAIL_REWARDS_ENABLED: "true
   } };
   const service = createRewardOfferService({ db, env, clock: () => clock,
     loadContext: async tx => { calls.push(["context", tx !== db]); onContext?.(tx !== db); return context; } });
-  return { service, data, context, calls, txOptions, env,
+  return { service, db, data, context, calls, txOptions, env,
     setClock: value => { clock = value; }, setBeforeTransaction: value => { beforeTransaction = value; },
     setOnContext: value => { onContext = value; }, failAudit: () => { failAudit = true; },
     async create(patch = {}) { const result = await service.create({ terms: terms(patch) }); assert.equal(result.ok, true, JSON.stringify(result)); return result.offer; }
@@ -188,6 +188,99 @@ test("free merchant can create, edit and publish its own offers without any radi
   const sql = f.calls.filter(row => row[1] === "raw").map(row => row[2]);
   assert.ok(sql.some(value => value.includes('"RewardMerchantParticipation"')));
   assert.equal(sql.some(value => /"Subscription"|"BillingContract"|"Plan"/.test(value)), false);
+});
+
+function teamFixture({ role = "OWNER", legacy = false } = {}) {
+  const f = fixture({ role });
+  if (!legacy) {
+    f.data.participations = [freeMerchantParticipation(f.data.grants[0])];
+    f.data.grants = [];
+    f.context.membership.organisation.subscription = null;
+  }
+  f.teamReads = [];
+  f.db.rewardComplimentaryMembership = { async findMany(query) {
+    f.teamReads.push(query);
+    f.duringTeamRead?.();
+    return [];
+  } };
+  return f;
+}
+
+test("the free shop owner sees five places scoped to their participation without recipient details", async () => {
+  const f = teamFixture();
+  const result = await f.service.list({});
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.teamMemberships, { phase: "scheduled", slots: Array(5).fill("empty") });
+  assert.equal(f.teamReads.length, 1);
+  const [{ where, select }] = f.teamReads;
+  assert.deepEqual(where, { organisationId: "org-one", participationId: "free-org-one" });
+  assert.doesNotMatch(JSON.stringify(select), /email|token|password|billing|redemption|savings/i);
+});
+
+test("staff, legacy subscribers and denied sessions never query or receive team memberships", async () => {
+  for (const options of [{ role: "MANAGER" }, { role: "CONTENT_EDITOR" }, { role: "VIEWER" }, { legacy: true }]) {
+    const f = teamFixture(options);
+    const result = await f.service.list();
+    assert.equal(result.ok, true, JSON.stringify(options));
+    assert.equal(Object.hasOwn(result, "teamMemberships"), false);
+    assert.equal(f.teamReads.length, 0);
+  }
+  for (const change of [f => { f.context.session.revokedAt = NOW; },
+    f => { f.data.participations[0].status = "SUSPENDED"; }, f => { f.env.RUVANAS_RETAIL_REWARDS_ENABLED = "false"; }]) {
+    const f = teamFixture();
+    change(f);
+    const result = await f.service.list();
+    assert.equal(result.ok, false);
+    assert.equal(Object.hasOwn(result, "teamMemberships"), false);
+    assert.equal(f.teamReads.length, 0);
+  }
+});
+
+test("team membership reads recheck the owner, session, workspace and participation before returning", async () => {
+  for (const change of [
+    f => { f.context.membership.role = f.context.memberships[0].role = "MANAGER"; },
+    f => { f.context.session.id = "new-session"; },
+    f => { f.context.session.revokedAt = NOW; },
+    f => { f.data.participations[0].version += 1; },
+    f => { f.data.participations[0].status = "SUSPENDED"; },
+    f => {
+      f.context.session.activeOrganisationId = f.context.membership.organisation.id = "other-org";
+      f.context.membership.organisationId = f.context.memberships[0].organisationId = "other-org";
+      f.data.participations[0].organisationId = f.data.programs[0].organisationId = "other-org";
+    }
+  ]) {
+    const f = teamFixture();
+    f.duringTeamRead = () => change(f);
+    const result = await f.service.list();
+    assert.equal(f.teamReads.length, 1);
+    assert.equal(Object.hasOwn(result, "teamMemberships"), false, String(change));
+  }
+});
+
+test("the owner sees invitation expiry even when the clock advances during the final access check", async () => {
+  const f = teamFixture();
+  const expiry = new Date("2027-03-21T12:00:00Z");
+  f.context.session.expiresAt = new Date("2027-03-22T00:00:00Z");
+  f.setClock(new Date(expiry.getTime() - 1));
+  f.db.rewardComplimentaryMembership.findMany = async ({ where }) => {
+    f.setOnContext(() => f.setClock(expiry));
+    return [{ ...where, slot: 1, revokedAt: null, shopper: {
+      invitation: { acceptedAt: null, revokedAt: null, expiresAt: expiry }
+    } }];
+  };
+  const result = await f.service.list();
+  assert.deepEqual(result.teamMemberships, { phase: "current", slots: ["assigned", ...Array(4).fill("empty")] });
+});
+
+test("an unavailable membership lookup keeps offers usable without implying five free places", async () => {
+  const f = teamFixture();
+  const offer = await f.create();
+  f.duringTeamRead = () => { throw new Error("private diagnostic"); };
+  const result = await f.service.list();
+  assert.equal(result.ok, true);
+  assert.equal(result.offers[0].id, offer.id);
+  assert.equal(result.teamMemberships, null);
+  assert.doesNotMatch(JSON.stringify(result), /private diagnostic/);
 });
 
 test("inactive free participation cannot fall back to active legacy radio access", async () => {
