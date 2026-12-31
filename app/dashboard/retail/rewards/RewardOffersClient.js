@@ -5,6 +5,7 @@ import { REWARD_CATEGORIES, validateOfferTerms } from "@/lib/retail-rewards/offe
 import { emptyOfferForm, termsToOfferForm, offerFormToTerms, offerTermsForSave, offerBenefit, offerDateLabel, OFFER_WEEKDAYS, OFFER_DAY_PRESETS, offerWeekdayLabel } from "@/lib/retail-rewards/offer-ui.mjs";
 import styles from "./reward-offers.module.css";
 import TeamMemberships from "./TeamMemberships";
+import OfferCardPreview from "./OfferCardPreview";
 
 const label = value => value?.charAt(0) + value?.slice(1).toLowerCase().replaceAll("_", " ");
 const categories = Object.fromEntries(REWARD_CATEGORIES.map(row => [row.value, row.label]));
@@ -13,6 +14,7 @@ const sameTerms = (left, right) => {
   return a.ok && b.ok && JSON.stringify({ ...a.terms, locationIds: [...a.terms.locationIds].sort() }) === JSON.stringify({ ...b.terms, locationIds: [...b.terms.locationIds].sort() });
 };
 const EMPTY = { offers: [], locations: [], capabilities: { manage: false, publish: false }, limits: {}, page: 1, hasMore: false };
+const EMPTY_FILTERS = { search: "", category: "", state: "" };
 const TRANSITIONS = {
   PUBLISH: { title: "Publish these offer terms?", verb: "Publish offer", note: "This saves the exact terms as a published revision. Shopper discovery requires separate approval for this revision. Claiming and checkout also depend on current access, offer dates, eligible days and use limits." },
   PAUSE: { title: "Pause this offer?", verb: "Pause offer", note: "The offer stops accepting new claims. Already-issued coupons follow the pause policy in their issued terms. Its saved terms and history are kept." },
@@ -57,6 +59,7 @@ function TermsPreview({ terms, locations, heading = "Offer preview" }) {
   const money = amount => new Intl.NumberFormat("en-GB", { style: "currency", currency: terms.currency }).format(amount / 100);
   return <section className={styles.coupon} aria-label={heading}>
     <p className={styles.eyebrow}>{heading} · {categories[terms.category]}</p>
+    <OfferCardPreview terms={terms} locations={locations} category={categories[terms.category]} heading={heading} />
     <strong className={styles.benefit}>{offerBenefit(terms)}</strong><h3>{terms.title}</h3>
     {terms.description && <p>{terms.description}</p>}
     <dl className={styles.termsGrid}>
@@ -83,8 +86,8 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
   const [teamSnapshot, setTeamSnapshot] = useState(null);
   const teamMemberships = teamSnapshot && teamSnapshot.source === initialData
     ? teamSnapshot.value : initialData?.teamMemberships;
-  const [filters, setFilters] = useState({ search: "", category: "", state: "" });
-  const [appliedFilters, setAppliedFilters] = useState({ search: "", category: "", state: "" });
+  const [filters, setFilters] = useState(EMPTY_FILTERS);
+  const [appliedFilters, setAppliedFilters] = useState(EMPTY_FILTERS);
   const [editor, setEditor] = useState(null);
   const [form, setForm] = useState(null);
   const [baseline, setBaseline] = useState("");
@@ -128,17 +131,25 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
     if (hasChanges) { setReplaceTarget("CLOSE"); return; }
     setEditor(null); setForm(null); setConfirm(null);
   }
+  function clearReview() {
+    setConfirm(null); setConfirmed(false); setReplaceTarget(undefined);
+  }
   async function request(path, options = {}) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15_000);
     try {
       const result = await transport(path, { ...options, signal: controller.signal });
       if (!result || result.ok !== true) {
+        if ([401, 403].includes(result?.status) || ["UNAUTHENTICATED", "FORBIDDEN", "NOT_ENTITLED", "FEATURE_DISABLED"].includes(result?.code)) {
+          setData(EMPTY); setEditor(null); setForm(null); setBaseline("");
+          setFilters(EMPTY_FILTERS); setAppliedFilters(EMPTY_FILTERS);
+        }
         if (result?.code === "CONFLICT") setConflict(true);
         throw new Error(result?.error || "The request could not be completed.");
       }
       return result;
     } catch (problem) {
+      clearReview();
       // Do not retain an earlier owner's summary when access cannot be confirmed.
       setTeamSnapshot({ source: initialData, value: undefined });
       if (problem.name === "AbortError") throw new Error(options.method ? "The save could not be confirmed. Reload the saved offers before trying again; the server may have completed it." : "Loading took too long. Try again.");
@@ -147,6 +158,7 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
   }
   async function load(page = 1, selectedFilters = appliedFilters) {
     if (inFlight.current) return;
+    clearReview();
     inFlight.current = true; setBusy(true); setError(""); setMessage("");
     try {
       const query = new URLSearchParams({ page: String(page) });
@@ -154,7 +166,9 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
       const result = await request(`${apiBase}?${query}`);
       setTeamSnapshot({ source: initialData, value: result.teamMemberships });
       setData({ ...EMPTY, ...result }); setAppliedFilters({ ...selectedFilters });
-      setMessage("Saved offers refreshed. Unsaved editor changes have been kept.");
+      const current = editor?.id && result.offers.find(row => row.id === editor.id);
+      if (current && current.version !== editor.version) setConflict(true);
+      else setMessage("Saved offers refreshed. Unsaved editor changes have been kept.");
     } catch (problem) { setError(problem.message); }
     finally { inFlight.current = false; setBusy(false); }
   }
@@ -193,7 +207,7 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
     finally { inFlight.current = false; setBusy(false); }
   }
   async function transition() {
-    if (!confirm || !confirmed || !editor?.id || inFlight.current || hasChanges || conflict) return;
+    if (!data.capabilities.publish || !confirm || !confirmed || !editor?.id || inFlight.current || hasChanges || conflict) return;
     inFlight.current = true; setBusy(true); setError(""); setMessage("");
     try {
       const result = await request(`${apiBase}/${encodeURIComponent(editor.id)}/${confirm.toLowerCase()}`, { method: "POST", body: { expectedVersion: editor.version } });
@@ -261,19 +275,26 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
                 <label>Offer terms<textarea rows={4} maxLength={5000} value={form.legalTerms} onChange={e => update("legalTerms", e.target.value)} placeholder="State what is included and how the offer can be used." /></label>
                 <details className={styles.moreRules}><summary>Exclusions, combining offers & pauses</summary><label>Exclusions (optional)<textarea rows={2} maxLength={2000} value={form.exclusions} onChange={e => update("exclusions", e.target.value)} /></label><label className={styles.check}><input type="checkbox" checked={form.combinable} onChange={e => update("combinable", e.target.checked)} />Can be combined with other offers</label><label>What happens to issued claims if you pause?<select value={form.pausedClaimsPolicy} onChange={e => update("pausedClaimsPolicy", e.target.value)}><option value="HONOUR_ISSUED">Honour their published terms</option><option value="BLOCK_WHILE_PAUSED">Block them while the offer is paused</option></select></label><p className={styles.small}>These conditions are included in each issued coupon and checked at checkout. Getting a coupon does not reserve a use.</p></details>
               </>}
-              {step === 3 && (preview?.ok ? <TermsPreview terms={preview.terms} locations={data.locations} heading="Draft terms" /> : <p className={styles.warning}>Please complete the earlier steps. {preview?.error}</p>)}
             </fieldset>
+            {step === 3 && (preview?.ok ? <TermsPreview terms={preview.terms} locations={data.locations} heading="Draft terms" /> : <p className={styles.warning}>Please complete the earlier steps. {preview?.error}</p>)}
             <div className={styles.formActions}>{step > 1 && <button type="button" className={styles.secondary} onClick={() => setStep(step - 1)}>← Back</button>}{step < 3 ? <button key="next-step" type="button" className={styles.primary} onClick={event => { event.preventDefault(); setStep(step + 1); }}>Next: {step === 1 ? "shops & rules" : "review"} →</button> : data.capabilities.manage && editor.state !== "CANCELLED" && <button key="save-draft" type="submit" className={styles.primary} disabled={busy || conflict || !preview?.ok || (Boolean(editor.id) && !hasChanges)}>{busy ? "Saving…" : "Save draft"}</button>}</div>
           </form>
-          {editor.publishedTerms && <details className={styles.published}><summary>Published revision {editor.publishedRevision} · saved separately from this draft</summary><TermsPreview terms={editor.publishedTerms} locations={data.locations} heading="Published terms" /></details>}
+          {editor.publishedTerms && <details key={editor.id} className={styles.published}><summary>Published revision {editor.publishedRevision} · saved separately from this draft</summary><TermsPreview key={editor.publishedRevision} terms={editor.publishedTerms} locations={data.locations} heading="Published terms" /></details>}
           {conflict && <div className={styles.warning} role="alert"><strong>This offer changed in another session.</strong><p>Your edits are kept here. Refresh saved offers, then open the latest version before applying your changes again.</p><button type="button" className={styles.secondary} onClick={() => load(data.page)} disabled={busy}>Refresh saved offers</button></div>}
           {editor.id && editor.state !== "CANCELLED" && data.capabilities.publish && <section className={styles.publishActions}><h3>Publication</h3><p>Saving a draft does not replace its published terms. Review the saved draft before publishing.</p>{hasChanges && <p className={styles.warning}>Save your changes first.</p>}
             <div className={styles.actionRow}><button type="button" className={styles.primary} disabled={busy || hasChanges || conflict || !preview?.ok} onClick={() => askTransition("PUBLISH")}>Review & publish</button>
               {editor.state === "PUBLISHED" && <button type="button" className={styles.secondary} disabled={busy || hasChanges || conflict} onClick={() => askTransition("PAUSE")}>Pause</button>}
-              {editor.state === "PAUSED" && <button type="button" className={styles.secondary} disabled={busy || hasChanges || conflict} onClick={() => askTransition("RESUME")}>Resume published offer</button>}
+              {editor.state === "PAUSED" && <button type="button" className={styles.secondary} disabled={busy || hasChanges || conflict || !editor.publishedTerms} onClick={() => askTransition("RESUME")}>Resume published offer</button>}
               <button type="button" className={styles.danger} disabled={busy || hasChanges || conflict} onClick={() => askTransition("CANCEL")}>Cancel offer</button></div>
           </section>}
-          {confirm && <section className={styles.confirmation} role="region" aria-label="Confirm offer change"><h3>{TRANSITIONS[confirm].title}</h3><p>{TRANSITIONS[confirm].note}</p><p><strong>{editor.draft.title}</strong> · version {editor.version}</p><label className={styles.check}><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} disabled={busy} />I have reviewed this change and the saved offer terms.</label><div className={styles.actionRow}><button type="button" className={confirm === "CANCEL" ? styles.danger : styles.primary} disabled={busy || !confirmed || hasChanges || conflict} onClick={transition}>{busy ? "Confirming…" : TRANSITIONS[confirm].verb}</button><button type="button" className={styles.secondary} onClick={() => setConfirm(null)} disabled={busy}>Keep as it is</button></div></section>}
+          {confirm && data.capabilities.publish && !conflict && <section className={styles.confirmation} role="region" aria-label="Confirm offer change">
+            <h3>{TRANSITIONS[confirm].title}</h3><p>{TRANSITIONS[confirm].note}</p>
+            {confirm === "PUBLISH" ? <TermsPreview key="publish" terms={editor.draft} locations={data.locations} heading={`Saved draft · version ${editor.version}`} />
+              : confirm === "RESUME" ? <TermsPreview key="resume" terms={editor.publishedTerms} locations={data.locations} heading={`Published revision ${editor.publishedRevision}`} />
+              : <p><strong>{confirm === "PAUSE" ? editor.publishedTerms?.title || editor.draft.title : editor.draft.title}</strong> · version {editor.version}</p>}
+            <label className={styles.check}><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} disabled={busy} />I have reviewed this change and the saved offer terms.</label>
+            <div className={styles.actionRow}><button type="button" className={confirm === "CANCEL" ? styles.danger : styles.primary} disabled={busy || !confirmed || hasChanges || conflict} onClick={transition}>{busy ? "Confirming…" : TRANSITIONS[confirm].verb}</button><button type="button" className={styles.secondary} disabled={busy} onClick={() => setConfirm(null)}>Keep as it is</button></div>
+          </section>}
         </section>}
       </div>
       {replaceTarget !== undefined && <section className={styles.discard} role="alert"><strong>You have unsaved changes.</strong><p>Keep editing, or discard those changes before continuing.</p><div className={styles.actionRow}><button type="button" className={styles.secondary} onClick={() => setReplaceTarget(undefined)}>Keep editing</button><button type="button" className={styles.danger} onClick={() => { if (replaceTarget === "CLOSE") { setEditor(null); setForm(null); setReplaceTarget(undefined); } else applyEditor(replaceTarget); }}>Discard unsaved changes</button></div></section>}

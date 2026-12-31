@@ -27,7 +27,10 @@ function component(name, mocks, react = React) {
   });
   return module.exports;
 }
-const cardModule = component("VividVoucherCard", { "@/lib/retail-rewards/vivid-voucher-ui.mjs": voucherUi });
+const cardModule = component("VividVoucherCard", {
+  "@/lib/retail-rewards/vivid-voucher-ui.mjs": voucherUi,
+  "./VoucherArtwork": component("VoucherArtwork", {})
+});
 const Card = cardModule.default;
 const dashboardMocks = {
   "./VividVoucherCard": cardModule,

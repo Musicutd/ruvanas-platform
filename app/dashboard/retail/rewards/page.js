@@ -72,6 +72,7 @@ export default async function RetailRewardsPage() {
       {checkoutLink}
       {canCorrect && <a href="/dashboard/retail/rewards/corrections">Correct a redemption</a>}
     </nav>}
-    <RewardOffersClient initialData={JSON.parse(JSON.stringify(result))} />
+    {/* A new authenticated page load must not reuse a previous session's editor or confirmation. */}
+    <RewardOffersClient key={crypto.randomUUID()} initialData={JSON.parse(JSON.stringify(result))} />
   </>;
 }
