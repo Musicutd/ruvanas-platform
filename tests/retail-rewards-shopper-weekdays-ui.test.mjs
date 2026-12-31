@@ -76,6 +76,7 @@ function load(path, react = React, clock = () => sunday, globals = {}) {
     }, ...globals,
     require(name) {
       if (name === "./useVoucherClock") return load("rewards/useVoucherClock", react, clock, globals);
+      if (name === "./VoucherArtwork") return load("rewards/VoucherArtwork", react, clock, globals);
       if (Object.hasOwn(mocks, name)) return mocks[name];
       if (name.endsWith(".module.css")) return {};
       if (name.startsWith("react/jsx-")) return require(name);
