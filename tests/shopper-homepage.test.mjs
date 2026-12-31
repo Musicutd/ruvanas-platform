@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { renderShopperHomepage, SHOPPER_HOMEPAGE_PUBLIC_IMAGES } from "../lib/shopper-homepage.mjs";
+import { initialiseShopperHomepage, renderShopperHomepage, SHOPPER_HOMEPAGE_PUBLIC_IMAGES } from "../lib/shopper-homepage.mjs";
 
 test("homepage documents and CSP script bytes are identical across LF and CRLF source checkouts", async () => {
   const source = (await readFile(new URL("../lib/shopper-homepage.mjs", import.meta.url), "utf8")).replace(/\r\n?/g, "\n");
@@ -13,8 +13,7 @@ test("homepage documents and CSP script bytes are identical across LF and CRLF s
   // literals. This verifies the fixture actually exercises the CSP hash risk.
   assert.doesNotMatch(lf.initialiseShopperHomepage.toString(), /\r/);
   assert.match(crlf.initialiseShopperHomepage.toString(), /\r\n/);
-  const images = Object.fromEntries(["hero", "fashion", "dining", "home"].map(name =>
-    [name, "data:image/webp;base64,UklGRg=="]));
+  const images = { bag: "data:image/webp;base64,UklGRg==" };
   const renderedLF = lf.renderShopperHomepage({ images });
   const renderedCRLF = crlf.renderShopperHomepage({ images });
   for (const part of ["html", "body", "css", "script"]) {
@@ -43,9 +42,44 @@ test("the live homepage uses the shared static renderer without a database, sess
   ]);
   assert.match(page, /renderShopperHomepage\(\{ images: SHOPPER_HOMEPAGE_PUBLIC_IMAGES \}\)/);
   assert.match(page, /<ShopperHomepage body=\{body\} css=\{css\}/);
-  assert.match(client, /initialiseShopperHomepage\(rootRef\.current\)/);
+  assert.ok(client.includes('const teaser = rootRef.current?.querySelector("[data-shopper-home]")'));
+  assert.match(client, /initialiseShopperHomepage\(teaser\)/);
   assert.match(document, /renderShopperHomepage/);
   assert.doesNotMatch(page + client + document, /prisma|getSession|cookies\(|registrationProducts|fetch\(|\/api\/|process\.env/);
+});
+
+test("direct links, same-page navigation and cleanup keep only the requested teaser dialog open", () => {
+  const view = Object.assign(new EventTarget(), { location: { hash: "#sign-in" } });
+  const dialog = () => ({
+    open: false,
+    showModal() { assert.equal(this.open, false); this.open = true; },
+    close() { this.open = false; }
+  });
+  const signIn = dialog(), peek = dialog(), radio = { open: false };
+  const elements = { "#for-businesses details": radio, "#sign-in": signIn, "#how-it-works": peek };
+  const flags = new Set();
+  const root = Object.assign(new EventTarget(), {
+    ownerDocument: { defaultView: view },
+    querySelector: key => elements[key],
+    setAttribute: name => flags.add(name),
+    removeAttribute: name => flags.delete(name)
+  });
+  const navigate = hash => {
+    view.location.hash = hash;
+    view.dispatchEvent(new Event("hashchange"));
+  };
+  const cleanup = initialiseShopperHomepage(root);
+  assert.ok(flags.has("data-enhanced") && signIn.open);
+  navigate("#how-it-works");
+  assert.ok(!signIn.open && peek.open);
+  navigate("#for-businesses");
+  assert.ok(radio.open && !peek.open && !signIn.open);
+  navigate("#sign-in");
+  assert.ok(signIn.open);
+  cleanup();
+  assert.ok(!flags.has("data-enhanced") && !signIn.open);
+  navigate("#how-it-works");
+  assert.equal(peek.open, false);
 });
 
 test("shopper preview navigation stays within document anchors and the existing business destinations", () => {
@@ -59,18 +93,17 @@ test("shopper preview navigation stays within document anchors and the existing 
   assert.doesNotMatch(body, /href="[^"#]*(?:register|claim|redeem)|\/api\/|<form\b/i);
 });
 
-test("homepage photography accepts only reviewed WebP data or fixed public copies and cannot inject remote media or markup", () => {
-  for (const key of ["hero", "fashion", "dining", "home"]) {
-    for (const src of ["https://tracker.invalid/pixel.webp", "/unreviewed.webp", "data:image/svg+xml;base64,PHN2Zz4=", "data:text/html;base64,PHNjcmlwdD4=", 'data:image/webp;base64,eA==" onerror="alert(1)']) {
-      assert.throws(() => renderShopperHomepage({ images: { [key]: src } }), /embedded reviewed WebP/);
-    }
+test("teaser art accepts only reviewed WebP data or its fixed public copy and cannot inject remote media or markup", () => {
+  for (const src of ["https://tracker.invalid/pixel.webp", "/unreviewed.webp", "data:image/svg+xml;base64,PHN2Zz4=", "data:text/html;base64,PHNjcmlwdD4=", 'data:image/webp;base64,eA==" onerror="alert(1)']) {
+    assert.throws(() => renderShopperHomepage({ images: { bag: src } }), /embedded reviewed WebP/);
   }
   assert.doesNotMatch(renderShopperHomepage().html, /<img\b/, "missing assets never fall back to an external source");
-  const { body } = renderShopperHomepage({ images: { hero: "data:image/webp;base64,UklGRg==" } });
+  const { body } = renderShopperHomepage({ images: { bag: "data:image/webp;base64,UklGRg==" } });
   assert.match(body, /src="data:image\/webp;base64,UklGRg=="/);
 });
 
-test("the React page uses byte-identical fixed public photographs without serializing embedded image payloads", async () => {
+test("the React page uses the byte-identical teaser art without serializing embedded image payloads", async () => {
+  assert.deepEqual(Object.keys(SHOPPER_HOMEPAGE_PUBLIC_IMAGES), ["bag"]);
   const { body } = renderShopperHomepage({ images: SHOPPER_HOMEPAGE_PUBLIC_IMAGES });
   assert.doesNotMatch(body, /data:image/);
   assert.ok(Buffer.byteLength(body) < 40_000, "image bytes must not be copied into Next's serialized component properties");
@@ -83,22 +116,31 @@ test("the React page uses byte-identical fixed public photographs without serial
     assert.deepEqual(copy, original, `${key} keeps the reviewed image bytes`);
     assert.ok(body.includes(`src="${src}"`));
     for (const unsafe of [`${src}?tracking=1`, `${src}#fragment`, `https://ruvanas.com${src}`,
-      `/images/shopper-homepage/${key === "hero" ? "home" : "hero"}.webp`]) {
+      "/images/shopper-homepage/hero.webp"]) {
       assert.throws(() => renderShopperHomepage({ images: { [key]: unsafe } }), /embedded reviewed WebP/);
     }
   }
 });
 
-test("sample vouchers explain reuse and keep every claim control disabled", () => {
+test("the teaser leads with Ruvanas Rewards and keeps Retail Radio secondary", () => {
   const { body } = renderShopperHomepage();
-  const dialogs = [...body.matchAll(/<dialog\b[\s\S]*?<\/dialog>/g)].map(match => match[0]);
-  assert.equal(dialogs.length, 3);
-  for (const dialog of dialogs) {
-    assert.match(dialog, /fictional shop and voucher cannot be claimed or redeemed/);
-    assert.match(dialog, /<button\b[^>]*\bdisabled[^>]*>Claiming is not open yet<\/button>/);
-    assert.doesNotMatch(dialog, /href=|<form\b/);
+  const headings = [...body.matchAll(/<h1\b[^>]*>([\s\S]*?)<\/h1>/gi)];
+  assert.equal(headings.length, 1);
+  const headline = headings[0][1].replace(/<[^>]+>/g, " ").replace(/&#(?:33|x21);/gi, "!")
+    .replace(/\s+/g, " ").replace(/ ([,!])/g, "$1").trim();
+  assert.equal(headline, "Shop, Save, Repeat!");
+  assert.match(body, /Ruvanas/);
+  assert.match(body, /\bMalta\b/);
+  assert.match(body, /<p class="rt-line">The Future of rewards is almost here\.<\/p>/);
+  assert.ok(body.indexOf("The Future of rewards is almost here.") < body.indexOf('id="for-businesses"'));
+  assert.match(body, /<summary>About Retail Radio<\/summary>/);
+});
+
+test("the teaser provides no example offers, signup or redemption controls", () => {
+  const { body } = renderShopperHomepage();
+  assert.doesNotMatch(body, /FORMA\b|TABLE &amp; CO\.|CASA LOCAL|\d+% OFF|\bfictional shop\b|\bexample wallet\b/i);
+  assert.doesNotMatch(body, /<(?:form|input|select|textarea)\b|href="[^"]*(?:checkout|register|sign-?up|redeem|claim)/i);
+  for (const [, label] of body.matchAll(/<(?:a|button)\b[^>]*>([\s\S]*?)<\/(?:a|button)>/gi)) {
+    assert.doesNotMatch(label.replace(/<[^>]+>/g, " "), /\b(?:redeem|claim|register|sign up|checkout)\b/i);
   }
-  assert.match(body, /Reusable · Up to 10 uses/);
-  assert.match(body, /Example: 10 of 10 uses remaining/);
-  assert.match(body, /An example wallet, not a voucher in your account/);
 });

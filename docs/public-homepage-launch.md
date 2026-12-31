@@ -1,20 +1,20 @@
 # Public homepage preview
 
-The homepage leads with shopper voucher discovery and keeps business information
-in its own `#for-businesses` section. This is a marketing preview, currently kept local pending release approval. All
-businesses, vouchers and offers shown in the discovery experience are fictional
-samples, not live inventory. Search, category and location filters operate only
-on those samples in the browser.
+The Ruvanas teaser leads with “Shop, Save, Repeat!” and “The Future of rewards
+is almost here.” The short Rewards introduction opens from “Take a peek”.
+“Malta & beyond” leaves room for international expansion. The page lists
+no offers, shops, prices, release dates or additional launch territories.
+Retail Radio has a smaller, expandable introduction for businesses.
 
 ## Shared rendering
 
-- `lib/shopper-homepage.mjs` owns the authored markup, styles, fictional sample
-  data and browser interactions. `renderShopperHomepage()` returns the full HTML
+- `lib/shopper-homepage.mjs` owns the markup, metadata, styles and browser
+  interactions. `renderShopperHomepage()` returns the full HTML
   document and its `body`, `css` and `script` parts. The revision is
-  `SHOPPER_FIRST_PREVIEW_V1`.
+  `REWARDS_TEASER_V2`.
 - `lib/shopper-homepage-document.mjs` reads the local homepage image assets and
   embeds their data into the rendered document. It does not query a database.
-- `app/page.js` loads the shared document and passes its body and styles to
+- `app/page.js` uses the fixed public image path and passes the body and styles to
   `app/components/ShopperHomepage.js`. The client component attaches
   `initialiseShopperHomepage()` to its own root and runs the returned cleanup
   function when the component unmounts. It does not inject a script element.
@@ -32,9 +32,9 @@ local interactions. The frozen route's explicit document allowlist and security
 headers remain owned by the public-site policy and response modules.
 
 The homepage CSP permits only the SHA-256-pinned inline interaction script and
-embedded WebP images. `connect-src` and `form-action` stay `none`. The business
-guide retains its no-script policy. The search region is not an HTML form, so
-even without JavaScript it cannot submit search text or location choices.
+one embedded WebP image. `connect-src` and `form-action` stay `none`. The business
+guide retains its no-script policy. Without JavaScript, the two dialogs use
+fragment navigation and the radio description opens via native details.
 
 For a read-only local preview, run `node scripts/preview-shopper-homepage.mjs`
 from the repository root and open `http://127.0.0.1:8791`. This loopback server
@@ -46,9 +46,9 @@ the preview after regenerating the homepage so its manifest is reloaded.
 
 Rewards and public shopper registration remain disabled. The homepage makes no
 API queries or mutations and creates no accounts, claims, wallets or checkouts.
-Discovery controls and voucher examples do not grant access to any Rewards route.
-Business information uses `#for-businesses`; the existing Retail audio guide is
-linked at `/how-it-works/#retail`, and business sign-in uses `/login`.
+The Rewards introduction uses `#how-it-works`. The business teaser uses
+`#for-businesses` without linking to the full audio guide or playing audio.
+Business sign-in uses `#sign-in` and the existing `/login` route.
 
 The public homepage changes do not alter product permissions, subscription
 entitlements, administrator tools, subscriber workspaces, streaming services or
@@ -73,9 +73,4 @@ a separate business audio document.
 The shared renderer source is pinned to LF, and its embedded initializer is
 normalized to LF before hashing. The homepage therefore generates the same bytes
 on Windows and Linux. Both the frozen document and React entry request noindex,
-nofollow and noarchive while offers remain fictional previews.
-
-
-## 7 December 2026 release alignment
-
-The homepage is a public pre-launch introduction, with illustrative shops and unredeemable example vouchers. It explains planned monthly/yearly shopper memberships and free Rewards merchant participation. Prices and public enrolment are not yet announced. Retail Radio is optional and separate; its short explanation now stays on the homepage. The previously documented guide link is no longer a homepage destination. All other pillar structures remain preserved. Rewards, registration, billing activation and encoder controls are unchanged.
+nofollow and noarchive throughout the teaser phase.
