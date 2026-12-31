@@ -7,8 +7,9 @@ export default function ShopperHomepage({ body, css }) {
   const rootRef = useRef(null);
 
   useEffect(() => {
-    if (!rootRef.current) return undefined;
-    return initialiseShopperHomepage(rootRef.current);
+    // The fallback :target styles and the JS enhancement flag share this root.
+    const teaser = rootRef.current?.querySelector("[data-shopper-home]");
+    return initialiseShopperHomepage(teaser);
   }, [body]);
 
   // Both strings come from the authored homepage renderer, never request data.

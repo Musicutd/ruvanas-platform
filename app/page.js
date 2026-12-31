@@ -1,13 +1,17 @@
 import ShopperHomepage from "./components/ShopperHomepage";
-import { renderShopperHomepage, SHOPPER_HOMEPAGE_PUBLIC_IMAGES } from "@/lib/shopper-homepage.mjs";
+import {
+  renderShopperHomepage,
+  SHOPPER_HOMEPAGE_DESCRIPTION,
+  SHOPPER_HOMEPAGE_PUBLIC_IMAGES,
+  SHOPPER_HOMEPAGE_TITLE
+} from "@/lib/shopper-homepage.mjs";
 
 export const dynamic = "force-dynamic";
 
 export const metadata = {
   robots: { index: false, follow: false, noarchive: true },
-  title: "Ruvanas | Discover local vouchers",
-  description:
-    "Discover local voucher previews and explore how Ruvanas brings shoppers and local businesses together.",
+  title: { absolute: SHOPPER_HOMEPAGE_TITLE },
+  description: SHOPPER_HOMEPAGE_DESCRIPTION,
 };
 
 export default function HomePage() {

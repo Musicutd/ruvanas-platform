@@ -1,11 +1,23 @@
-# Shopper homepage photography
+# Shopper homepage artwork
+
+## Teaser
+
+`bag.webp` is the only artwork loaded by the current homepage. It was generated
+with ImageGen as a transparent 3D violet shopping bag, white percent symbol,
+lime heart tag, vouchers and chrome sparkles. The 1254 × 1254 source PNG
+(`exec-b8ec6f42-7b5c-40c4-b6f6-c030dc9ba879.png`) was converted to WebP
+at quality 90 and alpha quality 96. The public image is a byte-identical copy.
+The frozen document embeds this image. The record and waveform are CSS and
+inline SVG, with no audio dependency.
+
+## Earlier shopper homepage photography
 
 Created 2026-11-18 with the built-in image_gen tool (photorealistic-natural). These are AI-generated illustrative scenes, not photographs of actual partner businesses.
 
 The four files in `public/images/shopper-homepage/` are byte-identical copies for
 the standard Next.js page. This avoids embedding the photographs twice in HTML
-and React's serialized component properties. The frozen private-preview document
-continues embedding these original files; its CSP permits only data images.
+and React's serialized component properties. These earlier photographs remain
+available for future designs and are not requested by the teaser.
 
 Original PNGs remain in the tool's generated_images directory. WebP files were produced only by resizing and format conversion; no compositing, retouching, or edits. Hero is 1672 × 941; category assets are 959 × 540. WebP quality 86.
 

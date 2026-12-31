@@ -49,24 +49,24 @@ test("reviewed shopper homepage preserves full pillar source, guide provenance a
     assert.equal(hash(bytes), document.sha256);
     assert.doesNotMatch(html, /\r/, "manifest checks exact LF-normalized bytes");
     if (document.file === "index.html") {
-      assert.equal(document.reviewedRevision, "REWARDS_PRELAUNCH_V1");
+      assert.equal(document.reviewedRevision, "REWARDS_TEASER_V2");
       assert.equal(document.reviewedRevision, SHOPPER_HOMEPAGE_REVISION);
       const retained = await readFile(resolve("assets/public-homepage-source/index.html"));
       assert.equal(hash(retained), document.retainedHomepageSourceSha256LF);
       assert.equal(document.retainedHomepageSourceSha256LF, "a13287d77e4a9c8cc00dc230279256cf3dc891ea33720420f312fb1a83901c05");
       assert.equal((await readShopperHomepage()).html, html);
       const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(match => match[1]);
-      assert.equal(scripts.length, 1, "only the reviewed inline sample filters execute");
+      assert.equal(scripts.length, 1, "only the reviewed inline teaser controls execute");
       assert.equal((html.match(/<script\b/gi) || []).length, 1);
       assert.equal(createHash("sha256").update(scripts[0]).digest("base64"), document.scriptSha256);
       assert.doesNotMatch(scripts[0], /fetch\s*\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|serviceWorker|localStorage|sessionStorage|document\.cookie|navigator\.geolocation|https?:\/\/|\/api\//i);
       const images = [...html.matchAll(/<img\b[^>]*\bsrc="([^"]+)"[^>]*>/gi)];
-      assert.ok(images.length >= 3, "sample offers use bundled lifestyle images");
+      assert.equal(images.length, 1, "the only image is the bundled teaser artwork");
       for (const [, src] of images) assert.match(src, /^data:image\/webp;base64,[A-Za-z0-9+/]+=*$/);
       assert.equal((html.match(/\bsrc=/gi) || []).length, images.length, "no other source requests are present");
       assert.doesNotMatch(html, /<form\b|<(?:link|iframe|audio|video)\b|\bsrcset=|\son[a-z]+\s*=|url\(/i);
-      assert.match(html, /fictional/i);
-      assert.match(html, /(?:claiming|claims?|redemption)[^<.]{0,80}(?:unavailable|disabled|not (?:available|live))|(?:cannot|can(?:&apos;|&#39;|')t) (?:be )?claim/i);
+      assert.match(html, /The Future of rewards is almost here\./);
+      assert.doesNotMatch(html, /<(?:input|select|textarea)\b|href="[^"]*(?:claim|redeem|checkout|register|sign-?up)|\d+% OFF/i);
       assert.doesNotMatch(html, /class="maskedPrice"/);
     } else {
       assert.equal(document.reviewedRevision, "RETAIL_FOCUSED_AUDIO_ONLY_V1");
