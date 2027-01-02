@@ -8,6 +8,7 @@ import * as pilotPreviewPolicy from "../lib/retail-rewards/pilot-preview-policy.
 import * as featurePolicy from "../lib/retail-rewards/feature-policy.mjs";
 import * as offerContracts from "../lib/retail-rewards/offer-contracts.mjs";
 import * as offerUi from "../lib/retail-rewards/offer-ui.mjs";
+import * as offerComparison from "../lib/retail-rewards/offer-comparison.mjs";
 import * as shopperAuthContracts from "../lib/retail-rewards/shopper-auth-contracts.mjs";
 import * as rewardContracts from "../lib/retail-rewards/contracts.mjs";
 import * as pilotLoginUi from "../lib/retail-rewards/pilot-login-ui.mjs";
@@ -60,6 +61,7 @@ function loadUi(file, { env = pilotPreviewEnvironment(), checkout = false, loadS
     "@/app/rewards/vivid-voucher-card.module.css": styles,
     "./vivid-voucher-card.module.css": styles,
     "./offer-card-preview.module.css": styles,
+    "./offer-changes.module.css": styles,
     "@/lib/retail-rewards/reversal-ui.mjs": reversalUi,
     "./checkout.module.css": styles,
     "./qr-test.module.css": styles,
@@ -71,6 +73,7 @@ function loadUi(file, { env = pilotPreviewEnvironment(), checkout = false, loadS
     "@/lib/retail-rewards/offer-server": { loadRewardOfferService: async () => ({ list: loadOffers ?? (async () => ({ ok: false, error: "Offer management is not available for this account." })) }) },
     "@/lib/retail-rewards/offer-contracts.mjs": offerContracts,
     "@/lib/retail-rewards/offer-ui.mjs": offerUi,
+    "@/lib/retail-rewards/offer-comparison.mjs": offerComparison,
     "@/lib/retail-rewards/shopper-auth-contracts.mjs": shopperAuthContracts,
     "@/lib/retail-rewards/contracts.mjs": rewardContracts,
     "@/lib/retail-rewards/pilot-login-ui.mjs": pilotLoginUi,
@@ -92,6 +95,7 @@ function loadUi(file, { env = pilotPreviewEnvironment(), checkout = false, loadS
       if (Object.hasOwn(mocks, name)) return mocks[name];
       if (name === "./TeamMemberships") return loadUi("app/dashboard/retail/rewards/TeamMemberships.js");
       if (name === "./OfferCardPreview") return loadUi("app/dashboard/retail/rewards/OfferCardPreview.js");
+      if (name === "./OfferChanges") return loadUi("app/dashboard/retail/rewards/OfferChanges.js");
       if (name === "@/app/rewards/VoucherArtwork") return loadUi("app/rewards/VoucherArtwork.js");
       if (file === cashierRoute + "page.js" && ["./QrTestCheckout", "./CheckoutClient"].includes(name)) {
         return loadUi(cashierRoute + name.slice(2) + ".js", { env, checkout, loadStaff });
@@ -377,7 +381,8 @@ function previewEditor(offers = []) {
   }
   const review = () => renderToStaticMarkup(find(render(), el => el.type === "form" && el.props.noValidate));
   const confirmation = () => renderToStaticMarkup(find(render(), el => el.props["aria-label"] === "Confirm offer change"));
-  return { click, change, review, confirmation, button, requests };
+  const listing = () => renderToStaticMarkup(find(render(), el => el.props["aria-label"] === "Your offers"));
+  return { click, change, review, confirmation, listing, button, requests };
 }
 
 function onlyPreview(html) {
@@ -479,6 +484,218 @@ test("refresh failures clear confirmation and only an access denial clears the p
   }
 });
 
+function publishedOffer() {
+  const terms = offerUi.offerFormToTerms({
+    ...offerUi.emptyOfferForm(new Date("2027-03-21T08:00:00Z")), title: "Lunch menu", percent: "10",
+    category: "RESTAURANTS", legalTerms: "Lunch service only.", locationIds: ["shop-one", "shop-two"]
+  });
+  return { id: "offer-A", state: "PUBLISHED", displayState: "ACTIVE", version: 5, publishedRevision: 2,
+    publishedTerms: terms, draft: { ...terms } };
+}
+
+function changesRegion(html) {
+  const regions = html.match(/<section\b[^>]*aria-label="Changes from published offer"[^>]*>[\s\S]*?<\/section>/g) ?? [];
+  assert.equal(regions.length, 1, "expected one comparison in this step");
+  assert.doesNotMatch(regions[0], /shop-one|shop-two|<input\b|<button\b/);
+  return regions[0];
+}
+
+test("the list separates the published offer from the saved draft and Review tracks unsaved edits", () => {
+  const offer = publishedOffer();
+  offer.draft = { ...offer.draft, title: "Dinner menu", percentBps: 2500 };
+  const { click, change, review, listing, button, requests } = previewEditor([offer]);
+  const list = listing();
+  for (const value of ["Published revision 2", "Lunch menu", "10%", "Unpublished draft changes", "Dinner menu", "25%"]) {
+    assert.ok(list.includes(value), `Expected ${value} on the offer list`);
+  }
+  click("Review / edit");
+  change("Offer name", { value: "Friday special" });
+  change("Discount (%)", { value: "17.5" });
+  click("Review");
+  const changes = changesRegion(review());
+  assert.match(changes, /Lunch menu/);
+  assert.match(changes, /10%/);
+  assert.match(changes, /Friday special/);
+  assert.match(changes, /17\.5%/);
+  assert.doesNotMatch(changes, /Dinner menu|25%|Lunch service only|Assigned shop|Harbour shop/);
+  const saved = listing();
+  assert.match(saved, /Dinner menu/);
+  assert.match(saved, /25%/);
+  assert.doesNotMatch(saved, /Friday special|17\.5%/);
+  assert.equal(button("Review & publish").props.disabled, true);
+
+  click("The offer");
+  change("Discount (%)", { value: "101" });
+  click("Review");
+  assert.doesNotMatch(review(), /Changes from published offer/);
+  assert.equal(button("Save draft").props.disabled, true);
+  assert.deepEqual(requests, []);
+});
+
+test("a first publication or equivalent shop and weekday selections have no changed terms", () => {
+  const offer = publishedOffer();
+  const first = { ...offer, state: "DRAFT", displayState: "DRAFT", publishedRevision: null, publishedTerms: null };
+  const equivalent = { ...offer, draft: { ...offer.draft, locationIds: ["shop-two", "shop-one"], eligibleWeekdays: [1, 2, 3, 4, 5, 6, 7] } };
+  for (const row of [first, offer, equivalent]) {
+    const { click, listing, review, confirmation, requests } = previewEditor([row]);
+    assert.doesNotMatch(listing(), /Unpublished draft changes/);
+    click("Review / edit");
+    click("Review");
+    assert.doesNotMatch(review(), /Changes from published offer/);
+    click("Review & publish");
+    assert.doesNotMatch(confirmation(), /Changes from published offer/);
+    assert.deepEqual(requests, []);
+  }
+});
+
+test("losing shop access clears both versions and their pending comparison", async () => {
+  const offer = publishedOffer();
+  offer.draft.title = "Dinner menu";
+  const owner = { ...staffShops, offers: [offer], capabilities: { manage: true, publish: true } };
+  const { render, button } = offerEditorHarness(owner, async (_path, options) => {
+    assert.equal(options.method, undefined);
+    return { ok: false, status: 403, error: "Access ended" };
+  });
+  button("Review / edit").props.onClick();
+  button("Review").props.onClick();
+  button("Review & publish").props.onClick();
+  changesRegion(renderToStaticMarkup(render()));
+  await button("Refresh").props.onClick();
+  assert.doesNotMatch(renderToStaticMarkup(render()), /Lunch menu|Dinner menu|Changes from published offer|Confirm offer change/);
+});
+
+test("cancellation identifies both the published offer and renamed draft, while pause refers only to the publication", () => {
+  const offer = publishedOffer();
+  offer.draft = { ...offer.draft, title: "Dinner menu", percentBps: 2500 };
+  const { click, confirmation, button, requests } = previewEditor([offer]);
+  click("Review / edit");
+  click("Pause");
+  assert.match(confirmation(), /Published revision 2.*Lunch menu.*10%/s);
+  assert.doesNotMatch(confirmation(), /Dinner menu|25%/);
+  click("Keep as it is");
+  click("Cancel offer");
+  assert.match(confirmation(), /Published revision 2.*Lunch menu.*10%/s);
+  assert.match(confirmation(), /Saved draft.*Dinner menu.*25%/s);
+  assert.match(confirmation(), /entire offer/);
+  assert.match(confirmation(), /disabled=""[^>]*>Cancel offer/);
+  click("Keep as it is");
+  assert.ok(button("Review & publish"));
+  assert.deepEqual(requests, []);
+});
+
+test("an omitted selection hides its terms and actions until an authorised result returns", async () => {
+  const offer = publishedOffer();
+  offer.draft.title = "Dinner menu";
+  const owner = { ...staffShops, offers: [offer], capabilities: { manage: true, publish: true } };
+  let include = false;
+  const { render, button, find } = offerEditorHarness(owner, async (_path, options) => {
+    assert.equal(options.method, undefined);
+    return include ? owner : { ...owner, offers: [], hasMore: true };
+  });
+  button("Review / edit").props.onClick();
+  const name = find(render(), el => el.type === "input" && el.props.value === "Dinner menu");
+  name.props.onChange({ target: { value: "Local edits" } });
+  button("Review").props.onClick();
+  assert.match(changesRegion(renderToStaticMarkup(render())), /Local edits/);
+  await button("Refresh").props.onClick();
+  const missing = renderToStaticMarkup(render());
+  assert.match(missing, /outside the current results/);
+  assert.doesNotMatch(missing, /Local edits|Lunch menu|Dinner menu|Changes from published offer|Confirm offer change/);
+  for (const action of ["Review & publish", "Save draft", "Cancel offer"]) assert.equal(button(action), undefined);
+  include = true;
+  await button("Refresh").props.onClick();
+  assert.match(changesRegion(renderToStaticMarkup(render())), /Local edits/);
+  assert.equal(button("Review & publish").props.disabled, true);
+});
+
+test("refresh cannot reopen a saved comparison after its published revision changes", async () => {
+  const offer = publishedOffer();
+  offer.draft.title = "Dinner menu";
+  const owner = { ...staffShops, offers: [offer], capabilities: { manage: true, publish: true } };
+  const { render, button } = offerEditorHarness(owner, async () => ({
+    ...owner, offers: [{ ...offer, version: 6, publishedRevision: 3, publishedTerms: offer.draft }]
+  }));
+  button("Review / edit").props.onClick();
+  button("Review").props.onClick();
+  button("Review & publish").props.onClick();
+  await button("Refresh").props.onClick();
+  assert.doesNotMatch(renderToStaticMarkup(render()), /Changes from published offer|Confirm offer change|Lunch menu/);
+  assert.equal(button("Review & publish").props.disabled, true);
+  button("Review / edit").props.onClick();
+  button("Review & publish").props.onClick();
+  const html = renderToStaticMarkup(render());
+  assert.match(html, /Saved draft · version 6/);
+  assert.doesNotMatch(html, /Lunch menu|Changes from published offer/);
+});
+
+test("unsupported time zones leave the other offers available and prevent an unsafe date review", () => {
+  for (const field of ["draft", "publishedTerms"]) {
+    const offer = publishedOffer();
+    offer[field].timezone = "Unavailable/Locality";
+    const ui = offerEditorHarness({ ...staffShops, offers: [offer], capabilities: { manage: true, publish: true } });
+    ui.button("Review / edit").props.onClick();
+    const html = renderToStaticMarkup(ui.render());
+    assert.match(html, /cannot display the offer’s time zone/);
+    assert.match(html, /Your offers/);
+    assert.doesNotMatch(html, /Offer editor|Confirm offer change/);
+  }
+});
+
+test("losing access to a single offer clears the cached terms on a scoped 404", async () => {
+  const offer = publishedOffer();
+  offer.draft.title = "Dinner menu";
+  const owner = { ...staffShops, offers: [offer], capabilities: { manage: true, publish: true } };
+  const { render, button, find } = offerEditorHarness(owner, async (_path, options) => {
+    assert.equal(options.method, "POST");
+    return { ok: false, code: "OFFER_UNAVAILABLE", status: 404, error: "Offer unavailable" };
+  });
+  button("Review / edit").props.onClick();
+  button("Review & publish").props.onClick();
+  const panel = find(render(), el => el.props["aria-label"] === "Confirm offer change");
+  find(panel, el => el.type === "input" && el.props.type === "checkbox").props.onChange({ target: { checked: true } });
+  await button("Publish offer").props.onClick();
+  assert.doesNotMatch(renderToStaticMarkup(render()), /Lunch menu|Dinner menu|Changes from published offer|Confirm offer change/);
+  assert.ok(button("Refresh"));
+});
+
+test("the latest post-save permission denial clears private comparisons, a superseded denial does not", async () => {
+  for (const superseded of [false, true]) {
+    const offer = publishedOffer();
+    offer.draft.title = "Dinner menu";
+    const owner = { ...staffShops, offers: [offer], capabilities: { manage: true, publish: true },
+      teamMemberships: { phase: "current", slots: Array(5).fill("empty") } };
+    let finish;
+    const { render, button, find } = offerEditorHarness(owner, async (_path, options) => {
+      if (options.method === "PATCH") return { ok: true, offer };
+      return finish ? owner : new Promise(resolve => { finish = resolve; });
+    });
+    button("Review / edit").props.onClick();
+    button("Review").props.onClick();
+    await find(render(), el => el.type === "form" && el.props.noValidate).props.onSubmit({ preventDefault() {} });
+    if (superseded) await button("Refresh").props.onClick();
+    button("Review & publish").props.onClick();
+    finish({ ok: false, status: 403, error: "Access ended" });
+    await new Promise(resolve => setImmediate(resolve));
+    const html = renderToStaticMarkup(render());
+    if (superseded) assert.match(changesRegion(html), /Dinner menu/);
+    else assert.doesNotMatch(html, /Lunch menu|Dinner menu|Changes from published offer|Confirm offer change/);
+  }
+});
+
+test("long terms identify both the field and the version when expanding values", () => {
+  const offer = publishedOffer();
+  offer.publishedTerms.legalTerms = "Original restrictions. ".repeat(12).trim();
+  offer.draft.legalTerms = "<Special conditions> ".repeat(12).trim();
+  const { click, review } = previewEditor([offer]);
+  click("Review / edit");
+  click("Review");
+  const html = changesRegion(review());
+  assert.match(html, /aria-label="Show full value for Offer terms · Published revision 2"/);
+  assert.match(html, /aria-label="Show full value for Offer terms · Saved draft · version 5"/);
+  assert.match(html, /&lt;Special conditions&gt;/);
+  assert.doesNotMatch(html, /<Special conditions>/);
+});
+
 test("Publish previews the saved draft while Resume previews only the paused published revision", () => {
   const form = { ...offerUi.emptyOfferForm(new Date("2027-03-21T08:00:00Z")), legalTerms: "Show this offer at checkout." };
   const { click, confirmation, button, requests } = previewEditor([{
@@ -488,6 +705,11 @@ test("Publish previews the saved draft while Resume previews only the paused pub
   }]);
   click("Review / edit");
   click("Review & publish");
+  const comparison = changesRegion(confirmation());
+  for (const value of ["Lunch menu", "10%", "Assigned shop", "New jackets", "25%", "Harbour shop"]) {
+    assert.ok(comparison.includes(value), `Expected ${value} before publishing the saved draft`);
+  }
+  assert.doesNotMatch(comparison, /Show this offer at checkout/);
   const draft = onlyPreview(confirmation());
   assert.match(draft, /data-palette="fashion"/);
   assert.match(draft, /New jackets/);
@@ -497,6 +719,7 @@ test("Publish previews the saved draft while Resume previews only the paused pub
   assert.equal(button("Publish offer").props.disabled, true);
   click("Keep as it is");
   click("Resume published offer");
+  assert.doesNotMatch(confirmation(), /Changes from published offer|New jackets|Harbour shop/);
   const published = onlyPreview(confirmation());
   assert.match(published, /data-palette="dining"/);
   assert.match(published, /Lunch menu/);

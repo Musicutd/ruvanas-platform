@@ -1,0 +1,85 @@
+.panel {
+  container-type: inline-size;
+  margin: 0 0 18px;
+  border: 1px solid var(--rv-border, #cbd7e2);
+  border-radius: 14px;
+  overflow: hidden;
+  color: var(--rv-text, #172b43);
+  background: var(--rv-surface, white);
+  font-size: .86rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 16px;
+}
+.panel .heading h3 { margin: 0; font-size: 1rem; letter-spacing: -.02em; }
+.heading span, .draftSummary strong {
+  font-size: .74rem;
+  font-weight: 750;
+  line-height: 1.4;
+  color: #29544c;
+  background: #d9f6ec;
+  border-radius: 20px;
+  padding: 5px 10px;
+}
+.columns, .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+.columns {
+  padding: 10px 16px;
+  background: var(--rv-surface-muted, #f1f5f8);
+  font-weight: 750;
+  font-size: .78rem;
+}
+.row { padding: 12px 16px; border-top: 1px solid var(--rv-border, #dce3eb); }
+.row h4 { margin: 0 0 4px; font-size: .76rem; color: var(--rv-text-muted, #52647b); }
+.pair > div { min-width: 0; white-space: pre-wrap; }
+.pair > div:last-child { font-weight: 700; }
+.label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.fullText summary {
+  cursor: pointer;
+  padding: 6px 0;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.fullText[open] summary { margin-bottom: 4px; }
+.fullText summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.revision {
+  display: block;
+  margin: 14px 0 -11px;
+}
+.draftSummary {
+  display: grid;
+  gap: 5px;
+  justify-items: start;
+  margin-top: 14px;
+  padding: 12px;
+  background: var(--rv-surface, white);
+  border: 1px solid var(--rv-border, #cbd7e2);
+  border-radius: 10px;
+  font-size: .85rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.draftSummary strong { margin-bottom: 3px; }
+.draftSummary b { font-size: .95rem; }
+.draftSummary small { font-size: .78rem; }
+@container (max-width: 390px) {
+  .columns { display: none; }
+  .pair { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .label {
+    display: block;
+    position: static;
+    width: auto;
+    height: auto;
+    clip-path: none;
+    font-weight: 500;
+    color: var(--rv-text-muted, #52647b);
+    font-size: .75rem;
+  }
+  .row h4 { color: inherit; font-size: .88rem; margin-bottom: 9px; }
+}

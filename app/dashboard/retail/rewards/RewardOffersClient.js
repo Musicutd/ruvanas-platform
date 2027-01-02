@@ -6,21 +6,25 @@ import { emptyOfferForm, termsToOfferForm, offerFormToTerms, offerTermsForSave, 
 import styles from "./reward-offers.module.css";
 import TeamMemberships from "./TeamMemberships";
 import OfferCardPreview from "./OfferCardPreview";
+import OfferChanges from "./OfferChanges";
+import { compareOfferTerms } from "@/lib/retail-rewards/offer-comparison.mjs";
+import changeStyles from "./offer-changes.module.css";
 
 const label = value => value?.charAt(0) + value?.slice(1).toLowerCase().replaceAll("_", " ");
 const categories = Object.fromEntries(REWARD_CATEGORIES.map(row => [row.value, row.label]));
-const sameTerms = (left, right) => {
-  const a = validateOfferTerms(left), b = validateOfferTerms(right);
-  return a.ok && b.ok && JSON.stringify({ ...a.terms, locationIds: [...a.terms.locationIds].sort() }) === JSON.stringify({ ...b.terms, locationIds: [...b.terms.locationIds].sort() });
-};
 const EMPTY = { offers: [], locations: [], capabilities: { manage: false, publish: false }, limits: {}, page: 1, hasMore: false };
 const EMPTY_FILTERS = { search: "", category: "", state: "" };
 const TRANSITIONS = {
   PUBLISH: { title: "Publish these offer terms?", verb: "Publish offer", note: "This saves the exact terms as a published revision. Shopper discovery requires separate approval for this revision. Claiming and checkout also depend on current access, offer dates, eligible days and use limits." },
   PAUSE: { title: "Pause this offer?", verb: "Pause offer", note: "The offer stops accepting new claims. Already-issued coupons follow the pause policy in their issued terms. Its saved terms and history are kept." },
   RESUME: { title: "Resume the published offer?", verb: "Resume offer", note: "This resumes the last published revision. Any newer draft changes stay unpublished." },
-  CANCEL: { title: "Cancel this offer?", verb: "Cancel offer", note: "Cancellation is final for this offer. Its history is kept; create a new offer if you need another one." }
+  CANCEL: { title: "Cancel this offer?", verb: "Cancel offer", note: "This permanently cancels the entire offer, including any published revision and its saved draft. The offer history is kept." }
 };
+
+function accessEnded(result) {
+  return [401, 403].includes(result?.status) ||
+    ["UNAUTHENTICATED", "FORBIDDEN", "NOT_ENTITLED", "FEATURE_DISABLED", "OFFER_UNAVAILABLE"].includes(result?.code);
+}
 
 async function browserTransport(path, options = {}) {
   const response = await fetch(path, { method: options.method || "GET", credentials: "same-origin", cache: "no-store", signal: options.signal,
@@ -52,6 +56,30 @@ function EligibleDays({ selected, onChange, error }) {
     </div>
     {error && <div id="offer-days-error" className={styles.warning} role="alert">{error}</div>}
   </fieldset>;
+}
+
+function OfferSummary({ offer, changes }) {
+  // The status badge describes the published window. Never pair it with
+  // the new draft's discount, dates or locations.
+  const terms = offer.publishedTerms || offer.draft;
+  const saving = value => <>{offerBenefit(value)}{value.minimumSpendMinor > 0 && <span> when you spend {new Intl.NumberFormat("en-GB", { style: "currency", currency: value.currency }).format(value.minimumSpendMinor / 100)} or more</span>}</>;
+  return <>
+    <div className={styles.cardTop}>
+      <span className={styles.category}>{categories[terms.category]}</span>
+      <span className={styles.badge} data-state={offer.displayState}>{label(offer.displayState || offer.state)}</span>
+    </div>
+    {changes.length > 0 && <small className={changeStyles.revision}>Published revision {offer.publishedRevision}</small>}
+    <h3>{terms.title}</h3>
+    <p className={styles.offerSaving}>{saving(terms)}</p>
+    <p className={styles.small}>{terms.usage === "SINGLE_USE" ? "Once per shopper" : `Up to ${terms.perShopperLimit} uses per shopper`} · {terms.locationIds.length} {terms.locationIds.length === 1 ? "shop" : "shops"}</p>
+    <p className={styles.small}>{offerWeekdayLabel(terms)} · {terms.timezone}</p>
+    {changes.length > 0 && <div className={changeStyles.draftSummary}>
+      <strong>Unpublished draft changes</strong>
+      <b>{offer.draft.title}</b>
+      <span>{categories[offer.draft.category]} · {saving(offer.draft)}</span>
+      <small>Changed · {changes.map(row => row.field).join(" · ")}</small>
+    </div>}
+  </>;
 }
 
 function TermsPreview({ terms, locations, heading = "Offer preview" }) {
@@ -101,6 +129,13 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
   const [replaceTarget, setReplaceTarget] = useState(undefined);
   const inFlight = useRef(false);
   const editorRef = useRef(null);
+  const teamRequest = useRef(null);
+  const savedChanges = useMemo(() => new Map(data.offers.map(offer => [
+    offer.id, compareOfferTerms(offer.publishedTerms, offer.draft, data.locations)
+  ])), [data.offers, data.locations]);
+  // An absent row can mean pagination, a changed filter or a new access
+  // scope. Keep unsaved input private until this offer is returned again.
+  const outsideResults = Boolean(editor?.id && !savedChanges.has(editor.id));
   const hasChanges = form !== null && JSON.stringify(form) !== baseline;
   const preview = useMemo(() => {
     if (!form) return null;
@@ -122,6 +157,18 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
     applyEditor(offer);
   }
   function applyEditor(offer) {
+    if (offer) {
+      try {
+        for (const terms of [offer.draft, offer.publishedTerms]) {
+          if (terms) new Intl.DateTimeFormat("en-GB", { timeZone: terms.timezone });
+        }
+      } catch (problem) {
+        if (!(problem instanceof RangeError)) throw problem;
+        clearReview();
+        setError("This browser cannot display the offer’s time zone. Open it in an up-to-date browser to review the dates safely.");
+        return;
+      }
+    }
     const next = offer ? termsToOfferForm(offer.draft) : emptyOfferForm();
     setEditor(offer || { id: null }); setForm(next); setBaseline(JSON.stringify(next));
     setStep(1); setError(""); setMessage(""); setConflict(false); setConfirm(null); setConfirmed(false); setReplaceTarget(undefined);
@@ -134,16 +181,22 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
   function clearReview() {
     setConfirm(null); setConfirmed(false); setReplaceTarget(undefined);
   }
+  function clearPrivateOffers() {
+    clearReview();
+    setData(EMPTY); setEditor(null); setForm(null); setBaseline("");
+    setFilters(EMPTY_FILTERS); setAppliedFilters(EMPTY_FILTERS);
+    setTeamSnapshot({ source: initialData, value: undefined });
+    setConflict(false); setMessage("");
+  }
   async function request(path, options = {}) {
+    // A previous permission check may finish after a newer action.
+    teamRequest.current = null;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15_000);
     try {
       const result = await transport(path, { ...options, signal: controller.signal });
       if (!result || result.ok !== true) {
-        if ([401, 403].includes(result?.status) || ["UNAUTHENTICATED", "FORBIDDEN", "NOT_ENTITLED", "FEATURE_DISABLED"].includes(result?.code)) {
-          setData(EMPTY); setEditor(null); setForm(null); setBaseline("");
-          setFilters(EMPTY_FILTERS); setAppliedFilters(EMPTY_FILTERS);
-        }
+        if (accessEnded(result)) clearPrivateOffers();
         if (result?.code === "CONFLICT") setConflict(true);
         throw new Error(result?.error || "The request could not be completed.");
       }
@@ -168,7 +221,7 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
       setData({ ...EMPTY, ...result }); setAppliedFilters({ ...selectedFilters });
       const current = editor?.id && result.offers.find(row => row.id === editor.id);
       if (current && current.version !== editor.version) setConflict(true);
-      else setMessage("Saved offers refreshed. Unsaved editor changes have been kept.");
+      else if (!editor?.id || current) setMessage("Saved offers refreshed. Unsaved editor changes have been kept.");
     } catch (problem) { setError(problem.message); }
     finally { inFlight.current = false; setBusy(false); }
   }
@@ -176,13 +229,26 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
     // Staff may edit offers. Only the list request confirms owner access.
     if (teamMemberships === undefined && !teamSnapshot?.pending) return;
     const pending = { source: initialData, pending: true };
+    teamRequest.current = pending;
     setTeamSnapshot(pending);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15_000);
     let value;
     try {
       const result = await transport(apiBase, { signal: controller.signal });
-      if (result?.ok === true && !controller.signal.aborted) value = result.teamMemberships;
+      if (teamRequest.current !== pending || controller.signal.aborted) return;
+      if (accessEnded(result)) {
+        clearPrivateOffers();
+        setError(result.error || "Offer access has ended.");
+        return;
+      }
+      if (result?.ok === true) {
+        value = result.teamMemberships;
+        if (result.capabilities) {
+          setData(current => ({ ...current, capabilities: result.capabilities }));
+          if (!result.capabilities.publish) clearReview();
+        }
+      }
     } catch { /* Leave the panel hidden without changing the saved offer. */ }
     finally { clearTimeout(timer); }
     // Another refresh or edit may already have superseded this response.
@@ -196,7 +262,7 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
   async function save(event) {
     event.preventDefault();
     if (step !== 3) { setStep(current => Math.min(3, current + 1)); return; }
-    if (!data.capabilities.manage || busy || inFlight.current || !form || conflict) return;
+    if (!data.capabilities.manage || busy || inFlight.current || !form || conflict || outsideResults) return;
     if (!preview?.ok) { setError(preview?.error || "Complete the offer details first."); setStep(3); return; }
     inFlight.current = true; setBusy(true); setError(""); setMessage("");
     try {
@@ -207,7 +273,7 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
     finally { inFlight.current = false; setBusy(false); }
   }
   async function transition() {
-    if (!data.capabilities.publish || !confirm || !confirmed || !editor?.id || inFlight.current || hasChanges || conflict) return;
+    if (!data.capabilities.publish || !confirm || !confirmed || !editor?.id || inFlight.current || hasChanges || conflict || outsideResults) return;
     inFlight.current = true; setBusy(true); setError(""); setMessage("");
     try {
       const result = await request(`${apiBase}/${encodeURIComponent(editor.id)}/${confirm.toLowerCase()}`, { method: "POST", body: { expectedVersion: editor.version } });
@@ -227,25 +293,25 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
       <TeamMemberships summary={teamMemberships} />
       <div className={styles.workspace}>
         <section className={styles.listPanel} aria-label="Your offers">
-          <div className={styles.sectionHead}><div><h2>Your offers</h2><p>Only your organisation’s offers and shops.</p></div><button type="button" className={styles.subtle} onClick={() => load(data.page)} disabled={busy}>Refresh</button></div>
+          <div className={styles.sectionHead}><div><h2>Your offers</h2><p>Search and category use saved drafts. Status follows the published offer when one exists.</p></div><button type="button" className={styles.subtle} onClick={() => load(data.page)} disabled={busy}>Refresh</button></div>
           <form className={styles.filters} onSubmit={event => { event.preventDefault(); load(1, filters); }}>
             <label className={styles.search}>Find an offer<input type="search" maxLength={140} placeholder="Search offer names" value={filters.search} onChange={e => setFilters(current => ({ ...current, search: e.target.value }))} /></label>
             <label>Category<select aria-label="Category" value={filters.category} onChange={e => setFilters(current => ({ ...current, category: e.target.value }))}><option value="">All categories</option>{REWARD_CATEGORIES.map(row => <option value={row.value} key={row.value}>{row.label}</option>)}</select></label>
             <label>Status<select aria-label="Status" value={filters.state} onChange={e => setFilters(current => ({ ...current, state: e.target.value }))}><option value="">All statuses</option>{["DRAFT", "SCHEDULED", "ACTIVE", "PAUSED", "EXPIRED", "CANCELLED"].map(value => <option key={value} value={value}>{label(value)}</option>)}</select></label>
             <button className={styles.secondary} disabled={busy}>Search</button>
           </form>
-          <div className={styles.offerList}>{data.offers.length === 0 ? <div className={styles.empty}><h3>{appliedFilters.search || appliedFilters.category || appliedFilters.state ? "No matching offers" : "Create your first offer"}</h3><p>One shop can have several offers, each with its own terms and usage limits.</p></div> : data.offers.map(offer => <article key={offer.id} className={`${styles.offerCard} ${editor?.id === offer.id ? styles.selectedCard : ""}`}>
-            <div className={styles.cardTop}><span className={styles.category}>{categories[offer.draft.category]}</span><span className={styles.badge} data-state={offer.displayState}>{label(offer.displayState || offer.state)}</span></div>
-            <h3>{offer.draft.title}</h3><p className={styles.offerSaving}>{offerBenefit(offer.draft)}{offer.draft.minimumSpendMinor > 0 && <span> when spending {new Intl.NumberFormat("en-GB", { style: "currency", currency: offer.draft.currency }).format(offer.draft.minimumSpendMinor / 100)}</span>}</p>
-            <p className={styles.small}>{offer.draft.usage === "SINGLE_USE" ? "Once per shopper" : `Up to ${offer.draft.perShopperLimit} uses per shopper`} · {offer.draft.locationIds.length} {offer.draft.locationIds.length === 1 ? "shop" : "shops"}</p>
-            <p className={styles.small}>{offerWeekdayLabel(offer.draft)} · {offer.draft.timezone}</p>
-            {offer.publishedRevision && !sameTerms(offer.draft, offer.publishedTerms) && <p className={styles.draftNote}>Unpublished draft changes</p>}
-            <div className={styles.cardBottom}><small>{offer.publishedRevision ? `Published revision ${offer.publishedRevision}` : "Not published"}</small><button type="button" className={styles.subtle} onClick={() => openEditor(offer)} disabled={busy}>{data.capabilities.manage && offer.state !== "CANCELLED" ? "Review / edit" : "View offer"} →</button></div>
+          <div className={styles.offerList}>{data.offers.length === 0 ? <div className={styles.empty}><h3>{outsideResults || !data.capabilities.manage || appliedFilters.search || appliedFilters.category || appliedFilters.state ? "No matching offers" : "Create your first offer"}</h3><p>One shop can have several offers, each with its own terms and usage limits.</p></div> : data.offers.map(offer => <article key={offer.id} className={`${styles.offerCard} ${editor?.id === offer.id ? styles.selectedCard : ""}`}>
+            <OfferSummary offer={offer} changes={savedChanges.get(offer.id)} />
+            <div className={styles.cardBottom}><small>{savedChanges.get(offer.id).length ? `Saved draft · version ${offer.version}` : offer.publishedRevision ? `Published revision ${offer.publishedRevision}` : "Not published"}</small><button type="button" className={styles.subtle} onClick={() => openEditor(offer)} disabled={busy}>{data.capabilities.manage && offer.state !== "CANCELLED" ? "Review / edit" : "View offer"} →</button></div>
           </article>)}</div>
           <div className={styles.pagination}><button type="button" disabled={busy || data.page <= 1} onClick={() => load(data.page - 1)}>← Previous</button><span>Page {data.page}</span><button type="button" disabled={busy || !data.hasMore} onClick={() => load(data.page + 1)}>Next →</button></div>
           {Number.isInteger(data.limits?.activeOffers) && <p className={styles.small}>Current allowance: up to {data.limits.activeOffers} unexpired published offers across {data.limits.locations} shops. Paused and scheduled offers count toward this allowance.</p>}
         </section>
-        {editor && form && <section className={styles.editor} ref={editorRef} tabIndex={-1} aria-label="Offer editor">
+        {outsideResults && <section className={styles.editor} aria-label="Offer outside results">
+          <p role="status">This offer is outside the current results. Return to its page or adjust your filters to continue. Any unsaved edits are kept in this tab.</p>
+          <button type="button" className={styles.secondary} disabled={busy} onClick={closeEditor}>Close</button>
+        </section>}
+        {!outsideResults && editor && form && <section className={styles.editor} ref={editorRef} tabIndex={-1} aria-label="Offer editor">
           <div className={styles.sectionHead}><div><p className={styles.eyebrow}>{editor.id ? `SAVED VERSION ${editor.version}` : "NEW OFFER"}</p><h2>{editor.id ? "Review your offer" : "Create an offer"}</h2></div><button type="button" className={styles.subtle} onClick={closeEditor} disabled={busy}>Close</button></div>
           <nav className={styles.steps} aria-label="Offer details">{["The offer", "Shops & rules", "Review"].map((name, index) => <button type="button" key={name} aria-current={step === index + 1 ? "step" : undefined} onClick={() => setStep(index + 1)}>{index + 1}. {name}</button>)}</nav>
           <form onSubmit={save} noValidate>
@@ -276,10 +342,13 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
                 <details className={styles.moreRules}><summary>Exclusions, combining offers & pauses</summary><label>Exclusions (optional)<textarea rows={2} maxLength={2000} value={form.exclusions} onChange={e => update("exclusions", e.target.value)} /></label><label className={styles.check}><input type="checkbox" checked={form.combinable} onChange={e => update("combinable", e.target.checked)} />Can be combined with other offers</label><label>What happens to issued claims if you pause?<select value={form.pausedClaimsPolicy} onChange={e => update("pausedClaimsPolicy", e.target.value)}><option value="HONOUR_ISSUED">Honour their published terms</option><option value="BLOCK_WHILE_PAUSED">Block them while the offer is paused</option></select></label><p className={styles.small}>These conditions are included in each issued coupon and checked at checkout. Getting a coupon does not reserve a use.</p></details>
               </>}
             </fieldset>
-            {step === 3 && (preview?.ok ? <TermsPreview terms={preview.terms} locations={data.locations} heading="Draft terms" /> : <p className={styles.warning}>Please complete the earlier steps. {preview?.error}</p>)}
+            {step === 3 && (preview?.ok ? <>
+              {!confirm && !conflict && <OfferChanges offer={editor} draft={preview.terms} locations={data.locations} unsaved={hasChanges} />}
+              <TermsPreview terms={preview.terms} locations={data.locations} heading="Draft terms" />
+            </> : <p className={styles.warning}>Please complete the earlier steps. {preview?.error}</p>)}
             <div className={styles.formActions}>{step > 1 && <button type="button" className={styles.secondary} onClick={() => setStep(step - 1)}>← Back</button>}{step < 3 ? <button key="next-step" type="button" className={styles.primary} onClick={event => { event.preventDefault(); setStep(step + 1); }}>Next: {step === 1 ? "shops & rules" : "review"} →</button> : data.capabilities.manage && editor.state !== "CANCELLED" && <button key="save-draft" type="submit" className={styles.primary} disabled={busy || conflict || !preview?.ok || (Boolean(editor.id) && !hasChanges)}>{busy ? "Saving…" : "Save draft"}</button>}</div>
           </form>
-          {editor.publishedTerms && <details key={editor.id} className={styles.published}><summary>Published revision {editor.publishedRevision} · saved separately from this draft</summary><TermsPreview key={editor.publishedRevision} terms={editor.publishedTerms} locations={data.locations} heading="Published terms" /></details>}
+          {!conflict && editor.publishedTerms && <details key={editor.id} className={styles.published}><summary>Published revision {editor.publishedRevision} · saved separately from this draft</summary><TermsPreview key={editor.publishedRevision} terms={editor.publishedTerms} locations={data.locations} heading="Published terms" /></details>}
           {conflict && <div className={styles.warning} role="alert"><strong>This offer changed in another session.</strong><p>Your edits are kept here. Refresh saved offers, then open the latest version before applying your changes again.</p><button type="button" className={styles.secondary} onClick={() => load(data.page)} disabled={busy}>Refresh saved offers</button></div>}
           {editor.id && editor.state !== "CANCELLED" && data.capabilities.publish && <section className={styles.publishActions}><h3>Publication</h3><p>Saving a draft does not replace its published terms. Review the saved draft before publishing.</p>{hasChanges && <p className={styles.warning}>Save your changes first.</p>}
             <div className={styles.actionRow}><button type="button" className={styles.primary} disabled={busy || hasChanges || conflict || !preview?.ok} onClick={() => askTransition("PUBLISH")}>Review & publish</button>
@@ -289,9 +358,15 @@ export default function RewardOffersClient({ initialData, apiBase = "/api/retail
           </section>}
           {confirm && data.capabilities.publish && !conflict && <section className={styles.confirmation} role="region" aria-label="Confirm offer change">
             <h3>{TRANSITIONS[confirm].title}</h3><p>{TRANSITIONS[confirm].note}</p>
-            {confirm === "PUBLISH" ? <TermsPreview key="publish" terms={editor.draft} locations={data.locations} heading={`Saved draft · version ${editor.version}`} />
+            {confirm === "PUBLISH" ? <>
+              <OfferChanges offer={editor} draft={editor.draft} locations={data.locations} />
+              <TermsPreview key="publish" terms={editor.draft} locations={data.locations} heading={`Saved draft · version ${editor.version}`} />
+            </>
               : confirm === "RESUME" ? <TermsPreview key="resume" terms={editor.publishedTerms} locations={data.locations} heading={`Published revision ${editor.publishedRevision}`} />
-              : <p><strong>{confirm === "PAUSE" ? editor.publishedTerms?.title || editor.draft.title : editor.draft.title}</strong> · version {editor.version}</p>}
+              : <>
+                {editor.publishedTerms && <p>Published revision {editor.publishedRevision} · <strong>{editor.publishedTerms.title}</strong> · {offerBenefit(editor.publishedTerms)}</p>}
+                {confirm === "CANCEL" && <p>Saved draft · version {editor.version} · <strong>{editor.draft.title}</strong> · {offerBenefit(editor.draft)}</p>}
+              </>}
             <label className={styles.check}><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} disabled={busy} />I have reviewed this change and the saved offer terms.</label>
             <div className={styles.actionRow}><button type="button" className={confirm === "CANCEL" ? styles.danger : styles.primary} disabled={busy || !confirmed || hasChanges || conflict} onClick={transition}>{busy ? "Confirming…" : TRANSITIONS[confirm].verb}</button><button type="button" className={styles.secondary} disabled={busy} onClick={() => setConfirm(null)}>Keep as it is</button></div>
           </section>}

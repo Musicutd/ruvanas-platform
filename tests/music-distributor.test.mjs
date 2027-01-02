@@ -21,6 +21,9 @@ const connection = {
   defaultPermittedUses: ["RETAIL_RADIO"]
 };
 
+// Keep the policy checks inside the example licence regardless of the day CI runs.
+const inLicenceWindow = new Date("2026-09-15T12:00:00Z");
+
 const track = (overrides = {}) => ({
   id: "track-1",
   recordingId: "recording-1",
@@ -106,11 +109,11 @@ test("supplier territories cannot expand a Super Admin connection approval", () 
   });
   assert.equal(result.ok, true);
   assert.deepEqual(result.data.tracks[0].permittedTerritories, ["EUROPE", "US", "CA"]);
-  assert.equal(distributorTrackDecision(result.data.tracks[0], { catalogueLevel: "FOCUSED", territory: "MT" }).playable, true);
-  assert.equal(distributorTrackDecision(result.data.tracks[0], { catalogueLevel: "FOCUSED", territory: "US" }).playable, true);
-  assert.equal(distributorTrackDecision(result.data.tracks[0], { catalogueLevel: "FOCUSED", territory: "CA" }).playable, true);
-  assert.equal(distributorTrackDecision(result.data.tracks[0], { catalogueLevel: "FOCUSED", territory: "AU" }).reason, "TERRITORY_NOT_PERMITTED");
-  assert.equal(distributorTrackDecision(result.data.tracks[0], { catalogueLevel: "FOCUSED" }).reason, "TERRITORY_REQUIRED");
+  assert.equal(distributorTrackDecision(result.data.tracks[0], { instant: inLicenceWindow, catalogueLevel: "FOCUSED", territory: "MT" }).playable, true);
+  assert.equal(distributorTrackDecision(result.data.tracks[0], { instant: inLicenceWindow, catalogueLevel: "FOCUSED", territory: "US" }).playable, true);
+  assert.equal(distributorTrackDecision(result.data.tracks[0], { instant: inLicenceWindow, catalogueLevel: "FOCUSED", territory: "CA" }).playable, true);
+  assert.equal(distributorTrackDecision(result.data.tracks[0], { instant: inLicenceWindow, catalogueLevel: "FOCUSED", territory: "AU" }).reason, "TERRITORY_NOT_PERMITTED");
+  assert.equal(distributorTrackDecision(result.data.tracks[0], { instant: inLicenceWindow, catalogueLevel: "FOCUSED" }).reason, "TERRITORY_REQUIRED");
 });
 
 test("invalid rights windows and duplicate payload identifiers fail closed", () => {
@@ -122,11 +125,18 @@ test("invalid rights windows and duplicate payload identifiers fail closed", () 
 
 test("tier, territory, use, licence and takedown decisions are enforced", () => {
   const normalized = parseDistributorCataloguePage({ tracks: [track()] }, connection).data.tracks[0];
-  assert.equal(distributorTrackDecision(normalized, { catalogueLevel: "FOCUSED", territory: "MT", rightsUse: "RETAIL_RADIO", instant: new Date("2026-09-15") }).playable, true);
-  assert.equal(distributorTrackDecision(normalized, { catalogueLevel: "NONE", territory: "MT", rightsUse: "RETAIL_RADIO" }).reason, "CATALOGUE_TIER_REQUIRED");
-  assert.equal(distributorTrackDecision(normalized, { catalogueLevel: "FOCUSED", territory: "US", rightsUse: "RETAIL_RADIO" }).reason, "TERRITORY_NOT_PERMITTED");
-  assert.equal(distributorTrackDecision(normalized, { catalogueLevel: "FOCUSED", territory: "MT", rightsUse: "ONLINE_RADIO" }).reason, "USE_NOT_PERMITTED");
-  assert.equal(distributorTrackDecision({ ...normalized, status: "TAKEN_DOWN" }, { catalogueLevel: "PREMIUM" }).reason, "DISTRIBUTOR_TRACK_INACTIVE");
+  assert.equal(distributorTrackDecision(normalized, { instant: inLicenceWindow, catalogueLevel: "FOCUSED", territory: "MT", rightsUse: "RETAIL_RADIO" }).playable, true);
+  assert.equal(distributorTrackDecision(normalized, { instant: inLicenceWindow, catalogueLevel: "NONE", territory: "MT", rightsUse: "RETAIL_RADIO" }).reason, "CATALOGUE_TIER_REQUIRED");
+  assert.equal(distributorTrackDecision(normalized, { instant: inLicenceWindow, catalogueLevel: "FOCUSED", territory: "US", rightsUse: "RETAIL_RADIO" }).reason, "TERRITORY_NOT_PERMITTED");
+  assert.equal(distributorTrackDecision(normalized, { instant: inLicenceWindow, catalogueLevel: "FOCUSED", territory: "MT", rightsUse: "ONLINE_RADIO" }).reason, "USE_NOT_PERMITTED");
+  assert.equal(distributorTrackDecision({ ...normalized, status: "TAKEN_DOWN" }, { instant: inLicenceWindow, catalogueLevel: "PREMIUM" }).reason, "DISTRIBUTOR_TRACK_INACTIVE");
+});
+
+test("a distributor licence includes its last UTC day and rejects the next day", () => {
+  const normalized = parseDistributorCataloguePage({ tracks: [track()] }, connection).data.tracks[0];
+  const allowed = { catalogueLevel: "FOCUSED", territory: "MT", rightsUse: "RETAIL_RADIO" };
+  assert.equal(distributorTrackDecision(normalized, { ...allowed, instant: new Date("2027-01-01T23:59:59.999Z") }).playable, true);
+  assert.equal(distributorTrackDecision(normalized, { ...allowed, instant: new Date("2027-01-02T00:00:00Z") }).reason, "RIGHTS_WINDOW_INACTIVE");
 });
 
 test("reconciliation distinguishes metadata, rights, takedown, and restore changes", () => {
